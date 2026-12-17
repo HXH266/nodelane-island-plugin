@@ -195,7 +195,7 @@ local function battery_views(state)
         ui.text(first.battery .. "%", { key = "summary:battery", style = "metric", color = tone,
           transition = "numeric" }),
       },
-      bottom = rows,
+      bottom = ui.vstack(rows),
     },
   }
 end
