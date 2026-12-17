@@ -15,7 +15,14 @@ local watch = assert(devices.watch())
 island.on("unload", function() watch:cancel() end)
 ```
 
-**`island.devices`**：随包文件 `island/devices.dll`。`list()` 返回设备数组或 `nil, err`。初始枚举不投递事件。之后的连接和断开事件入队时唤醒，`poll()` 一次取走当前队列，空队列返回空数组。每项含设备字段及 `action`（`connected` 或 `disconnected`）。`battery` 为 0–100 的整数，来自 Windows 蓝牙 PnP 节点属性 `{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2`（按设备容器 ID 或蓝牙地址匹配，同设备多节点取最低值），并保留 AEP 属性作为回退；`list()` 每次重新读取，电量变化不单独投递事件。设备身份优先使用 `System.Devices.Aep.ContainerId` 等容器 ID。对已知型号的 2.4G 鼠标接收器（BrimDeck Compx 表，如 ATK `373B:12DA`），还会只读查询其 `0xFF02/0x0002` 的 17 字节 HID 集合：写入 Compx 电量查询帧并等待 700 ms 回复，设备类型为 `mouse`、`bluetooth = false`；休眠无回复时保留上次读数，5 秒后再试，拔出后移除。只向白名单 VID/PID 的精确集合发送电量查询帧。
+**`island.devices`**：随包文件 `island/devices.dll`。`list()` 返回设备数组或 `nil, err`。初始枚举不投递事件。之后的连接和断开事件入队时唤醒，`poll()` 一次取走当前队列，空队列返回空数组。每项含设备字段及 `action`（`connected` 或 `disconnected`）。`battery` 为 0–100 的整数，来自 Windows 蓝牙 PnP 节点属性 `{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2`（按设备容器 ID 或蓝牙地址匹配，同设备多节点取最低值），并保留 AEP 属性作为回退；`list()` 每次重新读取，电量变化不单独投递事件。设备身份优先使用 `System.Devices.Aep.ContainerId` 等容器 ID。对无线 HID 设备还会按 BrimDeck 的协议表只读查询电量（`bluetooth = false`）：
+- 标准 HID 电池用途页（`0x06/0x20`、`0x0D/0x3B`、`0x85/0x64/0x65/0x66`）：读取特征/输入报告并用逻辑范围换算百分比；蓝牙和电源设备集合跳过。
+- Compx 17 字节帧（`0xFF02/0x0002`，已知型号表含 ATK、VXE、VGN、Pulsar 等品牌）：写入 `08 04` 查询帧，校验和总和为 `0x55`，700 ms 内读取回复。
+- ATK/VXE/VGN BitMouse（`0x373B`，`0xFF05`，64 字节报告，命令 `0x07`，依次尝试目标 1/0）。
+- ATK A9 Ultra Compx 特征报告（`0x373B:1119/111A`、`0xFF04`）。
+- VGN（`0x320F:5088`）与 ATK 键盘（`0x373B`）的 `0xFF1C` 键盘帧（`04 00 00 1A 06`，命令 `0x1A`，等待 2.5 秒）。
+
+休眠无回复时保留上次读数，5 秒后再试，拔出后移除；失败不会清空已有读数。只向白名单 VID/PID 的精确集合发送电量查询帧，未知集合不写入。
 
 **`island.power`**：随包文件 `island/power.dll`。收到事件后调用 `status()` 读取电池是否存在、供电、充电与节电状态。系统报告电量时提供 `percent`（0–100），能估算剩余放电时间时提供 `remaining_seconds`（正整数秒）。失败返回 `nil, err`。
 

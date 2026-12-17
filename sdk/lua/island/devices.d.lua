@@ -1,6 +1,6 @@
 ---@meta island.devices
 
----@alias IslandDeviceKind "headphones"|"speaker"|"microphone"|"phone"|"camera"|"bluetooth"|"mouse"
+---@alias IslandDeviceKind "headphones"|"speaker"|"microphone"|"phone"|"camera"|"bluetooth"|"mouse"|"keyboard"|"wireless"
 
 ---@class IslandDevice
 ---@field id string

@@ -1,4 +1,4 @@
-//! 设备连接插件从 Header 发现到宿主放置快照的联测。
+//! 设备电量插件从 Header 发现到宿主放置快照的联测。
 #[path = "common/cdylib.rs"]
 mod cdylib;
 #[path = "common/preview.rs"]

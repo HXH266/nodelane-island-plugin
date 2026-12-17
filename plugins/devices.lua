@@ -1,9 +1,9 @@
 --[[
 ==IslandPlugin==
 @id          devices
-@name        设备连接
-@description 蓝牙与音频外设连接、断开提示，并在灵动岛上显示蓝牙与 2.4G 鼠标等设备电量
-@version     0.2.1
+@name        设备电量
+@description 显示蓝牙与 2.4G 无线鼠标、键盘、耳机等设备电量，并提示蓝牙与音频外设连接、断开
+@version     0.2.2
 @author      NodeLane
 @api         1
 @icon        devices.store/icon.png
@@ -54,6 +54,8 @@ local kinds = {
   camera     = { symbol = "Video",      label = "视频设备" },
   bluetooth  = { symbol = "Bluetooth",  label = "蓝牙设备" },
   mouse      = { symbol = "Bluetooth",  label = "无线鼠标" },
+  keyboard   = { symbol = "Bluetooth",  label = "无线键盘" },
+  wireless   = { symbol = "Bluetooth",  label = "无线设备" },
 }
 
 local function battery_text(battery, tint)
