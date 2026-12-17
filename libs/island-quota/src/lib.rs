@@ -34,9 +34,9 @@ const LIMIT: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
 const NO_WINDOW: u32 = 0x08000000;
 // app-server 使用按行分隔的 JSON，初始化成功后才发送读数请求。
-const INITIALIZE: &[u8] = br#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"island_quota","version":"0.3.3"}}}
+const INITIALIZE: &[u8] = br#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"island_quota","version":"0.3.4"}}}
 "#;
-const TRAE_INITIALIZE: &[u8] = br#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"island_quota","version":"0.3.3"},"capabilities":{"experimentalApi":true}}}
+const TRAE_INITIALIZE: &[u8] = br#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"island_quota","version":"0.3.4"},"capabilities":{"experimentalApi":true}}}
 "#;
 const READ_LIMITS: &[u8] = br#"{"method":"initialized"}
 {"id":2,"method":"account/rateLimits/read","params":null}

@@ -3,7 +3,7 @@
 @id          quota
 @name        AI 额度
 @description 查看 Codex、Claude Code、Antigravity、TRAE、DeepSeek Harness 和 WorkBuddy 等平台的订阅、积分与余额，支持 Magpie 本机缓存和按账号控制同步
-@version     0.3.3
+@version     0.3.4
 @author      NodeLane
 @api         1
 @min_host    0.4.7
@@ -929,12 +929,13 @@ local function stop_scan()
 end
 
 -- Token 统计不拖慢首次识别，只在查看此订阅的详情时读取。
-local function scan(id, page)
+local function scan(id)
     stop_scan()
     if not island.settings.sync or not act.state.rows[id] then return end
     local job
     if id == "codex" or id == "claude" or id == "agy" then job = quota.tokens(id) end
-    act:set { focus = id, offset = 1, return_page = page, scanning = job ~= nil, stats = false }
+    -- 进入详情后旧分页器已销毁，不能复用上次返回时的标识。
+    act:set { focus = id, offset = 1, return_id = false, pager = false, scanning = job ~= nil, stats = false }
     if not job then return end
     cancel_scan = poll_job(job, function(stats)
         cancel_scan = nil
@@ -967,7 +968,7 @@ local function right(width, v)
     return ui.hstack { frame = { w = width }, ui.spacer(0), v }
 end
 
-local function card(row, wide, page, now)
+local function card(row, wide, now)
     local id, data = row.id, row.data
     local src = sources[id]
     local width, side = wide and 416 or 202, wide and 102 or 70
@@ -1006,7 +1007,7 @@ local function card(row, wide, page, now)
                     stat("今日消耗", data.today, "label"),
                     stat("累计消耗", data.total, "label") } }
         end
-        return ui.button(ui.zstack { glass, body }, function() scan(id, page) end,
+        return ui.button(ui.zstack { glass, body }, function() scan(id) end,
             { key = "show:" .. id, frame = { w = width, h = 136 }, accessible_name = "查看 " .. src.name .. " 详情" })
     end
     local plan = data.plan
@@ -1046,7 +1047,7 @@ local function card(row, wide, page, now)
         ui.vstack { align = "start", spacing = 14, frame = { w = "fill" }, meta, data.low and ui.vstack(periods) },
     } or ui.vstack { align = "start", spacing = subtitle and 8 or 23, padding = { x = 14 }, meta,
         ui.hstack { spacing = 11, dial, ui.vstack(periods) } }
-    return ui.button(ui.zstack { glass, content }, function() scan(id, page) end,
+    return ui.button(ui.zstack { glass, content }, function() scan(id) end,
         { key = "show:" .. id, frame = { w = width, h = 136 }, accessible_name = "查看 " .. src.name .. " 详情" })
 end
 
@@ -1081,7 +1082,8 @@ local function detail(row, s)
     local data, src = row.data, sources[row.id]
     local back = ui.button(ui.symbol("ChevronLeft"), function()
         stop_scan()
-        act:set { focus = false, stats = false, scanning = false }
+        -- 右卡可能换搭档甚至跨组，返回时跟随账号而不是打开详情时的页键。
+        act:set { focus = false, return_id = row.id, stats = false, scanning = false }
     end, { key = "back:" .. row.id, accessible_name = "返回订阅", frame = { w = 38, h = 38 } })
     local info = data.note or (data.expiry and "到期 " .. data.expiry)
     if data.note and data.expiry then info = data.note .. " · 到期 " .. data.expiry end
@@ -1190,40 +1192,55 @@ local background = ui.canvas(480, 260, function(g)
         {{0, "#8ACDFF4A"}, {1, "#8ACDFF00"}}) })
 end)
 
-local function page_changed(_, key)
-    act:set { page = key, return_page = false }
+local function page_changed(key, group, pager)
+    act:set { page = key, group = group, return_id = false, pager = pager }
     -- 缓存页键随账号生成，不写入跨会话的分页记忆。
     if key == "overview" or key == "wallets" or (sources[key] and not sources[key].cache) then
         quota.page(key)
     end
 end
 
-local function view(s)
-    local summary, cash, problem = {}, {}
+local function subscriptions(rows)
+    local summary = { positions = {} }
     for _, id in ipairs(plans) do
         -- 只安装了 CLI 不能证明已登录。
-        local row = s.rows[id]
-        if row and row.data then summary[#summary + 1] = row
-        elseif row then problem = problem or (sources[id].name .. " · " .. row.error) end
+        local row = rows[id]
+        if row and row.data then
+            summary[#summary + 1] = row
+            summary.positions[id] = #summary
+        elseif row then
+            summary.problem = summary.problem or (sources[id].name .. " · " .. row.error)
+        end
     end
+    -- 每组最多六张订阅卡，避免超出宿主分页和胶囊空间；只有钱包时也算一组。
+    summary.groups = math.max(1, math.ceil(#summary / 6))
+    return summary
+end
+
+local function page_key(summary, i)
+    return i <= 2 and "overview" or summary[i - (i - 1) % 2].id
+end
+
+local function view(s)
+    local summary, cash = s.summary, {}
     for _, id in ipairs(wallets) do
         if s.rows[id] then cash[#cash + 1] = s.rows[id] end
     end
     local open, icons, pages = {}, { spacing = 6, frame = { w = "fit" } }, {}
     local focus = s.rows[s.focus]
-    -- 每组最多六张订阅卡，避免超出宿主分页和胶囊空间。
-    local groups = math.ceil(#summary / 6)
-    local group = math.min(s.group or 1, math.max(1, groups))
+    local groups = summary.groups
+    -- 固定页重启后也可能在其他组，或原来的左卡已移到右侧。
+    local position = summary.positions[s.return_id or s.page]
+    local group = position and math.ceil(position / 6) or s.group or 1
+    local initial = position and page_key(summary, position) or s.page
     local first = (group - 1) * 6 + 1
-    -- 按本组实际页序定位，记忆的页已消失时由宿主默认显示第一页。
-    local initial = s.return_page or s.page
     local function add(key, page)
         pages[#pages + 1] = page
         if key == initial then pages.initial_page = #pages end
     end
     for j = first, math.min(first + 5, #summary) do
         local i, row = j - first + 1, summary[j]
-        local id, page = row.id, j <= 2 and "overview" or summary[j - (i - 1) % 2].id
+        local id, page = row.id, page_key(summary, j)
         local key = "compact:" .. id
         open[key], open[key .. ":logo"] = page, page
         local low, tint = row.data.low, row.error and color.tertiary or sources[id].tint
@@ -1231,14 +1248,14 @@ local function view(s)
             icons[i] = ring(low, tint, 22, 2, key, logo(id, 13, key .. ":logo"))
         else
             -- 余额类没有百分比环：胶囊只显示图标和金额。
-            icons[i] = row.data.balance and ui.hstack { key = key, spacing = 4, frame = { w = "fit" },
+            icons[i] = row.data.balance and ui.hstack { spacing = 4, frame = { w = "fit" },
                 logo(id, 18, key .. ":logo"),
-                text(row.data.balance, "label", row.error and color.tertiary) } or logo(id, 20, key)
+                text(row.data.balance, "label", row.error and color.tertiary, key) } or logo(id, 20, key)
         end
         if not focus and i % 2 == 1 then
             local second = summary[j + 1]
-            add(page, ui.hstack { key = page, spacing = 12, card(row, not second, page, s.now),
-                second and card(second, false, page, s.now) })
+            add(page, ui.hstack { key = page, spacing = 12, card(row, not second, s.now),
+                second and card(second, false, s.now) })
         end
     end
     -- 每个已检测到的余额平台都在胶囊上有自己的图标和数值，不能只显示第一个。
@@ -1262,7 +1279,11 @@ local function view(s)
     if focus then
         leading, center, bottom = detail(focus, s)
     elseif #pages > 1 then
-        pages.key, pages.open_from, pages.on_change = "quota", open, page_changed
+        -- 同一分页器展开后不再采纳首显页。换组或迟到的刷新改变返回页键时才重建，
+        -- 手动翻页沿用原分页器，让宿主完成手势和动画。
+        local pager = s.return_id and initial or s.pager or ""
+        pages.key, pages.open_from = "quota:" .. group .. ":" .. pager, open
+        pages.on_change = function(_, key) page_changed(key, group, pager) end
         bottom = ui.pager(pages)
     elseif #pages == 1 then
         bottom = pages[1]
@@ -1270,7 +1291,7 @@ local function view(s)
         icons[1] = s.loading and ui.spinner {} or ui.symbol("Settings")
         bottom = ui.vstack { key = "empty", spacing = 10,
             text(not island.settings.sync and "额度同步已暂停" or s.loading and "正在识别订阅…"
-                or problem or not island.settings.automatic and "点击刷新读取额度" or "尚未检测到订阅", "title"),
+                or summary.problem or not island.settings.automatic and "点击刷新读取额度" or "尚未检测到订阅", "title"),
             text("登录本机客户端，或在设置中添加平台 API Key", "subtitle", color.secondary) }
     end
     local vertical = { spacing = 5, unpack(icons) }
@@ -1279,7 +1300,8 @@ local function view(s)
     if not leading and stamp then leading = text(stamp, "subtitle", color.secondary) end
     if groups > 1 and not focus then
         leading = ui.button(text(group .. "/" .. groups .. " ›", "subtitle"), function()
-            act:set { group = group % groups + 1 }
+            local next_group = group % groups + 1
+            page_changed(page_key(summary, (next_group - 1) * 6 + 1), next_group, "")
         end, { key = "group", accessible_name = "下一组账号" })
     end
     return {
@@ -1332,9 +1354,17 @@ publish = function()
             act:set { now = now }
         end)
     end
-    -- 从详情返回只临时定位到来源页，不覆盖下次展开时的手动翻页记忆。
-    act:set { rows = rows, loading = batch ~= nil, stamp = stamp and os.date("%H:%M", stamp) or false,
-        focus = focus, now = os.time(), return_page = focus and act.state.return_page or false }
+    local summary = subscriptions(rows)
+    local page = act.state.page
+    -- 重启后按手动记忆恢复所在组。记忆卡下线时留在该组，整组消失才退到上一组。
+    local position = summary.positions[page]
+    local group = position and math.ceil(position / 6) or math.min(act.state.group or 1, summary.groups)
+    if not position and act.state.summary.positions[page] then page = false end
+    -- 返回和刷新完成可能只投递最后一份快照，临时定位保留到用户离开或目标失效。
+    local target = act.state.return_id
+    act:set { rows = rows, summary = summary, group = group, page = page,
+        loading = batch ~= nil, stamp = stamp and os.date("%H:%M", stamp) or false,
+        focus = focus, now = os.time(), return_id = expanded and summary.positions[target] and target or false }
     if session and session:is_open() then session:set {} end
 end
 
@@ -2010,11 +2040,11 @@ island.preview(function(request)
         }) },
         deepseek = { id = "deepseek", data = { { value = "¥128.36", detail = "现金 ¥100.00   赠金 ¥28.36" } } },
     }
-    return { view = view { rows = sample, now = now, stamp = "14:32", page = "agy" }, accent = aqua }
+    return { view = view { rows = sample, summary = subscriptions(sample), now = now, stamp = "14:32", page = "agy" }, accent = aqua }
 end)
 
 act = island.activity { id = "usage", channel = "usage", accent = aqua, view = view,
-    state = { rows = rows, page = quota.page() } }
+    state = { rows = rows, summary = subscriptions(rows), page = quota.page() } }
 island.on("presentation", function(id, mode)
     if id ~= "usage" or mode == presentation then return end
     local expanded = presentation == "expanded"

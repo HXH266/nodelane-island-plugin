@@ -15,18 +15,21 @@ mod support;
 
 use activity::{button, change, click, expanded, present, step, view_after};
 use island_core::{
+    Stage,
     activity::{ActivityId, ActivitySnapshot, HostCommand, Presentation},
-    layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Slot, ViewPath},
+    geometry::Viewport,
+    layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint},
     prefs::{PrefsNode, SettingValue},
-    stage::{PageChange, StageEvent},
-    view::ViewKind,
+    stage::{Gesture, Input, NavigationKey},
+    view::{Rect, ViewKind},
 };
-use island_script::UnloadResult;
+use island_script::{PluginHost, UnloadResult};
 use prefs::page;
 use std::{
     fs,
     path::PathBuf,
-    sync::{Arc, LazyLock, Mutex, MutexGuard},
+    sync::{LazyLock, Mutex, MutexGuard},
+    time::Duration,
 };
 use support::{Fixture, next};
 
@@ -227,6 +230,17 @@ island.on("step", function(mode)
             {"provider":"stepfun-cn","pin":"private-duplicate","kind":"plan","error":"offline","windows":[]},
             {"provider":"stepfun-cn","pin":"private-duplicate","kind":"balance","balance":"¥8.12","windows":[]}
         ]}]]})
+    elseif mode == "cards" then
+        for fn in pairs(polls) do fn() end
+        pending.login({status=200,body=[[{"five_hour":{"utilization":20}}]]})
+        pending.deepseek({status=200,body=[[{"balance_infos":[{"currency":"CNY","total_balance":"8.00"}]}]]})
+        pending.cache({status=200,body=[[{"object":"list","data":[
+            {"provider":"workbuddy","pin":"first","windows":[{"name":"Credits","remaining":70}]},
+            {"provider":"cursor","pin":"balance","balance":"¥7.23"},
+            {"provider":"workbuddy","pin":"second","windows":[{"name":"Credits","remaining":30}]},
+            {"provider":"gemini","pin":"tail","windows":[{"name":"Credits","remaining":25}]}
+        ]}]]})
+        assert(not next(jobs) and not next(pending))
     elseif mode == "cache" then
         assert(not next(jobs))
         pending.cache({status=200, body=[[{"object":"list","data":[
@@ -372,6 +386,104 @@ fn rings(view: &Layout, page: Option<u8>) -> usize {
         .count()
 }
 
+// 预排布局包含隐藏页。只点击宿主当前能命中的图元，翻页和展开也走真实事件。
+struct Island {
+    stage: Stage<Monospace>,
+    now: Duration,
+}
+
+impl Island {
+    fn new(host: &PluginHost, first: Box<ActivitySnapshot>) -> Self {
+        let screen = Rect::new(0., 0., 1920., 1080.);
+        let mut stage = Stage::new(
+            Viewport {
+                monitor: screen,
+                work: screen,
+            },
+            false,
+            Monospace,
+        );
+        stage.handle(
+            Input::Configure("quota".into(), host.plugins()[0].policy.clone()),
+            Duration::ZERO,
+        );
+        let mut island = Self {
+            stage,
+            now: Duration::ZERO,
+        };
+        island.show(first);
+        island
+    }
+
+    fn show(&mut self, snapshot: Box<ActivitySnapshot>) {
+        self.stage
+            .handle(Input::Command(HostCommand::Upsert(snapshot)), self.now);
+        for _ in 0..40 {
+            self.now += Duration::from_millis(35);
+            self.stage.advance(0.035, self.now);
+        }
+    }
+
+    #[track_caller]
+    fn sync(&mut self, host: &PluginHost, action: &str) -> Box<ActivitySnapshot> {
+        for (id, mode) in self.stage.drain_presentations() {
+            assert_eq!(id, activity_id());
+            present(host, mode);
+        }
+        for event in self.stage.drain_events() {
+            assert!(host.route(event));
+        }
+        // 返回和刷新完成若在同一批，只能依赖最后送达的快照。
+        let snapshot = step(host, action).expect("缺少额度快照");
+        self.show(snapshot.clone());
+        snapshot
+    }
+
+    #[track_caller]
+    fn click(&mut self, host: &PluginHost, key: &str, action: &str) -> Box<ActivitySnapshot> {
+        let node = NodeId::Stable(Identity::Key(key.into()));
+        let mut point = None;
+        self.stage.draw_commands(|c| {
+            if c.interactive && c.node == &node {
+                point = Some(c.rect.midpoint());
+            }
+        });
+        let point = point.unwrap_or_else(|| panic!("当前页无法点击 {key}"));
+        self.stage
+            .handle(Input::Down(point, Gesture::Left), self.now);
+        self.stage.handle(Input::Up(point), self.now);
+        self.sync(host, action)
+    }
+
+    fn wheel(&mut self, host: &PluginHost, delta: i32) {
+        let point = self.stage.frame().blobs.last().unwrap().contour.center;
+        self.stage.handle(Input::Wheel { point, delta }, self.now);
+        self.sync(host, "sync");
+    }
+
+    #[track_caller]
+    fn check(&self, page: u8, cards: &[&str]) {
+        let mut index = None;
+        let mut visible = vec![];
+        self.stage.draw_commands(|c| {
+            if let Paint::PageIndicator { count, .. } = c.paint
+                && c.opacity > 0.99
+            {
+                index = Some((c.progress.unwrap() * f32::from(count - 1)).round() as u8 + 1);
+            }
+            if c.interactive
+                && matches!(c.paint, Paint::Button(_))
+                && let NodeId::Stable(Identity::Key(k)) = c.node
+                && let Some(id) = k.0.strip_prefix("show:")
+            {
+                visible.push(id);
+            }
+        });
+        assert_eq!(index, Some(page));
+        assert_eq!(visible, cards);
+    }
+}
+
 #[test]
 fn subscriptions_wallets_remember_page_and_cancel() {
     let (_guard, f) = fixture(
@@ -428,13 +540,7 @@ fn subscriptions_wallets_remember_page_and_cancel() {
         assert_eq!(labels(v).filter(|(_, text)| *text == label).count(), 3);
     }
     let pager = first.views.expanded.bottom.as_ref().unwrap();
-    let ViewKind::Pager {
-        pages,
-        open_from,
-        generation,
-        ..
-    } = &pager.kind
-    else {
+    let ViewKind::Pager { open_from, .. } = &pager.kind else {
         panic!()
     };
     // 恢复钱包、从详情返回和重新展开只能改首显位置，不能把目标页移到首位。
@@ -460,24 +566,17 @@ fn subscriptions_wallets_remember_page_and_cancel() {
     assert_eq!(open_from[&"compact:agy".into()].0.as_ref(), "agy");
     assert_eq!(open_from[&"compact:claude".into()].0.as_ref(), "overview");
     assert_eq!(open_from[&"amount".into()].0.as_ref(), "wallets");
-    assert!(host.route(StageEvent::PageChanged(PageChange {
-        id: activity_id(),
-        node: NodeId::Stable(Identity::Key(pager.common.key.clone().unwrap())),
-        path: ViewPath {
-            slot: Slot::Bottom,
-            children: Arc::from([]),
-            generation: *generation
-        },
-        index: 2,
-        key: pages[2].common.key.clone(),
-    })));
-    present(&host, Some(Presentation::Compact));
-    check_pages(&step(&host, "sync").unwrap(), 2);
-    present(&host, Some(Presentation::Expanded));
-    let reopened = step(&host, "sync").unwrap();
-    check_pages(&reopened, 2);
-    click(&host, &expanded(&reopened), "查看 Antigravity 详情");
-    let v = view_after(&host, "tokens");
+    let mut island = Island::new(&host, first);
+    island.sync(&host, "sync");
+    island.click(&host, "compact:agy", "sync");
+    island.check(2, &["agy"]);
+    island.wheel(&host, -120);
+    island.check(3, &[]);
+    island.stage.handle(Input::OutsideDown, island.now);
+    check_pages(&island.sync(&host, "sync"), 2);
+    check_pages(&island.click(&host, "compact:agy", "sync"), 2);
+    island.check(2, &["agy"]);
+    let v = expanded(&island.click(&host, "show:agy", "tokens"));
     for expected in [
         "Antigravity",
         "Gemini · 周限额",
@@ -500,14 +599,17 @@ fn subscriptions_wallets_remember_page_and_cancel() {
         .find(|p| matches!(&p.paint, Paint::Text(t) if t.text.content.contains("本机累计 Token")))
         .unwrap();
     assert_eq!(back.rect.x, tokens.rect.x);
-    click(&host, &v, "返回订阅");
-    let back = step(&host, "sync").unwrap();
-    check_pages(&back, 1);
-    present(&host, Some(Presentation::Compact));
-    check_pages(&step(&host, "sync").unwrap(), 2);
-    present(&host, Some(Presentation::Expanded));
-    let back = step(&host, "sync").unwrap();
+    check_pages(&island.click(&host, "back:agy", "sync"), 1);
+    island.check(2, &["agy"]);
+    island.stage.handle(Input::OutsideDown, island.now);
+    check_pages(&island.sync(&host, "sync"), 2);
+    island.stage.handle(Input::BeginNavigation, island.now);
+    island
+        .stage
+        .handle(Input::Key(NavigationKey::Enter), island.now);
+    let back = island.sync(&host, "sync");
     check_pages(&back, 2);
+    island.check(3, &[]);
     click(&host, &expanded(&back), "刷新额度与余额");
     let failed = view_after(&host, "bad");
     assert!(on_page(&failed, 2, "DeepSeek · 密钥无效") && on_page(&failed, 2, "¥18.60"));
@@ -543,6 +645,168 @@ fn subscriptions_wallets_remember_page_and_cancel() {
     assert!(only_plans.views.compact_trailing.is_none());
     click(&host, &expanded(&only_plans), "刷新额度与余额");
     step(&host, "sync");
+    assert_eq!(host.unload("quota"), UnloadResult::Exited);
+}
+
+#[test]
+fn detail_returns_to_the_account_across_refreshes_and_groups() {
+    let (_guard, f) = fixture(
+        r#"
+environment=false
+wallets=[{id="d", platform="deepseek", key="deepseek"}]
+magpie=true
+linked=[
+    {id="one", provider="workbuddy", slot="magpie.first", enabled=true},
+    {id="b", provider="cursor", slot="magpie.balance", enabled=true},
+    {id="two", provider="workbuddy", slot="magpie.second", enabled=true}
+]
+"#,
+    );
+    if !appdata::isolated(&f.dir).unwrap() {
+        return;
+    }
+    let mut host = f.start();
+    present(&host, Some(Presentation::Compact));
+    let mut island = Island::new(&host, step(&host, "cards").unwrap());
+    // 余额文字与图标都能直达订阅，而不是默认页或记忆的钱包。
+    island.click(&host, "compact:cache-b", "sync");
+    island.check(3, &["cache-b", "cache-two"]);
+    island.wheel(&host, -120);
+    island.check(4, &[]);
+    island.stage.handle(Input::OutsideDown, island.now);
+    island.sync(&host, "sync");
+    island.click(&host, "compact:cache-b:logo", "sync");
+    island.check(3, &["cache-b", "cache-two"]);
+    island.stage.handle(Input::OutsideDown, island.now);
+    island.sync(&host, "sync");
+    island.click(&host, "compact:cache-one", "sync");
+    island.check(2, &["agy", "cache-one"]);
+    island.click(&host, "show:cache-one", "sync");
+    island.click(&host, "refresh", "sync");
+    island.click(&host, "back:cache-one", "cards");
+    island.check(2, &["agy", "cache-one"]);
+
+    // 同页左卡消失，右卡还在。之后插入 TRAE，原页键仍在但不再包含目标。
+    island.click(&host, "show:cache-one", "sync");
+    change(&mut host, toml::toml! { agy = false });
+    island.sync(&host, "cards");
+    island.click(&host, "back:cache-one", "sync");
+    island.check(2, &["cache-one", "cache-b"]);
+    change(&mut host, toml::toml! { agy = true });
+    island.sync(&host, "cards");
+    island.check(2, &["agy", "cache-one"]);
+    island.click(&host, "show:cache-one", "sync");
+    change(&mut host, toml::toml! { trae = true });
+    island.sync(&host, "sync");
+    island.click(&host, "back:cache-one", "sync");
+    island.check(2, &["agy", "cache-one"]);
+    island.sync(&host, "cards");
+    island.check(3, &["cache-one", "cache-b"]);
+    change(&mut host, toml::toml! { trae = false });
+    island.sync(&host, "cards");
+    island.check(2, &["agy", "cache-one"]);
+
+    // 第六张卡跨到第二组。缓存账号的页键不能写入持久化文件。
+    island.wheel(&host, -120);
+    island.check(3, &["cache-b", "cache-two"]);
+    let memory = std::env::var_os("LOCALAPPDATA").unwrap();
+    assert_eq!(
+        fs::read_to_string(PathBuf::from(memory).join("Island/state/quota-page")).unwrap(),
+        "wallets"
+    );
+    island.click(&host, "show:cache-two", "sync");
+    change(&mut host, toml::toml! { trae = true });
+    island.sync(&host, "cards");
+    let back = island.click(&host, "back:cache-two", "sync");
+    assert!(has(&expanded(&back), "2/2"));
+    island.check(1, &["cache-two"]);
+    island.wheel(&host, -120);
+    island.check(2, &[]);
+    island.click(&host, "group", "sync");
+    island.check(1, &["codex", "claude"]);
+
+    // 返回后主动向上翻页，迟到的刷新不能再把用户拉回详情来源页。
+    island.wheel(&host, -120);
+    island.wheel(&host, -120);
+    island.click(&host, "show:cache-one", "sync");
+    island.click(&host, "refresh", "sync");
+    island.click(&host, "back:cache-one", "sync");
+    island.wheel(&host, 120);
+    island.sync(&host, "cards");
+    island.check(2, &["agy", "trae"]);
+    // 目标本身下线时结束详情，回到有效的手动记忆页。
+    island.click(&host, "show:trae", "sync");
+    change(&mut host, toml::toml! { trae = false });
+    island.sync(&host, "cards");
+    island.check(2, &["agy", "cache-one"]);
+
+    // 第二次查看同一张卡后它才下线，旧分页器不能阻止恢复之前手动选中的钱包。
+    island.click(&host, "show:cache-one", "sync");
+    island.click(&host, "back:cache-one", "sync");
+    island.wheel(&host, -120);
+    island.wheel(&host, -120);
+    island.check(4, &[]);
+    island.stage.handle(Input::OutsideDown, island.now);
+    island.sync(&host, "sync");
+    island.click(&host, "compact:cache-one", "sync");
+    island.click(&host, "show:cache-one", "sync");
+    island.click(&host, "refresh", "sync");
+    island.click(&host, "back:cache-one", "sync");
+    island.check(2, &["agy", "cache-one"]);
+    change(&mut host, toml::toml! { muted = ["workbuddy"] });
+    island.sync(&host, "cards");
+    island.check(3, &[]);
+    assert_eq!(host.unload("quota"), UnloadResult::Exited);
+}
+
+#[test]
+fn remembered_fixed_page_restores_its_group_until_the_group_disappears() {
+    let (_guard, f) = fixture(
+        r#"
+environment=false
+trae=true
+wallets=[{id="d", platform="deepseek", key="deepseek"}]
+magpie=true
+linked=[
+    {id="one", provider="workbuddy", slot="magpie.first", enabled=true, pinned=true},
+    {id="b", provider="cursor", slot="magpie.balance", enabled=true, pinned=true},
+    {id="two", provider="workbuddy", slot="magpie.second", enabled=true, pinned=true},
+    {id="tail", provider="gemini", slot="magpie.tail", enabled=true}
+]
+"#,
+    );
+    if !appdata::isolated(&f.dir).unwrap() {
+        return;
+    }
+    let mut host = f.start();
+    present(&host, Some(Presentation::Compact));
+    let mut island = Island::new(&host, step(&host, "cards").unwrap());
+    island.click(&host, "compact:agy", "sync");
+    island.click(&host, "group", "sync");
+    island.check(1, &["trae", "cache-tail"]);
+    island.wheel(&host, -120);
+    island.wheel(&host, 120);
+    assert_eq!(host.unload("quota"), UnloadResult::Exited);
+    let mut host = f.start();
+    present(&host, Some(Presentation::Compact));
+    let mut island = Island::new(&host, step(&host, "cards").unwrap());
+    island.stage.handle(Input::BeginNavigation, island.now);
+    island
+        .stage
+        .handle(Input::Key(NavigationKey::Enter), island.now);
+    let reopened = island.sync(&host, "sync");
+    assert!(has(&expanded(&reopened), "2/2"));
+    island.check(1, &["trae", "cache-tail"]);
+    // 记忆的订阅下线时优先留在该组，整个组消失才退回前一组。
+    change(&mut host, toml::toml! { trae = false });
+    island.sync(&host, "cards");
+    island.check(1, &["cache-tail"]);
+    change(&mut host, toml::toml! { muted = ["gemini"] });
+    island.sync(&host, "cards");
+    island.check(1, &["cache-two", "cache-b"]);
+    change(&mut host, toml::toml! { trae = true });
+    island.sync(&host, "cards");
+    island.check(1, &["cache-two", "cache-b"]);
     assert_eq!(host.unload("quota"), UnloadResult::Exited);
 }
 
