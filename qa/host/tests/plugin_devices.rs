@@ -718,10 +718,10 @@ fn battery_activity_lists_connected_devices_by_charge_and_ends_when_none_remain(
         1920.,
         &Monospace,
     );
-    let mut texts = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
     for primitive in &expanded.primitives {
         if let Paint::Text(run) = &primitive.paint {
-            texts.push(run.text.content.as_ref());
+            texts.push(run.text.content.to_string());
         }
     }
     let joined = texts.join("|");
