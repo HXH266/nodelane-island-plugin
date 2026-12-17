@@ -3,7 +3,7 @@
 @id          devices
 @name        设备电量
 @description 显示蓝牙与 2.4G 无线鼠标、键盘、耳机等设备电量，并提示蓝牙与音频外设连接、断开
-@version     0.3.1
+@version     0.3.2
 @author      NodeLane
 @api         1
 @icon        devices.store/icon.png
@@ -132,11 +132,6 @@ local kinds = {
   wireless   = { symbol = "Bluetooth",  label = "无线设备" },
 }
 
-local function color_or(value, fallback)
-  if type(value) == "string" and value:match("^#%x%x%x%x%x%x$") then return value end
-  return fallback
-end
-
 local function digest(value)
   local hash = 5381
   for i = 1, #value do
@@ -148,11 +143,11 @@ end
 local function battery_tone(level, item)
   if level <= cfg.critical then return cfg.critical_color end
   if level <= cfg.warning then return cfg.warning_color end
-  return (item and item.color) or cfg.battery_color
+  return cfg.battery_color
 end
 
-local function item_tint(item)
-  return (item and item.color) or cfg.accent
+local function item_tint(_)
+  return cfg.accent
 end
 
 local function battery_text(battery, tint)
@@ -221,8 +216,7 @@ local function battery_items(rows)
       list[#list + 1] = {
         id = id, name = name, kind = dev.kind, symbol = info.symbol or "Bluetooth",
         kind_label = info.label, battery = dev.battery,
-        read = opt.read ~= false, compact = opt.compact ~= false,
-        expanded = opt.expanded ~= false, color = color_or(opt.color, nil),
+        show = opt.show ~= false,
       }
     end
   end
@@ -239,8 +233,7 @@ local function same_battery(a, b)
   for i = 1, #a do
     local x, y = a[i], b[i]
     if x.id ~= y.id or x.name ~= y.name or x.kind ~= y.kind or x.symbol ~= y.symbol
-      or x.kind_label ~= y.kind_label or x.battery ~= y.battery or x.read ~= y.read
-      or x.compact ~= y.compact or x.expanded ~= y.expanded or x.color ~= y.color then
+      or x.kind_label ~= y.kind_label or x.battery ~= y.battery or x.show ~= y.show then
       return false
     end
   end
@@ -250,20 +243,16 @@ end
 local function active_items(list)
   local out = {}
   for _, item in ipairs(list) do
-    if item.read ~= false then out[#out + 1] = item end
+    if item.show ~= false then out[#out + 1] = item end
   end
   return out
 end
 
 local function battery_views(state)
   local all = state.devices or {}
-  local active, compact_items, expanded_items = {}, {}, {}
+  local active = {}
   for _, item in ipairs(all) do
-    if item.read ~= false then
-      active[#active + 1] = item
-      if item.compact ~= false then compact_items[#compact_items + 1] = item end
-      if item.expanded ~= false then expanded_items[#expanded_items + 1] = item end
-    end
+    if item.show ~= false then active[#active + 1] = item end
   end
   if #active == 0 then
     local icon = ui.symbol("Battery", { key = "icon", color = cfg.accent })
@@ -274,11 +263,9 @@ local function battery_views(state)
   end
   local accent = cfg.accent
   local first = active[1]
-  -- 收起时优先显示电量最低的设备；用户隐藏全部收起项时退回电池图标。
-  local compact_list = #compact_items > 0 and compact_items or { first }
   local row = { spacing = p.gap.controls, frame = { w = "fit" } }
-  for i = 1, math.min(#compact_list, 2) do
-    local item = compact_list[i]
+  for i = 1, math.min(#active, 2) do
+    local item = active[i]
     local tone = battery_tone(item.battery, item)
     local tint = item_tint(item)
     row[#row + 1] = ui.hstack { spacing = cfg.show_numbers and 4 or 0, frame = { w = "fit" },
@@ -288,8 +275,8 @@ local function battery_views(state)
         style = "label", color = tone, transition = "numeric" }) or nil,
     }
   end
-  if #compact_list > 2 then
-    row[#row + 1] = ui.text("+" .. (#compact_list - 2), { key = "more:compact", style = "caption",
+  if #active > 2 then
+    row[#row + 1] = ui.text("+" .. (#active - 2), { key = "more:compact", style = "caption",
       color = color.secondary })
   end
   local compact = { leading = ui.hstack(row) }
@@ -303,35 +290,30 @@ local function battery_views(state)
   local minimal = battery_ring(first.battery, first_tone, 22, 3, "minimal",
     device_icon(first.kind, 14, item_tint(first), "minimal:icon"))
   local rows = { spacing = 6, align = "start", frame = { w = "fill" } }
-  if #expanded_items == 0 then
-    rows[#rows + 1] = ui.text("未选择在展开页显示的设备", { key = "empty:expanded", style = "caption",
-      color = color.secondary })
-  else
-    for i = 1, math.min(#expanded_items, 4) do
-      local item = expanded_items[i]
-      local tone = battery_tone(item.battery, item)
-      local tint = item_tint(item)
-      rows[#rows + 1] = ui.hstack { spacing = 10, frame = { w = "fill" },
-        device_icon(item.kind, 20, tint, "row:icon:" .. item.id),
-        ui.vstack { align = "start", spacing = 1, frame = { w = "fill" },
-          ui.text(item.name, { key = "row:name:" .. item.id, color = color.primary, frame = { w = "fill" } }),
-          ui.text(item.kind_label, { key = "row:kind:" .. item.id, style = "caption", color = color.secondary }),
+  for i = 1, math.min(#active, 4) do
+    local item = active[i]
+    local tone = battery_tone(item.battery, item)
+    local tint = item_tint(item)
+    rows[#rows + 1] = ui.hstack { spacing = 10, frame = { w = "fill" },
+      device_icon(item.kind, 20, tint, "row:icon:" .. item.id),
+      ui.vstack { align = "start", spacing = 1, frame = { w = "fill" },
+        ui.text(item.name, { key = "row:name:" .. item.id, color = color.primary, frame = { w = "fill" } }),
+        ui.text(item.kind_label, { key = "row:kind:" .. item.id, style = "caption", color = color.secondary }),
+      },
+      ui.hstack { spacing = 6, frame = { w = "fit" },
+        battery_ring(item.battery, tone, 22, 3, "row:ring:" .. item.id, nil),
+        ui.zstack { align = "end", frame = { w = 38 },
+          ui.text(item.battery .. "%", { key = "row:battery:" .. item.id, style = "metric",
+            color = tone, transition = "numeric" }),
         },
-        ui.hstack { spacing = 6, frame = { w = "fit" },
-          battery_ring(item.battery, tone, 22, 3, "row:ring:" .. item.id, nil),
-          ui.zstack { align = "end", frame = { w = 38 },
-            ui.text(item.battery .. "%", { key = "row:battery:" .. item.id, style = "metric",
-              color = tone, transition = "numeric" }),
-          },
-        },
-      }
-    end
-    if #expanded_items > 4 then
-      rows[#rows + 1] = ui.text("另有 " .. (#expanded_items - 4) .. " 台设备", { key = "more:expanded",
-        style = "caption", color = color.secondary })
-    end
+      },
+    }
   end
-  local shown = math.min(#expanded_items, 4)
+  if #active > 4 then
+    rows[#rows + 1] = ui.text("另有 " .. (#active - 4) .. " 台设备", { key = "more:expanded",
+      style = "caption", color = color.secondary })
+  end
+  local shown = math.min(#active, 4)
   local size = (shown <= 1 and "m") or (shown <= 3 and "l") or "xl"
   return {
     active = true,
@@ -393,7 +375,7 @@ end
 local function update_low_alerts(items, quiet)
   local present = {}
   for _, item in ipairs(items) do
-    if item.read ~= false then
+    if item.show ~= false then
       present[item.id] = true
       local previous = low_state[item.id]
       local level = item.battery
@@ -576,12 +558,7 @@ end)
 
 local function device_flags(id)
   local opt = device_options()[id] or {}
-  return {
-    compact = opt.compact ~= false,
-    expanded = opt.expanded ~= false,
-    read = opt.read ~= false,
-    color = color_or(opt.color, cfg.accent),
-  }
+  return { show = opt.show ~= false }
 end
 
 local function update_device_option(id, key, value)
@@ -589,8 +566,7 @@ local function update_device_option(id, key, value)
   local found = false
   for _, opt in ipairs(type(cfg.device_options) == "table" and cfg.device_options or {}) do
     if type(opt) == "table" and type(opt.id) == "string" then
-      local next_opt = { id = opt.id, compact = opt.compact, expanded = opt.expanded,
-        read = opt.read, color = opt.color }
+      local next_opt = { id = opt.id, show = opt.show }
       if opt.id == id then
         next_opt[key] = value
         found = true
@@ -611,7 +587,7 @@ local function device_section(ctx, ui_ctx)
   if #items == 0 then
     return prefs.section {
       title = "设备",
-      description = "连接蓝牙或 2.4G 无线鼠标、键盘、耳机等设备后，可在这里单独选择显示与读取。",
+      description = "连接蓝牙或 2.4G 无线鼠标、键盘、耳机等设备后，可在这里单独选择是否显示。",
       children = { prefs.row { title = "尚未发现带电量数据的设备", icon = "Battery" } },
     }
   end
@@ -620,12 +596,7 @@ local function device_section(ctx, ui_ctx)
     local id = item.id
     local bind = forms.bind {
       id = "device-" .. digest(id),
-      fields = {
-        forms.toggle("compact", "收起时显示"),
-        forms.toggle("expanded", "展开页显示"),
-        forms.toggle("read", "读取电量"),
-        forms.color("color", "主题色", { default = cfg.accent }),
-      },
+      fields = { forms.toggle("show", "显示该设备") },
       values = function() return device_flags(id) end,
       on_change = function(key, value, c)
         local options = update_device_option(id, key, value)
@@ -642,22 +613,14 @@ local function device_section(ctx, ui_ctx)
   end
   return prefs.section {
     title = "设备",
-    description = "按设备选择在收起时、展开页显示，或暂停读取电量。主题色用于该设备图标与正常电量颜色。",
+    description = "关闭后该设备不在灵动岛中显示；全部关闭时不显示电量面板。",
     children = children,
   }
 end
 
 island.preferences { mount = forms.page { tabs = { {
   id = "devices", title = "显示与设备", children = {
-    function()
-      return prefs.section {
-        title = "收起时",
-        description = "灵动岛收起时的设备电量显示预览。",
-        children = {
-          prefs.island_preview { view = battery_views { devices = sample_items() }, accent = cfg.accent },
-        },
-      }
-    end,
+    device_section,
     prefs.settings_section { title = "电量显示", keys = { "show_battery", "show_numbers" } },
     prefs.settings_section {
       title = "电量阈值与颜色",
@@ -668,7 +631,6 @@ island.preferences { mount = forms.page { tabs = { {
       keys = { "notify_connect", "show_disconnected", "notify_battery" },
     },
     prefs.settings_section { title = "外观", keys = { "accent" } },
-    device_section,
   },
 } } } }
 
