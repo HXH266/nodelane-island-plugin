@@ -3,7 +3,7 @@
 @id          stocks
 @name        股票
 @description A 股、港股、美股自选行情，查看分时走势，设置到价和涨跌幅提醒
-@version     0.2.0
+@version     0.2.1
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -342,7 +342,8 @@ local function chart(row, color)
     local q, points = row.q, row.points
     if not q or not points then
         return ui.hstack { frame = { w = "fill", h = 92 }, spacing = 8,
-            row.loading and ui.spinner { size = 16 },
+            -- 加载结束后用 nil 省略控件，布局不能接收 false。
+            row.loading and ui.spinner { size = 16 } or nil,
             text(row.loading and "正在获取分时…" or q and "暂无分时" or row.failed and "暂无报价，请检查代码或网络" or "正在获取行情…", "subtitle", gray) }
     end
     local plot = ui.canvas(320, 74, function(g)

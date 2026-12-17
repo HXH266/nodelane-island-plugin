@@ -226,6 +226,26 @@ fn quotes_selection_minute_cancellation_and_unload() {
 }
 
 #[test]
+fn empty_minutes_survive_switching_away_and_back() {
+    let f = fixture(WATCH);
+    let mut host = f.start();
+    step(&host, "quotes 10.10 4.030");
+    present(&host, Some(Presentation::Expanded));
+    assert!(has(&view_after(&host, "expect sz000001"), "正在获取分时"));
+    let empty = view_after(
+        &host,
+        r#"minutes {"code":0,"data":{"sz000001":{"data":{"date":"20261217","data":[]}}}}"#,
+    );
+    assert!(has(&empty, "暂无分时"));
+    click(&host, &empty, "关注沪深300ETF");
+    let fund = view_after(&host, "expect sh510300");
+    click(&host, &fund, "关注平安银行");
+    // 一分钟内切回不重发请求，仍应显示空态。
+    assert!(has(&view_after(&host, "expect sh510300"), "暂无分时"));
+    assert_eq!(host.unload("stocks"), UnloadResult::Exited);
+}
+
+#[test]
 fn mixed_watchlist_uses_each_markets_session_and_minute_axis() {
     let f = fixture(
         r#"[plugins.stocks.settings]
