@@ -14,7 +14,7 @@ function request:cancel() end
 local quota = {}
 
 ---启动本机订阅查询，最长 15 秒，输出上限 1 MiB。
----@param provider "codex"|"agy"
+---@param provider "codex"|"agy"|"trae"
 ---@return IslandQuotaRequest? request, "missing"|"invalid"|"unavailable"|nil err
 function quota.start(provider) end
 
@@ -31,9 +31,25 @@ function quota.codex_token() end
 ---@return string? token, string? plan_or_error
 function quota.claude_token() end
 
+---只读 DeepSeek Harness 的账户授权与 Models 页保存的 API Key；两者都可能为空串。
+---授权只在签发来源为公开平台时返回，令牌仅用于该平台固定地址。
+---@return string? grant, string? api_key_or_error
+function quota.dsh_token() end
+
+---用系统默认浏览器打开 WorkBuddy 官网登录页；只接受官网登录路径、有唯一 state 的链接。
+---@param url string
+---@return 1|nil ok, "invalid"|"unavailable"|nil err
+function quota.open_url(url) end
+
+---读取当前用户的 Windows 系统代理（Internet Settings 的显式代理，不执行 PAC）。
+---未启用、无效或只配置 PAC 时返回空串。
+---@return string proxy
+function quota.system_proxy() end
+
 ---读取或保存手动翻到的页根 Key。没有有效记录时无返回值。
----@param key? "overview"|"agy"|"wallets"
----@return "overview"|"agy"|"wallets"|nil key, "invalid"|"unavailable"|nil err
+---@alias IslandQuotaPage "overview"|"codex"|"claude"|"agy"|"dsh"|"trae"|"workbuddy"|"traecn"|"traeintl"|"mimoplan"|"glm"|"minimax"|"wallets"
+---@param key? IslandQuotaPage
+---@return IslandQuotaPage? key, "invalid"|"unavailable"|nil err
 function quota.page(key) end
 
 return quota

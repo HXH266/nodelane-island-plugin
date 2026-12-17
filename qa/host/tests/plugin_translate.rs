@@ -446,7 +446,7 @@ fn rate_limit_retains_partial_result_and_manual_resume_completes_over_one_mebiby
     assert!(narrow.primitives.iter().any(|p| {
         matches!(&p.paint, Paint::ScrollText(run)
             if run.content.as_ref() == expected && run.lines.last() == Some(&expected.len())
-                && run.lines.len() as f32 * run.style.metrics().line_height > p.rect.height)
+                && run.max_scroll(p.rect.height) > 0.)
     }));
     let source = click(&host, &last, "toggle");
     assert_eq!(body(&source), start + &part.repeat(85));

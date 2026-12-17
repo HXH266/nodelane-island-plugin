@@ -40,11 +40,15 @@ end
 
 - `quota.codex_token()` 只读 `CODEX_HOME` 或 `%USERPROFILE%\.codex` 的 `auth.json`，返回 ChatGPT 访问令牌、账户 ID 和可选的套餐、订阅到期时间，失败返回 `nil, err`。访问令牌和账户 ID 仅用于向 `https://chatgpt.com/backend-api/wham/usage` 发送禁用跳转的请求，不记录、不保存。核对返回的 `account_id` 后读取 `rate_limit`，仅在 `plan_type` 也匹配时显示 ID token 中的到期时间。插件不自行续期或写回登录凭据。
 - `quota.start("codex")` 通过 `codex app-server` 的 `account/rateLimits/read` 查询，作为本机无可读登录或直接查询失败时的后备（限流时不重试）。返回 RPC 的 `result`，移除 `accountId`。若 ID token 与当前账户和套餐匹配，附上 `subscriptionExpiresAt`（`chatgpt_subscription_active_until`），仅用于展示。
-- `quota.start("agy")` 运行 `agy usage --json` 查询 Antigravity。两种 `start` 都返回单次请求或 `nil, err`，只查找绝对 PATH 目录和默认安装目录，不执行命令脚本。
+- `quota.start("trae")` 通过 `traecli app-server --stdio` 的 `account/rateLimits/read` 查询本机 TRAE CLI 登录，返回移除 `accountId` 后的 `result`。从 PATH 和默认安装目录 `%LOCALAPPDATA%\Programs\TraeCLI\bin` 查找 `traecli.exe` 或 `traecli.cmd` 同目录的 `traex.exe`，登录由 CLI 管理。
+- `quota.start("agy")` 运行 `agy usage --json` 查询 Antigravity。三种 `start` 都返回单次请求或 `nil, err`，只查找绝对 PATH 目录和已知的默认安装目录，不执行命令脚本。
 - `quota.claude_token()` 只读 `CLAUDE_CONFIG_DIR` 或 `%USERPROFILE%\.claude` 下的 `.credentials.json`，返回当前 `claudeAiOauth.accessToken` 和可选的套餐名，失败返回 `nil, err`。令牌仅用于向 `https://api.anthropic.com/api/oauth/usage` 发起禁用跳转的请求，不记录、不保存。`expiresAt` 是令牌有效期。
+- `quota.dsh_token()` 只读 `DSH_HOME` 或 `%USERPROFILE%\.dsh` 的 `.credentials.yaml`，返回 `deepseek-account-platform/default` 的授权令牌和 `refs.DEEPSEEK_API_KEY`，任一为空时返回空串；失败返回 `nil, err`。只有 `kind: grant`、`version: 1` 且 `issuer` 为 `https://platform.deepseek.com` 的授权才会返回，令牌仅用于向 `https://platform.deepseek.com` 的 `/api/v0/users/get_user_summary` 与 `/api/v0/usage/cost?month=&year=` 发禁用跳转的请求，不记录、不保存；后者按当月逐日费用合计今日消耗，失败不影响余额与累计消耗。没有账户授权时可用 Models 页保存的 API Key 查询 `/user/balance`，但只能得到充值与赠送余额。不解析 YAML 序列或块标量。
 - `quota.tokens("codex" | "claude" | "agy")` 返回本机统计请求或 `nil, err`。点开订阅卡才启动。成功结果含累计 `total`，Codex 另有 `sessions`，Claude 和 Antigravity 有 `input`（含缓存）、`output`（含推理），Claude 可能还有统计截止日 `date`。只读 Codex 最新的 `state_*.sqlite`、Claude 的 `stats-cache.json` 或 `GEMINI_CLI_HOME`（默认 `%USERPROFILE%\.gemini`）下的 `antigravity-cli/conversations/*.db`，不返回对话。
 - CLI 和统计请求都每 200 ms 调用 `request:poll()`。等待中无返回值，成功返回 JSON 字节串，失败返回 `nil, err`。超时 15 秒，CLI 输出上限 1 MiB。结束时停止计时器；隐藏、切换设置或卸载时还要 `request:cancel()` 回收子进程或统计线程，可重复取消。
-- `quota.page()` 读取 `%LOCALAPPDATA%\Island\state\quota-page`，无有效记录时无返回值。`quota.page(key)` 保存并返回 `overview`、`agy`（第三个订阅单独成页时）或 `wallets`，失败返回 `nil, err`。
+- `quota.open_url(url)` 用系统默认浏览器打开 WorkBuddy 官网登录页，只接受 `https://www.workbuddy.cn/login?` 开头、带唯一非空 `state` 且不超过 1024 字节的登录地址。成功返回 `1`，失败返回 `nil, err`（`invalid` 或 `unavailable`）。调用方还须核对 `state` 与本次申请一致。
+- `quota.system_proxy()` 只读当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` 的 `ProxyEnable` 和 `ProxyServer`，返回规范化后的系统代理地址（如 `http://127.0.0.1:7890`；支持 `https=`、`http=`、`socks=` 项及 `http://`、`https://`、`socks5://`、`socks5h://` 前缀）；未启用、地址无效或只配置 PAC 时返回空串。插件查询额度时若返回非空地址，经该代理向固定官方地址请求，传输失败后再直连重试一次。WorkBuddy 续期可能轮换令牌，不自动重发。Magpie 始终直连本机。
+- `quota.page()` 读取 `%LOCALAPPDATA%\Island\state\quota-page`，无有效记录时无返回值。`quota.page(key)` 保存并返回 `overview`、`wallets` 或订阅页首卡的固定键（`codex`、`claude`、`agy`、`trae`、`dsh`、`workbuddy`、`traecn`、`traeintl`、`mimoplan`、`glm`、`minimax`），失败返回 `nil, err`。不保存缓存账号标识。
 
 错误为 `missing`（未安装或未登录）、`invalid`（参数或数据无效）、`unavailable`（读写或查询失败）、`timeout`（超时）或 `closed`（已结束）。
 

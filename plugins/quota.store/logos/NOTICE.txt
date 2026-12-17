@@ -1,0 +1,35 @@
+AI 额度插件图标来源
+
+工作台中的第三方品牌图形仅用于标识对应服务。各品牌标识归各自权利人所有。
+以下图形来自 @lobehub/icons-static-svg 1.107.0，按 96×96 渲染并加白色衬底
+https://github.com/lobehub/lobe-icons
+workbuddy, trae, qoder, minimax, modelscope, volcengine, zhipu (glm), bailian, qwen,
+codebuddy, gemini, kiro, openrouter, siliconcloud, hunyuan, doubao, xiaomimimo (mimo),
+cursor, githubcopilot, openai, magpie, zai
+
+其他服务图标
+KK API       https://api.kksj.org/logo.png
+APIKEY.FUN   https://apikey.fun/logo.png
+AIGCDesk     https://api.aigcdesk.com/ (https://s2.loli.net/2026/02/02/FbupeqcxZNg1kvm.png)
+
+MIT License
+
+Copyright (c) 2023 LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

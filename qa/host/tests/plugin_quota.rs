@@ -15,7 +15,7 @@ mod support;
 
 use activity::{button, change, click, expanded, present, step, view_after};
 use island_core::{
-    activity::{ActivityId, HostCommand, Presentation},
+    activity::{ActivityId, ActivitySnapshot, HostCommand, Presentation},
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Slot, ViewPath},
     prefs::{PrefsNode, SettingValue},
     stage::{PageChange, StageEvent},
@@ -26,7 +26,7 @@ use prefs::page;
 use std::{
     fs,
     path::PathBuf,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex, MutexGuard},
 };
 use support::{Fixture, next};
 
@@ -39,12 +39,28 @@ local time, now = os.time, 1800000000 - 3601
 os.time = function(t) if t then return time(t) end return now end
 native.codex_token = function() return nil, "missing" end
 native.claude_token = function() return "login", "Max 5x" end
+-- 只回放授权和代理，不读取真实登录、凭据或代理设置，也不打开浏览器。
+assert(native.open_url("https://example.invalid/") == nil)
+local proxy, wb_timer, opened, fail_write = "", nil, false, false
+native.system_proxy = function() return proxy end
+native.dsh_token = function() return "grant", "" end
+native.open_url = function(url)
+    assert(url == "https://www.workbuddy.cn/login?platform=brimdeck&state=mock")
+    opened = true
+    return 1
+end
 local function job(id, body)
     assert(not jobs[id])
     jobs[id] = true
     return { poll = function() jobs[id] = nil; return body end, cancel = function() jobs[id] = nil end }
 end
 native.start = function(id)
+    if id == "trae" then
+        local limits = [[{"planType":"pro","primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1800000000000},
+            "secondary":{"usedPercent":7,"windowDurationMins":10080},"credits":{"hasCredits":true,"balance":"1234.56"}}]]
+        return job(id, ([[{"personalPlan":{"type":"active","remainingPercent":42.5,"endsAt":1800000000},
+            "rateLimits":%s,"rateLimitsByLimitId":{"trae_personal":%s}}]]):format(limits, limits))
+    end
     if not island.settings.codex then
         -- 只剩其他模型的额度时，旧 Gemini 卡不能继续占位。
         local gemini = now < 1800000000 and [[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.7,"reset_time":"2027-01-15T08:00:00Z"},]] or ""
@@ -61,6 +77,7 @@ native.start = function(id)
         ]}}}]])
 end
 native.tokens = function(id)
+    assert(id == "codex" or id == "claude" or id == "agy")
     return job("tokens:" .. id, [[{"total":1245300,"input":1200000,"output":45300}]])
 end
 island.every = function(ms, fn)
@@ -74,13 +91,35 @@ island.every = function(ms, fn)
     return {cancel = function() polls[fn] = nil end}
 end
 island.after = function(ms, fn)
+    if ms == 2000 then
+        assert(not wb_timer)
+        wb_timer = fn
+        return {cancel = function() wb_timer = nil end}
+    end
     assert(not timer and ms > 0 and ms <= 300000)
     timer = fn
     return {cancel = function() timer = nil end}
 end
 os.getenv = function(k) if k == "MIMO_API_KEY" then return "mimo" end end
 island.secrets.has = function() return true end
-island.secrets.get = function(slot) return slot:match("^forms%.") and "deepseek" or slot end
+local saved = {}
+island.secrets.get = function(slot)
+    if slot:match("^workbuddy%.") then return saved[slot] end
+    if slot:match("^magpie%.") then return slot:sub(8) end
+    return slot:match("^forms%.") and "deepseek" or slot
+end
+island.secrets.set = function(slot, value)
+    -- 模拟分片已写完、最后切换索引时失败。
+    assert(#value <= 2560 and not (fail_write and slot == "workbuddy.session"))
+    saved[slot] = value
+end
+island.secrets.list = function()
+    local slots = {}
+    for slot in pairs(saved) do slots[#slots + 1] = slot end
+    return slots
+end
+island.secrets.delete = function(slot) saved[slot] = nil end
+local wb = "https://www.workbuddy.cn"
 local expected = {
     ["https://chatgpt.com/backend-api/wham/usage"] = "desktop",
     ["https://api.anthropic.com/api/oauth/usage"] = "login",
@@ -88,10 +127,118 @@ local expected = {
     ["https://api.moonshot.cn/v1/users/me/balance"] = "kimi",
     ["https://api.stepfun.com/v1/accounts"] = "stepfun",
     ["https://api.xiaomimimo.com/v1/platform/balance"] = "mimo",
+    ["https://token-plan-cn.xiaomimimo.com/v1/platform/token_plan"] = "tp-test",
+    ["https://open.bigmodel.cn/api/monitor/usage/quota/limit"] = "glm",
+    ["https://api.minimax.cn/v1/token_plan/remains"] = "minimax",
+    ["https://api.trae.cn/trae/api/v2/pay/ide_user_ent_usage"] = "traecn",
+    ["https://api-sg-central.trae.ai/trae/api/v1/pay/ide_user_ent_usage"] = "traeintl",
+    ["https://platform.deepseek.com/api/v0/users/get_user_summary"] = "summary",
+    [wb .. "/v2/plugin/auth/state?platform=brimdeck"] = "state",
+    [wb .. "/v2/plugin/auth/token?state=mock"] = "wb_token",
+    [wb .. "/v2/plugin/accounts"] = "wb_accounts",
+    [wb .. "/v2/plugin/auth/token/refresh"] = "renew",
+    [wb .. "/billing/meter/get-user-resource-summary"] = "billing",
 }
 island.on("step", function(mode)
     if mode == "idle" then
-        assert(not next(jobs) and not next(polls) and not next(pending) and not timer and not tick)
+        assert(not next(jobs) and not next(polls) and not next(pending) and not timer and not tick and not wb_timer)
+    elseif mode == "trae" then
+        assert(jobs.trae)
+        for fn in pairs(polls) do fn() end
+        assert(not next(jobs) and not next(pending))
+    elseif mode == "regions" or mode == "regional_cache" then
+        assert(not next(jobs))
+        if mode == "regions" then
+            pending.traecn({status=200,body=[[{"user_entitlement_pack_list":[{"product_type":0},{"product_type":4}],
+                "credit_category_summaries":[{"earliest_expire_time_ms":1800000000000}],
+                "total_balance":75,"total_quota":100}]]})
+        else
+            assert(not pending.traecn)
+            local accounts = {}
+            for i = 1, 6 do
+                accounts[i] = ([[{"provider":"trae-cn","pin":"pin%d","windows":[{"name":"Credits","remaining":%d}]}]]):format(i, i)
+            end
+            pending.cache({status=200,body='{"object":"list","data":[' .. table.concat(accounts, ",") .. ']}'})
+        end
+        pending.traeintl({status=200,body=[[{"user_entitlement_pack_list":[
+            {"entitlement_base_info":{"quota":{"basic_usage_limit":20}},"usage":{"basic_usage_amount":10}}]}]]})
+        assert(not next(pending))
+    elseif mode == "proxy" then
+        proxy = "http://127.0.0.1:8888"
+    elseif mode == "harness" or mode == "cost_error" then
+        pending.proxy(nil, "timeout")
+        pending.summary({status=200,body=[[{"code":0,"data":{"biz_code":0,"biz_data":{
+            "normal_wallets":[{"currency":"CNY","balance":8.25}],"total_costs":[{"currency":"CNY","amount":12.5}]}}}]]})
+        if mode == "cost_error" then
+            pending.today({status=429})
+        else
+            local day = os.date("%Y-%m-%d", now)
+            pending.today({status=200,body=([[{"code":0,"data":{"biz_code":0,"biz_data":[
+                {"currency":"CNY","days":[{"date":"%s","data":[{"usage":[{"amount":1.25}]},{"usage":[{"amount":2}]}]}]}
+            ]}}]]):format(day)})
+        end
+        assert(not next(pending))
+    elseif mode == "wrong_state" then
+        pending.state({status=200,body=[[{"code":0,"data":{"state":"mock","authUrl":"https://www.workbuddy.cn/login?state=mock-extra"}}]]})
+        assert(not opened and not wb_timer)
+    elseif mode == "authorize" or mode == "wait" then
+        pending.state({status=200,body=[[{"code":0,"data":{"state":"mock","authUrl":"https://www.workbuddy.cn/login?platform=brimdeck&state=mock"}}]]})
+        assert(opened and wb_timer)
+        if mode == "authorize" then
+            local poll = wb_timer
+            wb_timer = nil
+            poll()
+            pending.wb_token({status=200,body=([[{"code":0,"data":{"accessToken":"%s","refreshToken":"wb-refresh"}}]]):format(("t"):rep(2700))})
+            pending.wb_accounts({status=200,body=[[{"code":0,"data":{"accounts":[{"uid":"person"}]}}]]})
+            assert(#island.secrets.list() >= 3 and not next(pending))
+        end
+    elseif mode == "renew" or mode == "write_error" then
+        pending.billing({status=401})
+        fail_write = mode == "write_error"
+        pending.renew({status=200,body=[[{"code":0,"data":{"accessToken":"wb-new"}}]]})
+        fail_write = false
+        if mode == "renew" then
+            pending.billing({status=200,body=[[{"code":0,"data":{"SubscriptionPackageName":"专业版",
+                "CreditGroups":[{"CycleTotalCapacity":200,"CycleRemainCapacity":72}]}}]]})
+        else
+            assert(#island.secrets.list() == 3)
+        end
+        assert(not next(pending))
+    elseif mode == "logged_out" then
+        assert(not next(saved) and not next(pending) and not wb_timer)
+    elseif mode == "domestic" then
+        pending["tp-test"]({status=200, body=[[{"object":"token_plan","quota":{"total_credits":200,"remaining_credits":130},"period":{"end_at":"2027-02-15 08:00:00"}}]]})
+        pending.glm({status=200, body=[[{"data":{"limits":[{"type":"TOKENS_LIMIT","percentage":26}]}}]]})
+        pending.minimax({status=200, body=[[{"model_remains":[{"current_interval_total_count":100,"current_interval_usage_count":75,"current_interval_remaining_percent":25}]}]]})
+        assert(not next(pending))
+    elseif mode == "unread" then
+        pending.cache({status=200, body=[[{"object":"list","data":[
+            {"provider":"antigravity","pin":"first","windows":[{"name":"5 hours","remaining":100,"notReadSince":"2027-01-15T08:00:00Z"}]}
+        ]}]]})
+        assert(not next(jobs))
+    elseif mode == "discover" then
+        assert(not next(jobs))
+        pending.cache({status=200, body=[[{"object":"list","data":[
+            {"provider":"workbuddy","pin":"private-one","windows":[
+                {"name":"Total credits","unit":"credits","limit":200,"amount":60,"remaining":70}]},
+            {"provider":"workbuddy","pin":"private-two","windows":[{"name":"Credits","remaining":30}]},
+            {"provider":"trae-cn","pin":"private-two","windows":[{"name":"Credits","remaining":32}]},
+            {"provider":"volcengine","pin":"private-error","error":"offline","windows":[]},
+            {"provider":"stepfun-cn","pin":"private-duplicate","kind":"plan","error":"offline","windows":[]},
+            {"provider":"stepfun-cn","pin":"private-duplicate","kind":"balance","balance":"¥8.12","windows":[]}
+        ]}]]})
+    elseif mode == "cache" then
+        assert(not next(jobs))
+        pending.cache({status=200, body=[[{"object":"list","data":[
+            {"provider":"workbuddy","pin":"first","windows":[
+                {"name":"Credits","remaining":80,"aside":true},
+                {"name":"Extra credits","remaining":60,"aside":true},
+                {"name":"Total credits","unit":"credits","limit":200,"amount":60,"remaining":70}]},
+            {"provider":"workbuddy","pin":"second","balance":"¥7.23"},
+            {"provider":"workbuddy","pin":"second","windows":[{"name":"Credits","remaining":30}]},
+            {"provider":"workbuddy","pin":"off","windows":[{"name":"Credits","remaining":99}]}
+        ]}]]})
+        assert(not timer and not next(pending))
     elseif mode == "signin" then
         native.codex_token = function() return "desktop", "current", "plus", "2027-02-15T16:00:00Z" end
     elseif pending.desktop and mode ~= "sync" then
@@ -140,8 +287,28 @@ island.on("step", function(mode)
     island.activity { id = "receipt" }
 end)
 return { request_async = function(opts, callback)
-    local id = assert(expected[opts.url])
-    assert(not opts.follow_redirects and opts.headers.Authorization == "Bearer " .. id)
+    if opts.url == "http://127.0.0.1:3425/v1/magpie/quotas?kept=1&holds=0" then
+        assert(not pending.cache and opts.proxy == "" and not opts.follow_redirects and not opts.headers)
+        pending.cache = function(...) pending.cache = nil; callback(...) end
+        return function() pending.cache = nil end
+    end
+    local id = expected[opts.url]
+    if opts.url:match("^https://platform%.deepseek%.com/api/v0/usage/cost%?month=%d+&year=%d+$") then id = "today" end
+    assert(id and not opts.follow_redirects)
+    local auth = opts.headers.Authorization
+    if id == "traecn" or id == "traeintl" then
+        assert(auth == "Cloud-IDE-JWT " .. id and opts.method == "POST")
+        assert(opts.headers["X-User-Region"] == (id == "traecn" and "CN" or nil))
+    elseif id == "summary" or id == "today" then
+        assert(not auth and opts.headers["x-dsh-auth-token"] == "grant")
+        if id == "summary" and opts.proxy == proxy then id = "proxy"
+        elseif id == "summary" then assert(opts.proxy == "") end
+    elseif id == "state" or id == "wb_token" then assert(not auth)
+    elseif id == "wb_accounts" then assert(auth == "Bearer " .. ("t"):rep(2700))
+    elseif id == "billing" then
+        assert(opts.headers["X-User-Id"] == "person" and (auth == "Bearer " .. ("t"):rep(2700) or auth == "Bearer wb-new"))
+    elseif id == "renew" then assert(not auth and opts.headers["X-Refresh-Token"] == "wb-refresh")
+    else assert(auth == (id == "glm" and id or "Bearer " .. id)) end
     if id == "desktop" then assert(opts.headers["ChatGPT-Account-Id"] == "current") end
     if id == "login" then assert(opts.headers["anthropic-beta"] == "oauth-2025-04-20") end
     assert(not pending[id])
@@ -150,7 +317,10 @@ return { request_async = function(opts, callback)
 end }
 "#;
 
-fn fixture(settings: &str) -> Fixture {
+fn fixture(settings: &str) -> (MutexGuard<'static, ()>, Fixture) {
+    // 同进程并发加载十多套影子 DLL 会阻塞消息泵超过 2 秒。串行回放，保留宿主看门狗检查。
+    static REPLAY: Mutex<()> = Mutex::new(());
+    let guard = REPLAY.lock().unwrap_or_else(|e| e.into_inner());
     const LIBS: [&str; 2] = ["json", "quota"];
     static DLL: LazyLock<PathBuf> = LazyLock::new(|| cdylib::build(&LIBS, false));
     let f = Fixture::new();
@@ -162,11 +332,10 @@ fn fixture(settings: &str) -> Fixture {
     .unwrap();
     let root = f.dir.join("plugins");
     fs::create_dir_all(root.join("quota.store/logos")).unwrap();
-    for name in [
-        "codex", "claude", "agy", "deepseek", "kimi", "stepfun", "mimo",
-    ] {
-        let file = format!("quota.store/logos/{name}.png");
-        fs::copy(format!("../../plugins/{file}"), root.join(file)).unwrap();
+    for entry in fs::read_dir("../../plugins/quota.store/logos").unwrap() {
+        let entry = entry.unwrap();
+        let path = root.join("quota.store/logos").join(entry.file_name());
+        fs::copy(entry.path(), path).unwrap();
     }
     fs::copy(
         "../../plugins/quota.store/icon.png",
@@ -174,7 +343,7 @@ fn fixture(settings: &str) -> Fixture {
     )
     .unwrap();
     f.install_modules(&DLL, &LIBS);
-    f
+    (guard, f)
 }
 
 fn activity_id() -> ActivityId {
@@ -205,7 +374,7 @@ fn rings(view: &Layout, page: Option<u8>) -> usize {
 
 #[test]
 fn subscriptions_wallets_remember_page_and_cancel() {
-    let f = fixture(
+    let (_guard, f) = fixture(
         r#"
     wallets = [{ id="a", platform="deepseek", key="deepseek" }, { id="b", platform="kimi", key="kimi" }, { id="c", platform="stepfun", key="stepfun" }]
     "#,
@@ -268,7 +437,26 @@ fn subscriptions_wallets_remember_page_and_cancel() {
     else {
         panic!()
     };
-    assert_eq!(pages.len(), 3);
+    // 恢复钱包、从详情返回和重新展开只能改首显位置，不能把目标页移到首位。
+    let check_pages = |s: &ActivitySnapshot, expected: u8| {
+        let ViewKind::Pager {
+            pages,
+            initial_page,
+            ..
+        } = &s.views.expanded.bottom.as_ref().unwrap().kind
+        else {
+            panic!()
+        };
+        assert_eq!(*initial_page, expected);
+        assert_eq!(
+            pages
+                .iter()
+                .map(|page| page.common.key.as_ref().unwrap().0.as_ref())
+                .collect::<Vec<_>>(),
+            ["overview", "agy", "wallets"]
+        );
+    };
+    check_pages(&first, 0);
     assert_eq!(open_from[&"compact:agy".into()].0.as_ref(), "agy");
     assert_eq!(open_from[&"compact:claude".into()].0.as_ref(), "overview");
     assert_eq!(open_from[&"amount".into()].0.as_ref(), "wallets");
@@ -284,9 +472,11 @@ fn subscriptions_wallets_remember_page_and_cancel() {
         key: pages[2].common.key.clone(),
     })));
     present(&host, Some(Presentation::Compact));
-    assert!(on_page(&view_after(&host, "sync"), 0, "¥18.60"));
+    check_pages(&step(&host, "sync").unwrap(), 2);
     present(&host, Some(Presentation::Expanded));
-    click(&host, &view_after(&host, "sync"), "查看 Antigravity 详情");
+    let reopened = step(&host, "sync").unwrap();
+    check_pages(&reopened, 2);
+    click(&host, &expanded(&reopened), "查看 Antigravity 详情");
     let v = view_after(&host, "tokens");
     for expected in [
         "Antigravity",
@@ -312,10 +502,12 @@ fn subscriptions_wallets_remember_page_and_cancel() {
     assert_eq!(back.rect.x, tokens.rect.x);
     click(&host, &v, "返回订阅");
     let back = step(&host, "sync").unwrap();
-    let ViewKind::Pager { pages, .. } = &back.views.expanded.bottom.as_ref().unwrap().kind else {
-        panic!()
-    };
-    assert_eq!(pages[0].common.key.as_ref().unwrap().0.as_ref(), "agy");
+    check_pages(&back, 1);
+    present(&host, Some(Presentation::Compact));
+    check_pages(&step(&host, "sync").unwrap(), 2);
+    present(&host, Some(Presentation::Expanded));
+    let back = step(&host, "sync").unwrap();
+    check_pages(&back, 2);
     click(&host, &expanded(&back), "刷新额度与余额");
     let failed = view_after(&host, "bad");
     assert!(on_page(&failed, 2, "DeepSeek · 密钥无效") && on_page(&failed, 2, "¥18.60"));
@@ -329,14 +521,20 @@ fn subscriptions_wallets_remember_page_and_cancel() {
     let mut host = f.start();
     // 重启后在首批数据返回前就展开，也能恢复钱包页。
     present(&host, Some(Presentation::Expanded));
-    let initial = view_after(&host, "ok");
-    assert!(on_page(&initial, 0, "¥18.60"));
-    click(&host, &initial, "刷新额度与余额");
+    let initial = step(&host, "ok").unwrap();
+    check_pages(&initial, 2);
+    click(&host, &expanded(&initial), "刷新额度与余额");
     // 切换设置应取消尚未完成的旧批次。
-    change(
-        &mut host,
-        toml::toml! { wallets = [] environment = false agy = false },
-    );
+    change(&mut host, toml::toml! { wallets = [] environment = false });
+    let no_wallet = step(&host, "plans").unwrap();
+    assert!(matches!(
+        no_wallet.views.expanded.bottom.as_ref().unwrap().kind,
+        ViewKind::Pager {
+            initial_page: 0,
+            ..
+        }
+    ));
+    change(&mut host, toml::toml! { agy = false });
     let only_plans = step(&host, "plans").unwrap();
     assert!(!matches!(
         only_plans.views.expanded.bottom.as_ref().unwrap().kind,
@@ -349,8 +547,313 @@ fn subscriptions_wallets_remember_page_and_cancel() {
 }
 
 #[test]
+fn trae_local_login_obeys_cli_switch_and_explicit_regions_take_precedence() {
+    let (_guard, f) = fixture(
+        "codex=false\nclaude=false\nagy=false\nenvironment=false\ntrae=true\nbackground_cli=false",
+    );
+    let mut host = f.start();
+    present(&host, Some(Presentation::Expanded));
+    let initial = view_after(&host, "sync");
+    click(&host, &initial, "刷新额度与余额");
+    let cli = view_after(&host, "trae");
+    for label in ["TRAE CLI", "Pro", "1234.56 积分", "43%", "88%"] {
+        assert!(has(&cli, label), "缺少 {label}");
+    }
+    assert_eq!(rings(&cli, None), 2);
+    click(&host, &cli, "查看 TRAE CLI 详情");
+    let detail = view_after(&host, "sync");
+    assert!(has(&detail, "93%") && !has(&detail, "查看更多周期") && !has(&detail, "Token"));
+    click(&host, &detail, "返回订阅");
+    change(&mut host, "automatic=false".parse().unwrap());
+    assert!(has(&view_after(&host, "reset"), "等待重置"));
+    step(&host, "idle");
+    change(
+        &mut host,
+        r#"
+automatic=true
+background_cli=true
+wallets=[
+    {id="cn", platform="traecn", key="traecn", enabled=true},
+    {id="intl", platform="traeintl", key="traeintl", enabled=true}
+]
+"#
+        .parse()
+        .unwrap(),
+    );
+    let v = view_after(&host, "regions");
+    for label in [
+        "TRAE CN",
+        "Pro+",
+        "75 / 100 积分",
+        "到期",
+        "TRAE 国际版",
+        "$10.00 / $20.00",
+        "50%",
+    ] {
+        assert!(has(&v, label), "缺少 {label}");
+    }
+    assert!(!has(&v, "TRAE CLI"));
+    // 国区改用缓存后依然查询国际版。七张卡分两组，最后一张可独立打开。
+    let accounts = (1..=6)
+        .map(|i| {
+            format!(
+                r#"{{id="t{i}", provider="trae-cn", alias="国区{i}", slot="magpie.pin{i}", enabled=true}}"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    change(
+        &mut host,
+        format!("magpie=true\nlinked=[{accounts}]").parse().unwrap(),
+    );
+    let v = view_after(&host, "regional_cache");
+    assert!(on_page(&v, 0, "TRAE 国际版") && on_page(&v, 0, "国区1"));
+    assert!(on_page(&v, 2, "国区5") && !has(&v, "国区6"));
+    click(&host, &v, "下一组账号");
+    let v = view_after(&host, "sync");
+    assert!(has(&v, "国区6") && has(&v, "6%") && !has(&v, "国区5"));
+    click(&host, &v, "查看 国区6 详情");
+    assert!(has(&view_after(&host, "sync"), "Magpie 缓存"));
+    assert_eq!(host.unload("quota"), UnloadResult::Exited);
+}
+
+#[test]
+fn harness_retries_direct_and_keeps_the_balance_when_cost_fails() {
+    let (_guard, f) = fixture("codex=false\nclaude=false\nagy=false\nenvironment=false\ndsh=true");
+    let mut host = f.start();
+    step(&host, "proxy");
+    present(&host, Some(Presentation::Expanded));
+    let v = view_after(&host, "harness");
+    for label in ["DeepSeek Harness", "¥8.25", "¥12.50", "¥3.25"] {
+        assert!(has(&v, label), "缺少 {label}");
+    }
+    assert_eq!(rings(&v, None), 0);
+    click(&host, &v, "刷新额度与余额");
+    let v = view_after(&host, "cost_error");
+    assert!(has(&v, "¥8.25") && has(&v, "¥12.50") && !has(&v, "¥3.25"));
+    click(&host, &v, "查看 DeepSeek Harness 详情");
+    let detail = view_after(&host, "sync");
+    assert!(has(&detail, "现金") && !has(&detail, "Token"));
+    assert_eq!(host.unload("quota"), UnloadResult::Exited);
+}
+
+fn workbuddy_action(session: &island_script::PrefsSession, label: &str) {
+    let p = page(session);
+    assert!(!format!("{p:?}").contains("wb-refresh"));
+    let PrefsNode::Section { children, .. } = p.tabs[0].children[0].content() else {
+        panic!()
+    };
+    for node in children {
+        if let PrefsNode::Section {
+            title, children, ..
+        } = node.content()
+            && title == "WorkBuddy 官网登录"
+            && let PrefsNode::ActionGroup(actions) = children.last().unwrap().content()
+        {
+            assert_eq!(actions[0].label, label);
+            assert!(session.action(actions[0].on_click.clone(), None));
+            return;
+        }
+    }
+    panic!("找不到 WorkBuddy 授权操作");
+}
+
+#[test]
+fn workbuddy_authorization_renews_atomically_and_logout_erases_manual_readings() {
+    let (_guard, f) =
+        fixture("codex=false\nclaude=false\nagy=false\nenvironment=false\nautomatic=false");
+    let mut host = f.start();
+    present(&host, Some(Presentation::Expanded));
+    let initial = view_after(&host, "sync");
+    let session = host.router().open_preferences("quota").unwrap().unwrap();
+    workbuddy_action(&session, "登录");
+    step(&host, "wrong_state");
+    workbuddy_action(&session, "登录");
+    step(&host, "authorize");
+    click(&host, &initial, "刷新额度与余额");
+    let failed = view_after(&host, "write_error");
+    assert!(has(&failed, "无法保存登录凭据"));
+    // 写入失败没有删除旧登录，下一次刷新仍能续期。
+    click(&host, &failed, "刷新额度与余额");
+    let v = view_after(&host, "renew");
+    assert!(has(&v, "专业版") && has(&v, "72 / 200 积分") && has(&v, "36%"));
+    change(
+        &mut host,
+        r#"
+magpie=true
+linked=[{id="one", provider="workbuddy", slot="magpie.first", enabled=true}]
+"#
+        .parse()
+        .unwrap(),
+    );
+    let empty = view_after(&host, "sync");
+    click(&host, &empty, "刷新额度与余额");
+    let cache = view_after(&host, "cache");
+    assert!(has(&cache, "70%") && !has(&cache, "36%"));
+    change(&mut host, "linked=[]".parse().unwrap());
+    let empty = view_after(&host, "sync");
+    click(&host, &empty, "刷新额度与余额");
+    // 设置页仍开着，解除最后一个关联后，手动刷新同时触发缓存发现。
+    step(&host, "discover");
+    assert!(has(&view_after(&host, "renew"), "36%"));
+    workbuddy_action(&session, "退出登录");
+    assert!(!has(&view_after(&host, "logged_out"), "36%"));
+    workbuddy_action(&session, "登录");
+    step(&host, "wait");
+    change(&mut host, "sync=false".parse().unwrap());
+    step(&host, "idle");
+    drop(session);
+    assert_eq!(host.unload("quota"), UnloadResult::Exited);
+}
+
+#[test]
+fn first_open_discovers_accounts_and_can_enable_readable_ones_together() {
+    let (_guard, f) =
+        fixture("codex=false\nclaude=false\nagy=false\nenvironment=false\nmagpie=true");
+    let (mut host, rx) = f.start_with_drafts();
+    let session = host.router().open_preferences("quota").unwrap().unwrap();
+    let _initial = page(&session);
+    step(&host, "discover");
+    let discovered = page(&session);
+    let PrefsNode::Section { children, .. } = discovered.tabs[1].children[0].content() else {
+        panic!()
+    };
+    let labels = format!("{children:?}");
+    assert!(labels.contains("140 积分") && labels.contains("30%"));
+    assert!(labels.contains("¥8.12"));
+    assert!(labels.contains("***one") && labels.contains("***two"));
+    assert!(!labels.contains("private-"));
+    assert!(rx.try_recv().is_err());
+    let PrefsNode::Action(enable) = children[1].content() else {
+        panic!()
+    };
+    assert!(session.action(enable.on_click.clone(), None));
+    let saved = page(&session);
+    let PrefsNode::Section { children, .. } = saved.tabs[1].children[0].content() else {
+        panic!()
+    };
+    let PrefsNode::Collection { items, .. } = children[1].content() else {
+        panic!()
+    };
+    assert_eq!(items.len(), 4);
+    assert!(items[0].on_toggle.is_some());
+    assert!(session.action(items[1].on_edit.clone().unwrap(), None));
+    let editor = page(&session);
+    let PrefsNode::Section { title, actions, .. } = editor.tabs[1].children[0].content() else {
+        panic!()
+    };
+    assert_eq!(title, "WorkBuddy 2");
+    assert!(session.action(actions[0].on_click.clone(), None));
+    let _accounts = page(&session);
+    let draft = rx.try_recv().unwrap();
+    let linked = draft.settings["linked"].as_array().unwrap();
+    assert_eq!(linked.len(), 4);
+    assert!(linked.iter().all(|a| a["enabled"].as_bool() == Some(true)));
+    assert_eq!(draft.secrets.len(), 4);
+    assert!(!draft.settings.to_string().contains("private-"));
+    drop(session);
+    assert_eq!(host.unload("quota"), UnloadResult::Exited);
+}
+
+#[test]
+fn domestic_plans_have_separate_credentials_and_remaining_semantics() {
+    let (_guard, f) = fixture(
+        r#"
+codex=false
+claude=false
+agy=false
+environment=false
+wallets=[
+  {id="a", platform="mimoplan", key="tp-test", enabled=true},
+  {id="b", platform="glm", key="glm", enabled=true},
+  {id="c", platform="minimax", key="minimax", enabled=true},
+  {id="d", platform="mimo", key="mimo", enabled=false}
+]
+"#,
+    );
+    let mut host = f.start();
+    present(&host, Some(Presentation::Expanded));
+    let v = view_after(&host, "domestic");
+    for label in ["剩余 130 积分", "65%", "74%", "25%"] {
+        assert!(has(&v, label), "缺少 {label}");
+    }
+    assert_eq!(host.unload("quota"), UnloadResult::Exited);
+}
+
+#[test]
+fn cache_reset_and_source_pause_never_fall_back_to_cli() {
+    let (_guard, f) = fixture(
+        r#"
+codex=false
+claude=false
+environment=false
+magpie=true
+linked=[{id="one", provider="antigravity", slot="magpie.first", enabled=true}]
+"#,
+    );
+    let mut host = f.start();
+    present(&host, Some(Presentation::Expanded));
+    let v = view_after(&host, "unread");
+    assert!(has(&v, "重置后未读取") && !has(&v, "100%"));
+    change(&mut host, "magpie=false".parse().unwrap());
+    present(&host, None);
+    step(&host, "idle");
+    assert_eq!(host.unload("quota"), UnloadResult::Exited);
+}
+
+#[test]
+fn manual_cache_is_per_account_and_pausing_cancels_the_batch() {
+    let (_guard, f) = fixture(
+        r#"
+codex=false
+claude=false
+agy=false
+environment=false
+automatic=false
+magpie=true
+linked=[
+  {id="one", provider="workbuddy", alias="WB1", slot="magpie.first", enabled=true},
+  {id="two", provider="workbuddy", alias="WB2", slot="magpie.second", enabled=true},
+  {id="three", provider="workbuddy", alias="WB3", slot="magpie.off", enabled=false}
+]
+"#,
+    );
+    let mut host = f.start();
+    present(&host, Some(Presentation::Expanded));
+    let initial = view_after(&host, "sync");
+    step(&host, "idle");
+    click(&host, &initial, "刷新额度与余额");
+    let view = view_after(&host, "cache");
+    assert!(has(&view, "剩余 140 积分") && has(&view, "70%") && has(&view, "30%"));
+    assert!(has(&view, "¥7.23") && !has(&view, "今日消耗"));
+    assert!(!has(&view, "99%") && !has(&view, "80%"));
+    click(&host, &view, "查看 WB1 详情");
+    let detail = view_after(&host, "sync");
+    assert!(has(&detail, "额外积分") && has(&detail, "60%"));
+    click(&host, &detail, "刷新额度与余额");
+    change(&mut host, "sync=false".parse().unwrap());
+    let paused = view_after(&host, "idle");
+    assert!(has(&paused, "额度同步已暂停"));
+    click(&host, &paused, "刷新额度与余额");
+    step(&host, "idle");
+    assert_eq!(host.unload("quota"), UnloadResult::Exited);
+}
+
+#[test]
+fn background_refresh_can_skip_all_cli_launches() {
+    let (_guard, f) = fixture("claude=false\nenvironment=false\nbackground_cli=false");
+    let mut host = f.start();
+    present(&host, Some(Presentation::Expanded));
+    let view = view_after(&host, "sync");
+    assert!(has(&view, "Codex · 需手动刷新"));
+    click(&host, &view, "刷新额度与余额");
+    assert!(has(&view_after(&host, "solo"), "30%"));
+    assert_eq!(host.unload("quota"), UnloadResult::Exited);
+}
+
+#[test]
 fn one_weekly_subscription_resets_and_hiding_cancels_details() {
-    let f = fixture("claude=false\nenvironment=false");
+    let (_guard, f) = fixture("claude=false\nenvironment=false");
     let mut host = f.start();
     present(&host, Some(Presentation::Expanded));
     let view = view_after(&host, "solo");
@@ -371,7 +874,7 @@ fn one_weekly_subscription_resets_and_hiding_cancels_details() {
 
 #[test]
 fn antigravity_never_fills_missing_gemini_windows_from_other_models() {
-    let f = fixture("codex=false\nclaude=false\nenvironment=false");
+    let (_guard, f) = fixture("codex=false\nclaude=false\nenvironment=false");
     let mut host = f.start();
     present(&host, Some(Presentation::Expanded));
     let view = view_after(&host, "solo");
@@ -386,7 +889,7 @@ fn antigravity_never_fills_missing_gemini_windows_from_other_models() {
 
 #[test]
 fn codex_desktop_login_survives_a_failed_first_lookup_and_recovers() {
-    let f = fixture("agy=false\nenvironment=false");
+    let (_guard, f) = fixture("agy=false\nenvironment=false");
     let mut host = f.start();
     step(&host, "signin");
     // 未显示胶囊时，直接打开设置也会触发识别。
@@ -426,7 +929,7 @@ fn codex_desktop_login_survives_a_failed_first_lookup_and_recovers() {
 
 #[test]
 fn add_and_replace_deepseek_with_only_a_secret() {
-    let f = fixture("codex=false\nclaude=false\nagy=false\nenvironment=false");
+    let (_guard, f) = fixture("codex=false\nclaude=false\nagy=false\nenvironment=false");
     let (mut host, rx) = f.start_with_drafts();
     let session = host.router().open_preferences("quota").unwrap().unwrap();
     let main = page(&session);
