@@ -48,7 +48,7 @@ StoneLeaves 并行查询实况（`realtime`）、24 小时（`24h`）和 7 天�
 
 启动、展开和预览都不读取设备位置。[电脑定位](../modules/system.md#单次定位)由 Windows 在授权后选用 GPS、Wi-Fi 或蜂窝网络。仅在获取新位置时，插件将取整到 0.1° 的经纬度发送给 [BigDataCloud](https://www.bigdatacloud.com/free-api/free-reverse-geocode-to-city-api) 查询城市名。优先显示城市，其次显示当地地名，不采纳 IP 定位结果。取消定位或离开页面会取消查名。设置保存是否已尝试、城市列表和顺序；定位项只保留最近一次的大致坐标、名称和时间，删除该项即可移除。
 
-点搜索仅把输入词交给 [OpenStreetMap Nominatim](https://nominatim.org/release-docs/latest/api/Search/)，只查居民点和行政区，不边输边查。查询天气时只向所选源发送当前地点的中心坐标或电脑定位的大致坐标，预报只在内存中缓存。插件不读取凭据，天气请求不附带身份请求头。换城会取消旧天气请求，关闭偏好页会取消搜索，已发送的数据无法撤回。
+点「搜索城市」才把输入的地名发给 [Photon](https://photon.komoot.io/)，只查居民点和行政区，结果显示当地名称。查询天气时只向所选源发送当前地点的中心坐标或电脑定位的大致坐标，预报只在内存中缓存。插件不读取凭据，天气请求不附带身份请求头。换城会取消旧天气请求，关闭偏好页会取消搜索，已发送的数据无法撤回。
 
 在天气详情中点来源名称可以打开对应网站。服务端可以接收请求 IP。StoneLeaves 返回的天气数据来自和风天气。[Open-Meteo](https://open-meteo.com/) 的天气数据采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)，插件做了中文标注、取整、单位换算和雨量合计。Open-Meteo 免费接口仅限非商业用途，含坐标的日志最多保存 90 天，详见[使用条款与隐私](https://open-meteo.com/en/terms)。地名数据 © [OpenStreetMap 贡献者](https://www.openstreetmap.org/copyright)，采用 ODbL；插件只取第一种写法并省略邮编。
 

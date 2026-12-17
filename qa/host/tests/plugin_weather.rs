@@ -124,19 +124,17 @@ island.on("step", function(input)
     island.activity {id = "receipt"}
 end)
 return { request_async = function(opts, callback)
-    assert(opts.timeout_ms <= 10000 and not opts.body and not opts.follow_redirects)
+    assert(opts.timeout_ms <= 10000 and not opts.headers and not opts.body and not opts.follow_redirects)
     local url = opts.url
     urls[#urls + 1] = url
-    local id = url:match("^https://nominatim%.openstreetmap%.org/(search)%?")
+    local id = url:match("^https://photon%.komoot%.io/api/%?") and "search"
         or url:match("^https://api%.open%-meteo%.com/v1/(forecast)%?")
         or url:match("^https://api%.bigdatacloud%.net/data/(reverse)%-geocode%-client%?latitude=%-?%d+%.%d&longitude=%-?%d+%.%d&localityLanguage=zh$")
     if not id then
         id = url:match("^https://api%.stoeaves%.com/weather/(%w+)%?lat=%-?%d+%.%d+&lon=%-?%d+%.%d+$")
         assert(id == "realtime" or id == "24h" or id == "7d")
     end
-    -- 只有地名搜索按 Nominatim 政策标明应用，天气和定位查名不带请求头。
-    if id == "search" then assert(opts.headers["User-Agent"]:find("^NodeLane Island Weather"))
-    else assert(not opts.headers) end
+    if id == "reverse" then assert(opts.timeout_ms == 3000) end
     if fail_start == id or fail_start == "all" then return nil, "private detail" end
     if id == "forecast" then
         assert(url:find("forecast_hours=7", 1, true) and url:find("wind_speed_unit=ms", 1, true))
@@ -997,7 +995,7 @@ fn setup_skips_saved_cities_and_external_edits_beat_manual_relocation() {
 }
 
 #[test]
-#[ignore = "使用公开的 Nominatim 搜索闵行区，验证可选到区县并显示所属城市"]
+#[ignore = "使用公开的 Photon 搜索闵行区，验证可选到区县并显示所属城市"]
 fn live_search_reaches_districts() {
     let f = files("[plugins.weather.settings]\nlocation_tried = true", true);
     let host = f.start();
@@ -1062,22 +1060,40 @@ fn manual_search_takes_priority_over_location_and_replies_are_scoped_to_the_sess
         rows(&session);
         step(
             &host,
-            "url /search?format=jsonv2&accept-language=zh-CN,zh&featureType=settlement&limit=5&q=%E6%9D%AD%E5%B7%9E%26",
+            concat!(
+                "url /api/?lang=default&layer=city&layer=county&layer=district&layer=locality",
+                "&include=osm.place,osm.boundary.administrative&limit=5&q=%E6%9D%AD%E5%B7%9E%26"
+            ),
         );
         session
     };
-    // 多语名取首个写法，地址去掉自身和邮编；同名同地的重复行政区只留一条。
-    let response = r#"search [{"name":"杭州","display_name":"杭州, 四川","lat":"30.06517","lon":"102.19527"},
-        {"name":"杭州;Hangzhou","display_name":"杭州;Hangzhou, 310000, 浙江","lat":"30.29365","lon":"120.16142"},
-        {"name":"杭州","display_name":"杭州, 浙江","lat":"30.3","lon":"120.2"},{"name":"非法","lat":"999","lon":"0"}]"#;
+    // 居民点和行政边界可指向同一地点；忽略损坏的几何数据，保留跨省同名结果。
+    let response = r#"search {"type":"FeatureCollection","features":[
+        {"properties":{"name":"杭州","state":"四川"},"geometry":{"type":"Point","coordinates":[102.19527,30.06517]}},
+        {"properties":{"name":"非法"},"geometry":{"type":"Point","coordinates":false}},
+        {"properties":{"name":"杭州;Hangzhou","city":"杭州","state":"浙江","country":"中国","postcode":"310000"},
+         "geometry":{"type":"Point","coordinates":[120.16142,30.29365]}},
+        {"properties":{"name":"杭州","county":"浙江","state":"浙江","country":"中国"},"geometry":{"type":"Point","coordinates":[120.2,30.3]}},
+        {"properties":{"name":"越界"},"geometry":{"type":"Point","coordinates":[0,999]}}
+    ]}"#;
     drop(search(0));
-    let s = search(1);
+    for (count, reply, hint) in [
+        (1, "search timeout", "搜索失败"),
+        (2, r#"search {"features":false}"#, "搜索失败"),
+        (3, r#"search {"features":[]}"#, "未找到地点"),
+    ] {
+        let s = search(count);
+        step(&host, reply);
+        assert!(matches!(rows(&s)[3].content(),
+            PrefsNode::Callout { title, .. } if title.starts_with(hint)));
+    }
+    let s = search(4);
     step(&host, &format!("!{response}"));
     step(&host, response);
     let results = rows(&s);
     assert_eq!(results.len(), 5);
     assert!(
-        matches!(results[4].content(), PrefsNode::Row { description: Some(text), .. } if text == "浙江")
+        matches!(results[4].content(), PrefsNode::Row { description: Some(text), .. } if text == "浙江 · 中国")
     );
     assert!(rx.try_recv().is_err());
     assert!(s.action(city_action(&results[4]).on_click.clone(), None));
@@ -1091,7 +1107,7 @@ fn manual_search_takes_priority_over_location_and_replies_are_scoped_to_the_sess
     assert!(step(&host, "!fix 39.9 116.4").is_none());
     assert!(rx.try_recv().is_err());
     drop(s);
-    let s = search(3);
+    let s = search(6);
     step(&host, response);
     let results = rows(&s);
     let existing = city_action(&results[4]);
@@ -1117,8 +1133,8 @@ fn manual_search_takes_priority_over_location_and_replies_are_scoped_to_the_sess
     let ordered = rows(&s);
     let (reversed, _) = rx.try_recv().unwrap();
     assert_eq!(reversed[0]["region"].as_str(), Some("四川"));
-    assert_eq!(reversed[1]["region"].as_str(), Some("浙江"));
-    assert!(has(&view_after(&host, "count 4"), "杭州 · 浙江"));
+    assert_eq!(reversed[1]["region"].as_str(), Some("浙江 · 中国"));
+    assert!(has(&view_after(&host, "count 7"), "杭州 · 浙江 · 中国"));
     let mut cold = f.start();
     assert!(has(&view_after(&cold, "idle"), "杭州 · 四川"));
     assert_eq!(cold.unload("weather"), UnloadResult::Exited);

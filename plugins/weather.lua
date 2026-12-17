@@ -3,7 +3,7 @@
 @id          weather
 @name        天气
 @description 电脑定位或手动选城（可到区县乡镇），使用和风天气或 Open-Meteo 查看实况、逐时和未来 6 天预报
-@version     0.3.0
+@version     0.3.1
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -582,7 +582,7 @@ end)
 
 local http, json = require "island.http", require "island.json"
 
-local function request(url, done, headers, timeout_ms)
+local function request(url, done, timeout_ms)
     local active = true
     local function receive(reply)
         if not active then return end
@@ -590,7 +590,7 @@ local function request(url, done, headers, timeout_ms)
         local value = reply and reply.status == 200 and json.decode(reply.body)
         done(type(value) == "table" and value or nil, reply and reply.status)
     end
-    local ok, cancel = pcall(http.request_async, { url = url, headers = headers, timeout_ms = timeout_ms or 10000 }, receive)
+    local ok, cancel = pcall(http.request_async, { url = url, timeout_ms = timeout_ms or 10000 }, receive)
     if not ok or not cancel then receive(); return end
     return function() if active then active = false; cancel() end end
 end
@@ -846,7 +846,7 @@ local function mount(ctx)
                 point.name = data and data.lookupSource == "coordinates" and (label(data.city) or label(data.locality))
                     or previous or "上次定位"
                 save(list)
-            end, nil, 3000)
+            end, 3000)
             if reverse then ctx.session:set {} end
         end)
         if empty(before) then act:set { locating = true } end
@@ -881,9 +881,9 @@ local function mount(ctx)
             return ctx.session:set {}
         end
         local encoded = term:gsub("[^A-Za-z0-9_.~-]", function(c) return ("%%%02X"):format(c:byte()) end)
-        -- 只在点按时查询一次居民点，符合 Nominatim 不做联想、标明应用的使用政策。
-        local url = "https://nominatim.openstreetmap.org/search?format=jsonv2&accept-language=zh-CN,zh"
-            .. "&featureType=settlement&limit=5&q=" .. encoded
+        -- Photon 公共服务不支持 lang=zh。使用当地名称，限定居民点和行政区，排除同名商铺等。
+        local url = "https://photon.komoot.io/api/?lang=default&layer=city&layer=county&layer=district&layer=locality"
+            .. "&include=osm.place,osm.boundary.administrative&limit=5&q=" .. encoded
         search = request(url, function(data)
             if not ctx.session:is_open() then return end
             search = nil
@@ -891,27 +891,32 @@ local function mount(ctx)
             local function first(value)
                 return label(value) and label(value:match("^%s*([^;]*)"):match("^(.-)%s*$"))
             end
+            local features = data and type(data.features) == "table" and data.features
             local seen = {}
             for i = 1, 5 do
-                local item = data and type(data[i]) == "table" and data[i] or {}
-                local place = city { name = first(item.name), latitude = tonumber(item.lat), longitude = tonumber(item.lon) }
+                local item = features and type(features[i]) == "table" and features[i] or {}
+                local props, geom = item.properties, item.geometry
+                -- GeoJSON 的点按经度、纬度排列，边界框不是天气查询坐标。
+                local point = type(geom) == "table" and geom.type == "Point" and geom.coordinates
+                local place = type(props) == "table" and type(point) == "table" and city {
+                    name = first(props.name), latitude = point[2], longitude = point[1] }
                 if place then
-                    -- 地址从近到远，去掉地名自身和邮编；过长时先省略最近的一级。
-                    local region = {}
-                    for part in (type(item.display_name) == "string" and item.display_name or ""):gmatch("[^,]+") do
-                        part = first(part)
-                        if part and part ~= place.name and not part:find("^[%d%s-]+$") then region[#region + 1] = part end
+                    -- 地址从近到远，省略自身和重复层级；过长时先省略最近的一级。
+                    local region, used = {}, { [place.name] = true }
+                    for _, field in ipairs({"locality", "district", "city", "county", "state", "country"}) do
+                        local part = first(props[field])
+                        if part and not used[part] then used[part], region[#region + 1] = true, part end
                     end
                     while #table.concat(region, " · ") > 160 do table.remove(region, 1) end
                     place.region = table.concat(region, " · ")
-                    -- 同一行政区可能同时作为市、区和街区返回，只保留第一条。
+                    -- 同一地点可能同时返回居民点和行政边界，只保留第一条。
                     local key = place.name .. "\n" .. place.region
                     if not seen[key] then seen[key], results[#results + 1] = true, place end
                 end
             end
-            if #results == 0 then notice = data and "未找到地点，试试加上省市或“区”“镇”" or "搜索失败，请重试" end
+            if #results == 0 then notice = features and "未找到地点，试试加上省市或“区”“镇”" or "搜索失败，请重试" end
             ctx.session:set {}
-        end, { ["User-Agent"] = "NodeLane Island Weather (+https://island.nodelane.net)" })
+        end)
         ctx.session:set {}
     end
     return {
@@ -952,7 +957,7 @@ local function mount(ctx)
                     actions = { prefs.action { label = fix and "取消定位" or located and "重新定位" or "使用电脑定位",
                         icon = fix and "Dismiss" or "Location", on_click = fix and "cancel" or "locate" } },
                     description = "拖动排序，启动时显示第一项。电脑定位时将大致坐标发给 BigDataCloud 查询城市名，不随设备移动而更新。" },
-                prefs.section { title = "数据来源", description = "天气查询只向所选天气源发送当前城市的中心坐标或大致位置。天气值已取整或换算。搜索只把输入的地名发给 OpenStreetMap Nominatim。", children = {
+                prefs.section { title = "数据来源", description = "天气查询只向所选天气源发送当前城市的中心坐标或大致位置。天气值已取整或换算。搜索只把输入的地名发给 Photon。", children = {
                     prefs.setting { key = "provider" },
                     prefs.link { label = "天气数据 · " .. source.name, url = source.url },
                     prefs.link { label = "定位城市名 · BigDataCloud", url = "https://www.bigdatacloud.com/free-api/free-reverse-geocode-to-city-api" },
