@@ -3,7 +3,7 @@
 @id          devices
 @name        设备电量
 @description 显示蓝牙与 2.4G 无线鼠标、键盘、耳机等设备电量，并提示蓝牙与音频外设连接、断开
-@version     0.3.2
+@version     0.3.3
 @author      NodeLane
 @api         1
 @icon        devices.store/icon.png
@@ -556,11 +556,6 @@ island.on("settings", function(settings)
   end
 end)
 
-local function device_flags(id)
-  local opt = device_options()[id] or {}
-  return { show = opt.show ~= false }
-end
-
 local function update_device_option(id, key, value)
   local options = {}
   local found = false
@@ -591,30 +586,28 @@ local function device_section(ctx, ui_ctx)
       children = { prefs.row { title = "尚未发现带电量数据的设备", icon = "Battery" } },
     }
   end
-  local children = {}
+  local rows = {}
   for _, item in ipairs(items) do
-    local id = item.id
-    local bind = forms.bind {
-      id = "device-" .. digest(id),
-      fields = { forms.toggle("show", "显示该设备") },
-      values = function() return device_flags(id) end,
-      on_change = function(key, value, c)
-        local options = update_device_option(id, key, value)
-        pcall(c.config.commit, { settings = { device_options = options } })
-        if type(c.settings) == "table" then cfg = c.settings end
-        sync_battery(last_rows or {}, true, true)
-      end,
-    }
-    children[#children + 1] = prefs.section {
+    rows[#rows + 1] = prefs.entity_item {
+      id = digest(item.id),
       title = item.name,
-      description = item.kind_label .. " · " .. item.battery .. "%",
-      children = { bind(ctx, ui_ctx) },
+      subtitle = item.kind_label .. " · " .. item.battery .. "%",
+      icon = item.symbol,
+      enabled = item.show,
+      on_toggle = function(value)
+        local options = update_device_option(item.id, "show", value ~= false)
+        local ok = pcall(ctx.config.commit, { settings = { device_options = options } })
+        if ok then
+          if type(ctx.settings) == "table" then cfg = ctx.settings end
+          sync_battery(last_rows or {}, true, true)
+        end
+      end,
     }
   end
   return prefs.section {
     title = "设备",
     description = "关闭后该设备不在灵动岛中显示；全部关闭时不显示电量面板。",
-    children = children,
+    children = { prefs.collection { items = rows } },
   }
 end
 
