@@ -3,6 +3,7 @@
 mod apartment;
 mod battery;
 mod discovery;
+mod hid;
 mod lua;
 mod model;
 mod watch;
@@ -50,6 +51,7 @@ struct Module {
     watch: Option<Watch>,
     queue: Queue,
     mta: Option<Arc<Mta>>,
+    hid: hid::Cache,
 }
 
 impl Module {
@@ -67,7 +69,14 @@ impl Module {
             let _busy = self.host.map(Host::busy);
             Arc::new(discovery::list(self.mta()?)?)
         };
-        Ok(battery::merge(base))
+        let base = battery::merge(base);
+        let extra = hid::devices(&mut self.hid);
+        if extra.is_empty() {
+            return Ok(base);
+        }
+        let mut devices = base.as_ref().clone();
+        devices.extend(extra);
+        Ok(Arc::new(devices))
     }
 
     fn subscribe(&mut self, name: CString) -> std::result::Result<(), String> {

@@ -52,7 +52,7 @@ fn vm(files: &Files) -> mlua::Result<Lua> {
 
 const CHECK_ROWS: &str = r#"
     local kinds = {
-        headphones=true, speaker=true, microphone=true, phone=true, camera=true, bluetooth=true
+        headphones=true, speaker=true, microphone=true, phone=true, camera=true, bluetooth=true, mouse=true
     }
     function check_rows(rows, changes)
         assert(type(rows) == "table", "expected a device array")

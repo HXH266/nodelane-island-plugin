@@ -463,7 +463,7 @@ fn both_presentations_place_the_device_kind_name_status_and_settled_battery() {
     let devices = Devices::new(Startup::Ready);
     preview::check(&devices.host, "devices", "connected", "已连接");
     preview::check(&devices.host, "devices", "disconnected", "已断开连接");
-    preview::check(&devices.host, "devices", "battery", "蓝牙设备电量");
+    preview::check(&devices.host, "devices", "battery", "设备电量");
     let rows = |online| {
         KINDS
             .map(|(id, _, _)| format!("row('{id}', {online})"))
@@ -725,7 +725,7 @@ fn battery_activity_lists_connected_devices_by_charge_and_ends_when_none_remain(
         }
     }
     let joined = texts.join("|");
-    assert!(joined.contains("蓝牙设备电量"), "{joined}");
+    assert!(joined.contains("设备电量"), "{joined}");
     assert!(joined.contains("共 2 台设备已连接"), "{joined}");
     assert!(joined.contains("64%") && joined.contains("80%"), "{joined}");
     let mouse = joined.find("bluetooth wireless peripheral").expect(&joined);

@@ -21,6 +21,7 @@ pub(crate) enum Kind {
     Camera,
     Phone,
     Headphones,
+    Mouse,
 }
 
 impl Kind {
@@ -66,6 +67,7 @@ impl Kind {
             Self::Phone => "phone",
             Self::Camera => "camera",
             Self::Bluetooth => "bluetooth",
+            Self::Mouse => "mouse",
         }
     }
 }

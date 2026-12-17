@@ -2,8 +2,8 @@
 ==IslandPlugin==
 @id          devices
 @name        设备连接
-@description 蓝牙与音频外设连接、断开提示，并在灵动岛上显示蓝牙设备电量
-@version     0.2.0
+@description 蓝牙与音频外设连接、断开提示，并在灵动岛上显示蓝牙与 2.4G 鼠标等设备电量
+@version     0.2.1
 @author      NodeLane
 @api         1
 @icon        devices.store/icon.png
@@ -35,8 +35,8 @@ kind  = "alert"
 level = "peek"
 
 [battery]
-label = "蓝牙设备电量"
-description = "在灵动岛上显示已连接蓝牙设备的电量。"
+label = "设备电量"
+description = "在灵动岛上显示已连接蓝牙与 2.4G 无线设备的电量。"
 kind  = "activity"
 resident = "always"
 ==/Channels==
@@ -53,6 +53,7 @@ local kinds = {
   phone      = { symbol = "Phone",      label = "手机音频" },
   camera     = { symbol = "Video",      label = "视频设备" },
   bluetooth  = { symbol = "Bluetooth",  label = "蓝牙设备" },
+  mouse      = { symbol = "Bluetooth",  label = "无线鼠标" },
 }
 
 local function battery_text(battery, tint)
@@ -133,7 +134,7 @@ local function battery_views(state)
     return {
       compact = { leading = icon }, minimal = icon,
       expanded = { size = "s", leading = icon,
-        center = p.titles("蓝牙设备电量", "暂无设备") },
+        center = p.titles("设备电量", "暂无设备") },
     }
   end
   local accent = cfg.accent
@@ -187,7 +188,7 @@ local function battery_views(state)
     expanded = {
       size = "xl",
       leading = p.badge("Bluetooth", accent, "badge"),
-      center = p.titles("蓝牙设备电量",
+      center = p.titles("设备电量",
         (#list == 1 and "1 台设备已连接" or ("共 " .. #list .. " 台设备已连接"))),
       trailing = ui.hstack { spacing = p.gap.inline,
         ui.ring(first.battery / 100, { key = "summary:ring", frame = { w = 22, h = 22 },
@@ -231,7 +232,7 @@ island.preview(function(request)
     local sample = battery_items {
       { id = "preview-headphones", name = "蓝牙耳机", kind = "headphones",
         connected = true, bluetooth = true, battery = 82 },
-      { id = "preview-mouse", name = "无线鼠标", kind = "bluetooth",
+      { id = "preview-mouse", name = "无线鼠标", kind = "mouse",
         connected = true, bluetooth = true, battery = 64 },
     }
     return { view = battery_views { devices = sample }, accent = cfg.accent }

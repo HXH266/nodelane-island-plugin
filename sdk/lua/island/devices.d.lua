@@ -1,6 +1,6 @@
 ---@meta island.devices
 
----@alias IslandDeviceKind "headphones"|"speaker"|"microphone"|"phone"|"camera"|"bluetooth"
+---@alias IslandDeviceKind "headphones"|"speaker"|"microphone"|"phone"|"camera"|"bluetooth"|"mouse"
 
 ---@class IslandDevice
 ---@field id string
@@ -8,7 +8,7 @@
 ---@field kind IslandDeviceKind
 ---@field connected boolean
 ---@field bluetooth boolean
----@field battery? integer # 0–100；合并自 Windows 蓝牙 PnP 节点属性（按容器 ID 或设备地址）或 AEP 属性，list() 时刷新。
+---@field battery? integer # 0–100；合并自 Windows 蓝牙 PnP 节点属性、AEP 属性或受支持的 2.4G HID 接收器，list() 时刷新。
 
 ---@class IslandDeviceEvent: IslandDevice
 ---@field action "connected"|"disconnected"

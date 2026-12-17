@@ -326,6 +326,7 @@ extern "C-unwind" fn luaopen_island_devices(lua: Lua) -> c_int {
             watch: None,
             queue: Default::default(),
             mta: None,
+            hid: Default::default(),
         })));
         lua_createtable(lua, 0, 0);
         lua_createtable(lua, 0, 3);
