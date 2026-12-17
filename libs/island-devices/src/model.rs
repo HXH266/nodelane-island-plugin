@@ -21,6 +21,9 @@ pub(crate) enum Kind {
     Camera,
     Phone,
     Headphones,
+    Mouse,
+    Keyboard,
+    Wireless,
 }
 
 impl Kind {
@@ -66,6 +69,9 @@ impl Kind {
             Self::Phone => "phone",
             Self::Camera => "camera",
             Self::Bluetooth => "bluetooth",
+            Self::Mouse => "mouse",
+            Self::Keyboard => "keyboard",
+            Self::Wireless => "wireless",
         }
     }
 }
@@ -94,6 +100,8 @@ pub(crate) struct Device {
     pub kind: Kind,
     pub connected: bool,
     pub bluetooth: bool,
+    // 仅供 PnP 匹配，不能把蓝牙地址作为新字段暴露给 Lua。
+    pub macs: Vec<String>,
     pub battery: Option<u8>,
 }
 
@@ -105,7 +113,7 @@ struct Observation {
 
 fn aggregate<'a>(
     id: &str,
-    endpoints: impl Iterator<Item = (Source, &'a Observation)>,
+    endpoints: impl Iterator<Item = (Source, &'a str, &'a Observation)>,
 ) -> Option<Device> {
     let mut device = Device {
         id: id.to_owned(),
@@ -113,11 +121,12 @@ fn aggregate<'a>(
         kind: Kind::Bluetooth,
         connected: false,
         bluetooth: false,
+        macs: Vec::new(),
         battery: None,
     };
     let mut found = false;
     let mut battery_priority = (false, 0);
-    for (source, observation) in endpoints {
+    for (source, endpoint_id, observation) in endpoints {
         let endpoint = &observation.endpoint;
         found = true;
         // Paired friendly names precede render/capture interface descriptions in the map.
@@ -127,6 +136,12 @@ fn aggregate<'a>(
         device.kind = device.kind.max(endpoint.kind);
         device.connected |= endpoint.connected;
         device.bluetooth |= source == Source::Paired;
+        // 同一个容器下可能同时有经典蓝牙和 LE 端点，容器 ID 不会保留它们的地址。
+        if source == Source::Paired
+            && let Some(mac) = crate::battery::endpoint_mac(endpoint_id)
+        {
+            device.macs.push(mac);
+        }
         // A disconnected AEP can retain an old charge even when enumerated last.
         let priority = (endpoint.connected, observation.battery_revision);
         if endpoint.battery.is_some() && priority > battery_priority {
@@ -168,11 +183,11 @@ impl Inventory {
 
     pub fn online(&self) -> Vec<Device> {
         let mut groups = BTreeMap::<&str, Vec<_>>::new();
-        for ((source, _), endpoint) in &self.endpoints {
+        for ((source, endpoint_id), endpoint) in &self.endpoints {
             groups
                 .entry(&endpoint.endpoint.physical_id)
                 .or_default()
-                .push((*source, endpoint));
+                .push((*source, endpoint_id.as_str(), endpoint));
         }
         groups
             .into_iter()
@@ -218,9 +233,15 @@ impl Inventory {
         for id in old_id.into_iter().chain(new_id) {
             let after = aggregate(
                 &id,
-                self.endpoints.iter().filter_map(|((source, _), observed)| {
-                    (observed.endpoint.physical_id == id).then_some((*source, observed))
-                }),
+                self.endpoints
+                    .iter()
+                    .filter_map(|((source, endpoint_id), observed)| {
+                        (observed.endpoint.physical_id == id).then_some((
+                            *source,
+                            endpoint_id.as_str(),
+                            observed,
+                        ))
+                    }),
             );
             let position = snapshot.binary_search_by(|d| d.id.cmp(&id));
             match (position, after) {
@@ -282,6 +303,7 @@ mod tests {
                 kind: Kind::Headphones,
                 connected: true,
                 bluetooth: true,
+                macs: vec![],
                 battery: Some(0),
             }]
         );

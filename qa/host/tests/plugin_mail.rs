@@ -137,7 +137,7 @@ fn blank_install_previews_and_custom_account_store_only_a_slot() {
     let f = Fixture::new();
     let dir = f.dir.join("plugins/mail");
     fs::create_dir(&dir).unwrap();
-    let bytes = fs::read("../../plugins/packages/mail-0.1.6.island").unwrap();
+    let bytes = fs::read("../../plugins/packages/mail-0.1.7.island").unwrap();
     let verified = package::verify_package(&bytes).unwrap();
     package::extract(&bytes, &verified, &dir).unwrap();
     for name in ICONS {
@@ -190,6 +190,7 @@ fn blank_install_previews_and_custom_account_store_only_a_slot() {
 const ACCOUNT: &str = r#"
 [plugins.mail.settings]
 accounts = [{ id = "a", provider = "qq", email = "test@qq.com", password = "slot" }]
+unread_only = false
 "#;
 
 const MOCK: &str = r#"
@@ -240,21 +241,22 @@ island.on("step", function(command)
     elseif command == "copied" then assert(copied == "012345" and pending == "11 7")
     elseif command == "local copy" then assert(copied == "012345" and not pending)
     elseif command == "writing" then assert(pending == "10 7")
+    elseif command == "writing after delete" then assert(pending == "12 7")
     elseif command == "idle" then assert(not pending)
     elseif command == "refreshing" then assert(pending == true)
     else
-        -- m 前缀为普通信，裸 UID 为验证码；按服务器顺序一次返回多封。
-        local list, epoch = command:match("^([m%d,]*) (%d+)$")
+        -- m 为普通信，w 为宽字符验证码，裸 UID 为数字验证码。
+        local list, epoch = command:match("^([mw%d,]*) (%d+)$")
         value = command
         if list then
             value = {validity = tonumber(epoch)}
-            for kind, uid in list:gmatch("(m?)(%d+)") do
+            for kind, uid in list:gmatch("([mw]?)(%d+)") do
                 local key = uid .. " " .. epoch
                 if pending == key then seen[key] = true end
-                local code = kind == "" and "012345" or nil
+                local code = kind == "w" and "WWWWWWW1" or kind == "" and "012345" or nil
                 value[#value + 1] = {uid = tonumber(uid), unread = not seen[key], time = 1700000000,
                     sender = "示例", address = "demo@example.org", recipient = "alias@qq.com",
-                    subject = code and "登录" or "普通邮件", body = code and "验证码 012345" or "普通正文", code = code}
+                    subject = code and "登录" or "普通邮件", body = code and "验证码 " .. code or "普通正文", code = code}
             end
         end
         ready()
@@ -462,7 +464,7 @@ fn code_only_silences_ordinary_mail_and_keeps_reads_local_across_restarts() {
     let initial = silent(&step(&host, "m10,9 7"));
     assert!(has_code(&initial) && has(&initial, "普通邮件"));
     step(&host, "tick");
-    let ordinary = step(&host, "m11,m10 7");
+    let ordinary = step(&host, "m11,m10,9 7");
     assert!(alerts(&ordinary, "newmail") && activity(&ordinary).active);
     let enabled = settings(&host, true);
     assert!(
@@ -470,23 +472,24 @@ fn code_only_silences_ordinary_mail_and_keeps_reads_local_across_restarts() {
             .iter()
             .any(|cmd| matches!(cmd, HostCommand::Dismiss(_)))
     );
-    silent(&enabled);
+    let hidden = silent(&enabled);
+    assert!(has_code(&hidden) && !has(&hidden, "普通邮件"));
 
+    // 只显示验证码：普通邮件不显示也不弹窗，验证码复制只在本机标为已读。
     step(&host, "tick");
-    let list = silent(&step(&host, "m12,m11 7"));
-    click(&host, &list, "open:a:7:12");
-    let detail = silent(&step(&host, "idle"));
-    assert!(detail.primitives.iter().any(|p| matches!(&p.paint,
-        Paint::ScrollText(t) if &*t.content == "普通正文")));
-    click(&host, &detail, "back");
-    step(&host, "idle");
+    let quiet = silent(&step(&host, "m12,m11,9 7"));
+    assert!(has_code(&quiet) && !has(&quiet, "普通邮件"));
+    click(&host, &quiet, "copy:a:7:9");
+    assert!(!activity(&step(&host, "local copy")).active);
 
     // 同批最新的普通信不遮挡验证码。复制后服务器持续返回未读，也不能再亮红点。
     step(&host, "tick");
     let mixed = step(&host, "m14,13 7");
     assert!(alerts(&mixed, "code") && !alerts(&mixed, "newmail"));
     assert!(activity(&mixed).active);
-    click(&host, &expanded(&activity(&mixed).views), "copy:a:7:13");
+    let mixed_view = expanded(&activity(&mixed).views);
+    assert!(has_code(&mixed_view) && !has(&mixed_view, "普通邮件"));
+    click(&host, &mixed_view, "copy:a:7:13");
     assert!(!activity(&step(&host, "local copy")).active);
     step(&host, "tick");
     assert!(step(&host, "m14,13 7").is_empty());
@@ -510,9 +513,74 @@ fn code_only_silences_ordinary_mail_and_keeps_reads_local_across_restarts() {
 }
 
 #[test]
+fn unread_only_and_deleting_a_notification_only_change_the_local_view() {
+    let f = files(
+        r#"[plugins.mail.settings]
+accounts = [{ id = "a", provider = "qq", email = "test@qq.com", password = "slot" }]
+"#,
+        MOCK,
+    );
+    if !appdata::isolated(&f.dir).unwrap() {
+        return;
+    }
+    let mut host = f.start();
+    let initial = inbox_view(activity(&step(&host, "10 7")), Some(logo_hash("qq")), false);
+    assert!(!has_code(&initial));
+    step(&host, "tick");
+    let fresh = step(&host, "11 7");
+    let list = inbox_view(activity(&fresh), Some(logo_hash("qq")), true);
+    assert!(has_code(&list));
+    click(&host, &list, "delete:a:7:11");
+    let after = step(&host, "idle");
+    assert!(
+        after
+            .iter()
+            .any(|cmd| matches!(cmd, HostCommand::Dismiss(_)))
+    );
+    assert!(!activity(&after).active);
+    let hidden = inbox_view(activity(&after), Some(logo_hash("qq")), false);
+    assert!(!has_code(&hidden));
+    step(&host, "tick");
+    assert!(step(&host, "11 7").is_empty());
+    let mut cfg = host.plugins()[0].settings.clone();
+    cfg.insert("unread_only".into(), false.into());
+    assert!(host.send("mail", PluginEvent::Settings(cfg)));
+    let shown = step(&host, "idle");
+    let view = inbox_view(activity(&shown), Some(logo_hash("qq")), false);
+    assert!(has_code(&view));
+
+    // 刷新占用连接时先阅读再删除，删除不能取消已排队的阅读同步。
+    step(&host, "tick");
+    let fresh = step(&host, "w12 7");
+    let banner = fresh
+        .iter()
+        .find_map(|cmd| match cmd {
+            HostCommand::Alert(a) if &*a.channel == "code" => Some(expanded(&a.views)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(button(&banner, "copy:a:7:12").rect.width >= 115.);
+    step(&host, "tick");
+    click(&host, &expanded(&activity(&fresh).views), "open:a:7:12");
+    let detail = expanded(&activity(&step(&host, "refreshing")).views);
+    let delete = circle_rect(&detail, "delete:a:7:12");
+    let copy = button(&detail, "copy:a:7:12").rect;
+    assert!(has(&detail, "WWWWWWW1"));
+    assert!(copy.right() <= delete.x && copy.width >= 115.);
+    click(&host, &detail, "delete:a:7:12");
+    let hidden = step(&host, "refreshing");
+    assert!(!has(&expanded(&activity(&hidden).views), "WWWWWWW1"));
+    step(&host, "w12 7");
+    step(&host, "writing after delete");
+    step(&host, "w12 7");
+    assert_eq!(host.unload("mail"), UnloadResult::Exited);
+}
+
+#[test]
 fn distinct_mailboxes_can_share_the_same_uid_and_switch_views() {
     let f = files(
         r#"[plugins.mail.settings]
+unread_only = false
 accounts = [
     { id="1", provider="163", email="a@163.com", password="s1" },
     { id="2", provider="126", email="b@126.com", password="s2" },

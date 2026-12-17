@@ -2,7 +2,7 @@ use std::{
     ffi::c_void,
     mem, ptr,
     sync::{Arc, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Devices::Enumeration::{
@@ -25,6 +25,7 @@ use crate::{
 };
 
 const CONTAINER: &str = "System.Devices.ContainerId";
+const AEP_CONTAINER: &str = "System.Devices.Aep.ContainerId";
 const CONNECTED: &str = "System.Devices.Aep.IsConnected";
 const CATEGORY: &str = "System.Devices.Aep.Category";
 const BATTERY: &str = "{104ea319-6ee2-4701-bd47-8ddbf425bbe5} 2";
@@ -93,6 +94,7 @@ impl Query {
         let names = properties.RequestedProperties()?;
         names.Append(&HSTRING::from(CONTAINER))?;
         if source == Source::Paired {
+            names.Append(&HSTRING::from(AEP_CONTAINER))?;
             for name in [CONNECTED, CATEGORY, BATTERY] {
                 names.Append(&HSTRING::from(name))?;
             }
@@ -210,7 +212,14 @@ fn optional_property(value: Result<IInspectable>) -> Result<Option<IPropertyValu
 pub(crate) fn endpoint(source: Source, id: &str, info: &DeviceInformation) -> Result<Endpoint> {
     let props = info.Properties()?;
     let property = |key: &str| optional_property(props.Lookup(&HSTRING::from(key)));
-    let container = property(CONTAINER)?.and_then(guid);
+    let container = if source == Source::Paired {
+        match property(AEP_CONTAINER)?.and_then(guid) {
+            Some(container) => Some(container),
+            None => property(CONTAINER)?.and_then(guid),
+        }
+    } else {
+        property(CONTAINER)?.and_then(guid)
+    };
     let mut label = String::new();
     let mut charge = None;
     let connected = if source == Source::Paired {
@@ -232,9 +241,12 @@ pub(crate) fn endpoint(source: Source, id: &str, info: &DeviceInformation) -> Re
     })
 }
 
-fn find_all(cancel: &Event) -> Result<Vec<Device>> {
+pub(crate) fn find_all(cancel: &Event, deadline: Instant) -> Result<Vec<Device>> {
     let mut inventory = Inventory::default();
     for source in Source::ALL {
+        if Instant::now() >= deadline {
+            return Err(timeout());
+        }
         let query = Query::new(source)?;
         let done = Event::new()?;
         // SAFETY: Both signatures are FindAllAsync on IDeviceInformationStatics2.
@@ -250,12 +262,15 @@ fn find_all(cancel: &Event) -> Result<Vec<Device>> {
         // SAFETY: SetCompleted infers the specific AsyncOperationCompletedHandler for this operation.
         let handler = unsafe { completion(done.clone()) };
         operation.SetCompleted(Some(&handler))?;
-        let result = match dispatch_until(&[cancel.handle(), done.handle()], INFINITE) {
+        // 电量线程直接在自己的 STA 上枚举，所有来源共享余下预算，卸载时优先响应取消。
+        let ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u32;
+        let result = match dispatch_until(&[cancel.handle(), done.handle()], ms) {
             Ok(1) => operation.GetResults(),
             other => {
                 let _ = operation.Cancel();
-                // The plugin's caller-side deadline already bounds its wait. Keep
-                // this apartment alive until WinRT acknowledges cancellation.
+                // 等待 WinRT 确认取消后才能释放 STA 上的回调。
                 let _ = dispatch_until(&[done.handle()], INFINITE);
                 Err(other.err().unwrap_or_else(timeout))
             }
@@ -280,7 +295,7 @@ pub(crate) fn list(mta: Arc<Mta>) -> Result<Vec<Device>> {
     let cancel = Event::new()?;
     let stop = cancel.clone();
     let worker = Worker::spawn(mta, move |initialized| {
-        let _ = tx.send(initialized.and_then(|()| find_all(&stop)));
+        let _ = tx.send(initialized.and_then(|()| find_all(&stop, Instant::now() + QUERY_TIMEOUT)));
     })?;
     // One deadline covers activation, all three queries, and property retrieval.
     let result = rx

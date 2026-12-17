@@ -1,7 +1,9 @@
 //! Bluetooth and audio endpoints, aggregated per physical device and per plugin VM.
 
 mod apartment;
+mod battery;
 mod discovery;
+mod hid;
 mod lua;
 mod model;
 mod watch;
@@ -49,6 +51,7 @@ struct Module {
     watch: Option<Watch>,
     queue: Queue,
     mta: Option<Arc<Mta>>,
+    battery: Option<battery::Reader>,
 }
 
 impl Module {
@@ -59,10 +62,19 @@ impl Module {
         }
     }
 
-    fn list(&mut self) -> Result<Arc<Vec<Device>>> {
-        if let Some(snapshot) = self.watch.as_ref().and_then(Watch::snapshot) {
+    fn list(&mut self, refresh: bool) -> Result<Arc<Vec<Device>>> {
+        let base = self.watch.as_ref().and_then(Watch::snapshot);
+        // 显式开启后台采集后，即使 watch 尚未就绪或启动失败，回执也只读取缓存。
+        if self.battery.is_none() && (refresh || self.host.is_none()) {
+            self.battery = Some(battery::Reader::start(self.mta()?, self.host)?);
+        }
+        if let Some(reader) = &mut self.battery {
+            return reader.list(base, refresh);
+        }
+        if let Some(snapshot) = base {
             return Ok(snapshot);
         }
+        // 未启用电量采集的旧调用者仍可同步取得首次列表。
         let _busy = self.host.map(Host::busy);
         discovery::list(self.mta()?).map(Arc::new)
     }

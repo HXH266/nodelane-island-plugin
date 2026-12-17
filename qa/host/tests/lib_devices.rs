@@ -52,7 +52,7 @@ fn vm(files: &Files) -> mlua::Result<Lua> {
 
 const CHECK_ROWS: &str = r#"
     local kinds = {
-        headphones=true, speaker=true, microphone=true, phone=true, camera=true, bluetooth=true
+        headphones=true, speaker=true, microphone=true, phone=true, camera=true, bluetooth=true, mouse=true, keyboard=true, wireless=true
     }
     function check_rows(rows, changes)
         assert(type(rows) == "table", "expected a device array")
@@ -114,6 +114,7 @@ const PLUGIN: u64 = (1 << 32) + 7;
 const OWNER: u64 = PLUGIN + 1;
 const SURVIVOR: u64 = PLUGIN + 2;
 const MULTI: u64 = PLUGIN + 3;
+const BATTERY: u64 = PLUGIN + 4;
 const API: Api = Api {
     abi_version: 2,
     size: size_of::<Api>() as u32,
@@ -129,6 +130,7 @@ static BUSY: Mutex<Vec<(ThreadId, u64, i32)>> = Mutex::new(Vec::new());
 fn event_names(plugin: u64) -> &'static [&'static CStr] {
     match plugin {
         PLUGIN => &[c"island.devices"],
+        BATTERY => &[c"island.devices.battery", c"island.devices"],
         OWNER => &[c"devices.owner"],
         SURVIVOR => &[c"devices.survivor"],
         MULTI => &[c"devices.shared", c"设备.变化"],
@@ -328,6 +330,7 @@ fn watch_survives_collection_until_cancel_and_balances_watchdog_calls() -> Resul
         invalid("device\0change", "nul")
         invalid("\xff", "utf-8")
         invalid("\xc3\x28", "utf-8")
+        assert(not pcall(devices.list, "false"))
     "#,
     )
     .exec()?;
@@ -393,6 +396,26 @@ fn watch_survives_collection_until_cancel_and_balances_watchdog_calls() -> Resul
         !BAD_POST.load(Ordering::Relaxed),
         "invalid device notification"
     );
+    Ok(())
+}
+
+#[test]
+fn cold_battery_refresh_and_receipts_never_wait_for_enumeration() -> Result {
+    let files = module_files()?;
+    let lua = vm(&files)?;
+    mock_host(&lua, &API, BATTERY)?;
+    lua.load(CHECK_ROWS).exec()?;
+    lua.load("devices = require 'island.devices'").exec()?;
+    // 不创建 watch，趁第一轮枚举未完成再次请求并读取缓存；不能走同步枚举或看门狗豁免。
+    let start = Instant::now();
+    lua.load("for i=1,3 do check_rows(assert(devices.list(true)), false); check_rows(assert(devices.list()), false) end").exec()?;
+    assert!(start.elapsed() < Duration::from_millis(300));
+    assert_eq!(busy_pairs(BATTERY, "cold background refresh"), 0);
+    let start = Instant::now();
+    drop(lua);
+    assert!(start.elapsed() < Duration::from_millis(500));
+    busy_pairs(BATTERY, "close while refreshing");
+    assert!(!BAD_POST.load(Ordering::Relaxed));
     Ok(())
 }
 
@@ -549,12 +572,18 @@ fn plugin_host_unloads_an_active_watch_and_releases_the_dll() -> Result {
         named:cancel()
         assert(devices.watch())
         collectgarbage("collect")
-        island.activity { id = "watch-ready" }
+        island.on("island.devices.battery", function()
+            assert(devices.list())
+            -- 在下一轮采集尚未结束时卸载，覆盖正在工作的电量线程。
+            assert(devices.list(true))
+            island.activity { id = "watch-ready" }
+        end)
+        assert(devices.list(true))
     "#,
     );
     // SAFETY: This fixture contains only the test Plugin and the freshly compiled workspace DLL.
     let mut host = unsafe { PluginHost::open(&files.dir) }?;
-    let output = host.recv_timeout(Duration::from_secs(10));
+    let output = host.recv_timeout(Duration::from_secs(15));
     // SAFETY: This checks the exact DLL path without acquiring another loader reference.
     let loaded = unsafe { GetModuleHandleW(&path) };
     let start = Instant::now();

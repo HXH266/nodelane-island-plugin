@@ -1,6 +1,11 @@
-//! 设备连接插件从 Header 发现到宿主放置快照的联测。
+//! 设备电量插件从 Header 发现到宿主放置快照的联测。
 #[path = "common/cdylib.rs"]
 mod cdylib;
+#[allow(dead_code, reason = "复用设备偏好页的集合与提示断言")]
+#[path = "common/forms.rs"]
+mod forms;
+#[path = "common/prefs.rs"]
+mod prefs;
 #[path = "common/preview.rs"]
 mod preview;
 #[allow(dead_code)]
@@ -9,11 +14,12 @@ mod support;
 
 use island_core::{
     activity::{
-        AlertId, AlertSnapshot, BANNER_DURATION, ChannelPolicy, DEFAULT_ALERT_TTL, HostCommand,
-        InterruptionLevel, PEEK_DURATION, PROMINENT_MAX_DURATION,
+        ActivityId, AlertId, AlertSnapshot, BANNER_DURATION, ChannelPolicy, DEFAULT_ALERT_TTL,
+        HostCommand, InterruptionLevel, PEEK_DURATION, PROMINENT_MAX_DURATION, Residency,
     },
     arbiter::{Arbiter, ChannelOverride, Owner},
     layout::{self, CompactKind, Layout, Monospace, Paint, Primitive, Slot},
+    prefs::SettingValue,
     view::{Color, Rect, Size, SymbolId, TextStyle},
 };
 use island_script::{PluginEvent, PluginHost, SettingsUpdate, UnloadResult, discover};
@@ -50,17 +56,24 @@ fn install_devices_dll(files: &Fixture) -> PathBuf {
 }
 
 #[test]
-fn distributed_plugin_declares_two_alert_channels_and_starts_silently() {
+fn distributed_plugin_declares_device_channels_and_starts_silently() {
     let files = installation();
     let plugins = discover(&files.dir).unwrap().plugins;
     let [spec] = &plugins[..] else {
         panic!("expected just the devices Plugin")
     };
     assert_eq!(spec.id, "devices");
-    assert_eq!(spec.policy.channels.len(), 2);
+    assert_eq!(spec.policy.channels.len(), 4);
+    assert_eq!(
+        spec.policy.channels["battery"],
+        ChannelPolicy::Activity {
+            resident: Residency::Always,
+        }
+    );
     for (name, level) in [
         ("connected", InterruptionLevel::Banner),
         ("disconnected", InterruptionLevel::Peek),
+        ("battery_low", InterruptionLevel::Banner),
     ] {
         assert_eq!(
             spec.policy.channels[name],
@@ -85,17 +98,28 @@ fn distributed_plugin_declares_two_alert_channels_and_starts_silently() {
     assert!(host.send("devices", PluginEvent::Presentation(id, None)));
     let deadline = Instant::now() + Duration::from_secs(15);
     while pending.strong_count() != 0 {
-        assert_eq!(host.recv_timeout(Duration::from_millis(10)), None);
+        if let Some(command) = host.recv_timeout(Duration::from_millis(10)) {
+            assert!(battery_command(&command), "unexpected {command:?}");
+        }
         assert!(
             Instant::now() < deadline,
             "devices never returned to its message pump"
         );
     }
+    while let Some(command) = host.recv_timeout(Duration::from_millis(10)) {
+        assert!(battery_command(&command), "unexpected {command:?}");
+    }
     assert!(host.generation("devices").unwrap().is_active());
     // SAFETY: Query the exact installed module without taking a second loader reference.
     unsafe { GetModuleHandleW(&dll) }.unwrap();
     update_settings(&mut host, "#FFD60A", false);
-    assert_eq!(host.recv_timeout(Duration::from_millis(300)), None);
+    // Recounting an existing battery panel with the new accent is allowed; alerts are not.
+    let idle = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < idle {
+        if let Some(command) = host.recv_timeout(Duration::from_millis(10)) {
+            assert!(battery_command(&command), "unexpected {command:?}");
+        }
+    }
     assert_eq!(host.unload("devices"), UnloadResult::Exited);
 }
 
@@ -167,8 +191,8 @@ local every, warn = island.every, island.log.warn
 island.every = function(...) record("every"); return every(...) end
 island.log.warn = function(...) record(table.concat({...}, " ")); warn(...) end
 return {
-  list = function()
-    record("list")
+  list = function(refresh)
+    record(refresh and "list" or "cached")
     if not data.rows then return nil, "fixture list failure" end
     return data.rows
   end,
@@ -328,6 +352,20 @@ fn alert<'a>(commands: &'a [HostCommand], device: &str, change: Change) -> &'a A
     snapshot
 }
 
+fn battery_command(command: &HostCommand) -> bool {
+    matches!(
+        command,
+        HostCommand::Upsert(snapshot) if snapshot.id == ActivityId::new("devices", "battery")
+    )
+}
+
+fn alerts_only(commands: Vec<HostCommand>) -> Vec<HostCommand> {
+    commands
+        .into_iter()
+        .filter(|command| matches!(command, HostCommand::Alert(_) | HostCommand::Dismiss(_)))
+        .collect()
+}
+
 fn placed(layout: &Layout, slot: Slot) -> impl Iterator<Item = &Primitive> {
     layout
         .primitives
@@ -432,6 +470,8 @@ fn both_presentations_place_the_device_kind_name_status_and_settled_battery() {
     let devices = Devices::new(Startup::Ready);
     preview::check(&devices.host, "devices", "connected", "已连接");
     preview::check(&devices.host, "devices", "disconnected", "已断开连接");
+    preview::check(&devices.host, "devices", "battery", "设备电量");
+    preview::check(&devices.host, "devices", "battery_low", "电量告急");
     let rows = |online| {
         KINDS
             .map(|(id, _, _)| format!("row('{id}', {online})"))
@@ -451,7 +491,7 @@ fn both_presentations_place_the_device_kind_name_status_and_settled_battery() {
             });
         });
         devices.resume.open();
-        let commands = devices.settled();
+        let commands = alerts_only(devices.settled());
         let commands_per_device = if online { 1 } else { 2 };
         assert_eq!(
             commands.len(),
@@ -502,7 +542,7 @@ fn both_presentations_place_the_device_kind_name_status_and_settled_battery() {
             );
             assert_eq!(title.x, subtitle.x, "unaligned Center text for {id}");
             let battery = match (online, id) {
-                (true, "headphones") => Some((21, Color::SEMANTIC_POSITIVE)),
+                (true, "headphones") => Some((21, Color::SEMANTIC_WARNING)),
                 (true, "speaker") => Some((20, Color::SEMANTIC_WARNING)),
                 _ => None,
             };
@@ -589,7 +629,7 @@ fn bursts_rearm_only_the_same_device_and_idle_does_no_work() {
     assert_eq!(devices.settled(), []);
     assert_eq!(
         devices.trace(),
-        "list\non island.devices\nwatch island.devices\n"
+        "list\non island.devices\nwatch island.devices\nevery\n"
     );
     devices.hold_after_events(|| {
         // Both phones share their kind and display name. Only their endpoint ids differ.
@@ -609,7 +649,7 @@ fn bursts_rearm_only_the_same_device_and_idle_does_no_work() {
     assert_eq!(count("cancel timer"), 1);
     assert_eq!(count("fire"), 3);
     assert_eq!(count("list"), 4);
-    assert_eq!(count("every"), 0);
+    assert_eq!(count("every"), 1);
     assert_eq!(devices.settled(), []);
     assert_eq!(
         devices.trace(),
@@ -642,7 +682,7 @@ fn settings_suppress_disconnect_dismiss_the_old_alert_and_recolor_the_next_conne
         devices.data("s.rows = {row('headphones', true)}; s.rows[1].battery = 15");
     });
     devices.resume.open();
-    let commands = devices.settled();
+    let commands = alerts_only(devices.settled());
     assert_eq!(commands.len(), 1);
     let a = alert(&commands, "headphones", Connected);
     let accent = Color::rgb(0xFFD60A);
@@ -655,7 +695,59 @@ fn settings_suppress_disconnect_dismiss_the_old_alert_and_recolor_the_next_conne
         accent,
         accent.with_alpha(0.20),
     );
-    check_battery(&compact, &expanded, 15, Color::SEMANTIC_WARNING);
+    check_battery(&compact, &expanded, 15, Color::SEMANTIC_DESTRUCTIVE);
+}
+
+#[test]
+fn battery_activity_lists_connected_devices_by_charge_and_ends_when_none_remain() {
+    let devices = Devices::new(Startup::Ready);
+    devices.changed(
+        "s.rows = {row('speaker', true), row('headphones', true, 'headphones'), row('mouse', true, 'bluetooth')};
+         s.rows[2].battery = 80; s.rows[3].battery = 64;
+         s.events = {s.rows[2], s.rows[3]}",
+    );
+    let commands = devices.settled();
+    let snapshot = commands
+        .iter()
+        .find_map(|command| match command {
+            HostCommand::Upsert(snapshot)
+                if snapshot.id == ActivityId::new("devices", "battery") =>
+            {
+                Some(snapshot.as_ref())
+            }
+            _ => None,
+        })
+        .expect("battery activity snapshot");
+    assert!(snapshot.views.compact_leading.is_some());
+    assert!(snapshot.views.minimal.is_some());
+    let expanded = layout::expanded(
+        &snapshot.views,
+        snapshot.views.expanded.size,
+        1920.,
+        &Monospace,
+    );
+    let mut texts: Vec<String> = Vec::new();
+    for primitive in &expanded.primitives {
+        if let Paint::Text(run) = &primitive.paint {
+            texts.push(run.text.content.to_string());
+        }
+    }
+    let joined = texts.join("|");
+    assert!(joined.contains("设备电量"), "{joined}");
+    assert!(joined.contains("共 2 台设备已连接"), "{joined}");
+    assert!(joined.contains("64%") && joined.contains("80%"), "{joined}");
+    let mouse = joined.find("bluetooth wireless peripheral").expect(&joined);
+    let headphones = joined
+        .find("headphones wireless peripheral")
+        .expect(&joined);
+    assert!(
+        mouse < headphones,
+        "lowest charge device should come first: {joined}"
+    );
+
+    devices.changed("s.rows = {row('speaker', true)}; s.events = {row('mouse', false)}");
+    let commands = devices.settled();
+    assert!(commands.contains(&HostCommand::End(ActivityId::new("devices", "battery"))));
 }
 
 #[test]
@@ -718,7 +810,7 @@ fn unload_cancels_the_native_watch_and_each_outstanding_timer() {
     let (setup, cleanup) = trace.split_once("after 250\nafter 250\n").expect(&trace);
     assert_eq!(
         setup,
-        "list\non island.devices\nwatch island.devices\npoll\n"
+        "list\non island.devices\nwatch island.devices\nevery\npoll\n"
     );
     let mut cancellations: Vec<_> = cleanup.lines().collect();
     cancellations.sort_unstable();
@@ -738,11 +830,123 @@ fn watch_failure_is_reported_and_leaves_the_plugin_quiet() {
     let warning = trace
         .strip_prefix("list\non island.devices\nwatch island.devices\n")
         .expect(&trace);
-    assert_eq!(warning.lines().count(), 1, "{warning}");
+    assert!(warning.ends_with("\nevery\n"), "{warning}");
     assert!(warning.contains("fixture watch failure"), "{warning}");
     assert!(devices.host.generation("devices").unwrap().is_active());
     assert_eq!(devices.host.unload("devices"), UnloadResult::Exited);
     assert_eq!(devices.trace(), trace);
+}
+
+#[test]
+fn battery_receipts_refresh_open_settings_and_alert_only_on_downward_crossings() {
+    let devices = Devices::new(Startup::WatchError);
+    devices.settled();
+    let session = devices
+        .host
+        .router()
+        .open_preferences("devices")
+        .unwrap()
+        .unwrap();
+    let empty = prefs::page(&session);
+    assert!(format!("{empty:?}").contains("尚未发现"));
+    let charge = |level| {
+        devices.data(&format!(
+            "s.rows = {{row('mouse', true)}}; s.rows[1].battery = {level}"
+        ));
+        devices.post("island.devices.battery", None);
+        alerts_only(devices.settled())
+    };
+    assert_eq!(charge(40), []);
+    let page = prefs::page(&session);
+    let (items, _) = forms::collection(&page);
+    assert!(items[0].subtitle.as_ref().unwrap().contains("40%"));
+    assert_eq!(items[0].enabled, Some(true));
+    let warning = charge(25);
+    assert!(matches!(&warning[..], [HostCommand::Alert(a)]
+        if a.channel.as_ref() == "battery_low" && a.duration.is_none() && a.accent == Some(Color::SEMANTIC_WARNING)));
+    assert_eq!(charge(27), []);
+    assert_eq!(charge(24), []);
+    let critical = charge(15);
+    // 宿主按提醒 ID 合并同一轮撤回和重新发布，只保留升级后的告警。
+    assert!(
+        matches!((&warning[..], &critical[..]), ([HostCommand::Alert(low)], [HostCommand::Alert(a)])
+        if a.id == low.id && a.accent == Some(Color::SEMANTIC_DESTRUCTIVE))
+    );
+    assert!(matches!(&charge(31)[..], [HostCommand::Dismiss(_)]));
+    assert_eq!(devices.trace().matches("cached").count(), 6);
+    assert_eq!(devices.trace().lines().filter(|&s| s == "list").count(), 1);
+    // 24% 时从 25% 降到 22%，新阈值应立即重新布防，下一次降到 22% 必须提醒。
+    assert!(matches!(&charge(24)[..], [HostCommand::Alert(_)]));
+    let mut settings = devices.host.plugins()[0].settings.clone();
+    settings.insert("warning".into(), 22.into());
+    assert!(
+        devices
+            .host
+            .send("devices", PluginEvent::Settings(settings))
+    );
+    assert!(matches!(
+        &alerts_only(devices.settled())[..],
+        [HostCommand::Dismiss(_)]
+    ));
+    assert!(matches!(&charge(22)[..], [HostCommand::Alert(_)]));
+    // 未提供草稿写入器时，保存失败必须恢复开关并显示原因。
+    let latest = prefs::page(&session);
+    let toggle = forms::collection(&latest).0[0].on_toggle.clone().unwrap();
+    assert!(session.action(toggle, Some(SettingValue::Bool(false))));
+    let failed = prefs::page(&session);
+    assert!(forms::notice(forms::section(&failed), "保存失败"));
+    assert_eq!(forms::collection(&failed).0[0].enabled, Some(true));
+}
+
+#[test]
+fn toggling_the_last_device_saves_the_choice_and_ends_the_panel() {
+    let files = installation();
+    fs::create_dir(files.dir.join("plugins/island")).unwrap();
+    files.plugin(
+        "island/devices",
+        r#"
+        local level = 65
+        island.on("fixture.charge", function() level = 64 end)
+        return {
+            list = function() return {{id="m", name="Mouse", kind="mouse", battery=level}} end,
+            watch = function() return {cancel=function() end} end,
+        }
+    "#,
+    );
+    let (mut host, drafts) = files.start_with_drafts();
+    assert!(battery_command(&support::next(&host)));
+    let session = host.router().open_preferences("devices").unwrap().unwrap();
+    let mut page = prefs::page(&session);
+    for show in [false, true] {
+        let toggle = forms::collection(&page).0[0].on_toggle.clone().unwrap();
+        assert!(session.action(toggle, Some(SettingValue::Bool(show))));
+        let draft = drafts.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(draft.settings.contains_key("device_options"));
+        page = prefs::page(&session);
+        assert_eq!(forms::collection(&page).0[0].enabled, Some(show));
+        let command = support::next(&host);
+        if show {
+            assert!(battery_command(&command));
+        } else {
+            assert_eq!(
+                command,
+                HostCommand::End(ActivityId::new("devices", "battery"))
+            );
+        }
+    }
+    drop(session);
+    // 草稿写入器不回送 settings；关闭偏好页后下一份快照仍须按已保存的设置渲染。
+    for name in ["fixture.charge", "island.devices.battery"] {
+        assert!(host.send(
+            "devices",
+            PluginEvent::Custom {
+                name: name.into(),
+                payload: None
+            }
+        ));
+    }
+    assert!(battery_command(&support::next(&host)));
+    assert_eq!(host.unload("devices"), UnloadResult::Exited);
 }
 
 #[test]

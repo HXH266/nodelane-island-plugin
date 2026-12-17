@@ -2,8 +2,8 @@
 ==IslandPlugin==
 @id          mail
 @name        邮箱
-@description 合并多个 IMAP 邮箱，阅读时同步已读，可只弹验证码，点按即可复制
-@version     0.1.6
+@description 合并多个 IMAP 邮箱，阅读时同步已读，可只显示未读与验证码，点按即可复制
+@version     0.1.7
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -12,7 +12,8 @@
 
 ==Settings==
 accounts = { type = "custom", label = "邮箱账号", default = [] }
-code_only = { type = "toggle", label = "只弹验证码", default = false, description = "普通邮件在本机自动已读，仍可查看。开启后，阅读和复制验证码也不会改变邮箱里的已读状态。" }
+unread_only = { type = "toggle", label = "只显示未读", default = true, description = "收件箱只显示未读邮件；打开、复制验证码或删除通知后从本机隐藏。关闭后显示最近 12 封邮件（含已读）。" }
+code_only = { type = "toggle", label = "只显示验证码", default = false, description = "普通邮件不显示也不弹窗，在本机视为已读；只保留带验证码的邮件。开启期间，打开邮件和复制验证码不会改动邮箱里的已读状态。" }
 interval = { type = "number", label = "收信间隔", default = 30, min = 10, max = 600, step = 5, unit = "秒" }
 ==/Settings==
 
@@ -23,6 +24,7 @@ code = { kind = "alert", label = "验证码与一键复制", level = "banner" }
 feedback = { kind = "alert", label = "复制结果", level = "peek" }
 ==/Channels==
 ]]
+-- 内置服务图标采用服务商官方图标；授权码与应用专用密码仅保存在 Windows 凭据库。
 local mail, clipboard = require "island.mail", require "island.clipboard"
 local ui, p, f = island.ui, require "island.presentation", require "island.forms"
 local color, blue, mint = p.color, "#64B5FF", "#58E1C2"
@@ -160,17 +162,32 @@ local accounts = f.entities {
 }
 island.preferences { mount = f.page { tabs = {
     { id = "mail", title = "收信", children = {
-        accounts, island.prefs.settings_section { keys = { "code_only", "interval" } },
-        island.prefs.row { title = "先在邮箱中开启 IMAP",
-            description = "QQ、网易和腾讯企业邮箱请使用客户端授权码；Gmail 和 iCloud 请生成应用专用密码。自定义服务器需支持直接 TLS。更换服务器请新增账号。" },
+        accounts, island.prefs.settings_section { keys = { "unread_only", "code_only", "interval" } },
+        island.prefs.section { title = "各邮箱操作步骤", collapsible = true, children = {
+            island.prefs.row { title = "QQ 邮箱（imap.qq.com）", description = "① 网页登录 mail.qq.com → 设置 → 账户；② 在「POP3/IMAP/SMTP/Exchange/CardDAV/CalDAV 服务」中开启 IMAP/SMTP；③ 按提示用手机发送短信验证，记下 16 位授权码；④ 回到插件点「添加邮箱」，服务选「QQ 邮箱」，邮箱填完整地址，密码填授权码（不是 QQ 密码）；⑤ 点「测试连接」，成功后保存。" },
+            island.prefs.row { title = "网易 163 邮箱（imap.163.com）", description = "① 网页登录 mail.163.com → 设置 → POP3/SMTP/IMAP；② 开启「IMAP/SMTP 服务」，按页面提示完成手机验证；③ 复制页面显示的授权密码；④ 插件服务选「网易 163」，密码填授权密码（不是邮箱登录密码），测试连接后保存。" },
+            island.prefs.row { title = "网易 126 邮箱（imap.126.com）", description = "① 网页登录 mail.126.com → 设置 → POP3/SMTP/IMAP；② 开启「IMAP/SMTP 服务」并完成手机验证；③ 复制授权密码；④ 插件服务选「网易 126」，密码填授权密码，测试连接后保存。" },
+            island.prefs.row { title = "腾讯企业邮箱（imap.exmail.qq.com）", description = "① 网页登录 exmail.qq.com → 设置 → 客户端设置，确认开启 IMAP/SMTP；② 如管理员限制第三方客户端，请先在管理后台允许，或在「安全设置」生成客户端专用密码；③ 插件服务选「腾讯企业邮箱」，邮箱填完整地址，密码填客户端专用密码或授权码；④ 测试连接后保存。" },
+            island.prefs.row { title = "Google · Gmail（imap.gmail.com）", description = "① 在 Google 账户「安全性」中开启两步验证；② 搜索「应用专用密码」并新建一个（如选「邮件」「其他」），复制 16 位密码；③ Gmail 网页版 → 设置 → 转发和 POP/IMAP，确认「IMAP 访问」为已启用；④ 插件服务选「Google · Gmail」，密码填应用专用密码（可保留分组空格），测试连接后保存。仅允许 OAuth 登录的组织账号不适用。" },
+            island.prefs.row { title = "Apple · iCloud（imap.mail.me.com）", description = "① 在 Apple 账户「登录与安全 → App 专用密码」生成专用密码（需开启双重认证）；② 确认 iCloud 设置中已开启「邮件」；③ 插件服务选「Apple · iCloud」，密码填 App 专用密码；④ 登录名默认取 @ 前部分，若使用别名或自定义域请填写完整登录名；⑤ 测试连接后保存。" },
+            island.prefs.row { title = "自定义 IMAP", description = "① 确认服务器支持标准 IMAP 登录和直接 TLS（常见端口 993）；② 在服务商后台取得域名或 IPv4、登录名和密码或授权码；③ 插件服务选「自定义 IMAP」，填写 IMAP 服务器、TLS 端口、登录名（可选）、邮箱和密码；④ 测试连接成功后保存，更换服务器请新增账号。" },
+        } },
         island.prefs.row { title = "阅读与提醒",
-            description = "每个账号预览最近 12 封。首次收信时已有的邮件不亮红点，不改动邮箱。默认在打开邮件或成功复制验证码时，将该封邮件同步为已读。" },
+            description = "每个账号预览最近 12 封。首次收信时已有的邮件不亮红点，不改动邮箱。默认只显示未读邮件：打开邮件或成功复制验证码后从本机列表隐藏，并将该封邮件同步为已读；关闭「只显示未读」后显示最近邮件（含已读）。开启「只显示验证码」后普通邮件不显示也不弹窗，仅保留带验证码的邮件。" },
+        island.prefs.row { title = "删除通知与账号",
+            description = "在收件箱列表或邮件详情点垃圾桶图标，会直接删除这条邮件通知并从本机列表隐藏，不会删除邮箱服务器里的邮件，也不会改动邮箱里的已读状态。在「邮箱账号」列表点账号右侧的删除按钮可删除邮箱账号，并一并清除已保存的授权码。" },
     } },
 } } }
 
 local boxes, scope, alerts = {}, 0, {}
-local act, timer, current
+local act, timer, current, unread_only
 local publish, refresh, start
+
+local function box_of(row)
+    for _, box in ipairs(boxes) do
+        if row.account and box.a == row.account then return box end
+    end
+end
 
 -- 宿主主动结束和插件撤回共用清理逻辑，旧回调不能清掉同渠道的新提醒。
 local function dismiss(kind, ended)
@@ -225,19 +242,26 @@ local function flagged(row) return row.unread and not row.seen end
 local function read(row)
     retract(row)
     if not row.unread then return end
-    for _, box in ipairs(boxes) do
-        if box.a == row.account then
-            if island.settings.code_only then
-                row.seen = true
-                apply_reads(box)
-            else
-                -- 先消除红点；收信占用连接时，由该账号的下一份快照继续提交。
-                row.unread, row.pending = false, true
-                start(box, false, row)
-            end
-            return
-        end
+    local box = box_of(row)
+    if not box then return end
+    if island.settings.code_only then
+        row.seen = true
+        apply_reads(box)
+    else
+        -- 先消除红点；收信占用连接时，由该账号的下一份快照继续提交。
+        row.unread, row.pending = false, true
+        start(box, false, row)
     end
+end
+
+local function dismiss_mail(row)
+    retract(row)
+    -- 只撤回本机通知，不发送 IMAP 请求，也不取消此前阅读排队的已读同步。
+    row.dismissed, row.seen = true, true
+    if current == row then current = nil end
+    local box = box_of(row)
+    if box then apply_reads(box) end
+    publish()
 end
 
 local function feedback(ok)
@@ -255,11 +279,20 @@ end
 
 local function code_button(row)
     if not row.code then return nil end
-    return ui.button(ui.hstack { spacing = 6, padding = { x = 9 },
-        ui.text(row.code, { style = "title", color = mint, shrink = false }),
+    -- 混合码可能含多个宽字母，给 8 位验证码、图标和内边距预留完整宽度。
+    local wide = #row.code > 6 or row.code:find("%a")
+    return ui.button(ui.hstack { spacing = 4, padding = { x = 6 },
+        ui.text(row.code, { style = wide and "caption" or "label", color = mint, shrink = false }),
         ui.symbol(row.mark or "Copy", { size = 15, color = row.mark == "Warning" and color.warning or mint }),
-    }, function() copy(row) end, { key = "copy:" .. row.key, accent = mint, frame = { h = 36 },
+    }, function() copy(row) end, { key = "copy:" .. row.key, accent = mint, frame = { w = wide and 120 or nil, h = 36 }, shrink = false,
         accessible_name = "复制验证码 " .. row.code })
+end
+
+local function delete_button(row)
+    return ui.button(ui.symbol("Delete", { size = 16, color = color.secondary }), function()
+        dismiss_mail(row)
+    end, { key = "delete:" .. row.key, accessible_name = "删除邮件通知",
+        frame = { w = 36, h = 36 }, shrink = false })
 end
 
 local function banner(row)
@@ -268,8 +301,10 @@ local function banner(row)
     return {
         compact = { leading = logo(row.account.provider, 22), trailing = ui.text(label, { color = tint }) },
         expanded = { size = "m", leading = logo(row.account.provider, 44),
-            center = p.titles(row.sender, row.address ~= "" and row.address or row.account.email),
-            trailing = code_button(row),
+            center = ui.hstack { spacing = 6, frame = { w = "fill" },
+                p.titles(row.sender, row.address ~= "" and row.address or row.account.email),
+                ui.spacer(), code_button(row),
+            },
             bottom = ui.text(row.code and "点击复制验证码" or row.subject, { lines = 2, color = color.secondary }) },
     }
 end
@@ -317,6 +352,7 @@ local function list(s)
                 end, { key = "open:" .. row.key, frame = { w = "fill", h = 46 },
                     accessible_name = (flagged(row) and "未读，" or "") .. "阅读 " .. row.sender .. "，" .. row.subject }),
                 code_button(row),
+                delete_button(row),
             }
         end
         pages[#pages + 1] = ui.vstack(page)
@@ -350,14 +386,18 @@ local function view(s)
                 circle("back", "ChevronLeft", "返回收件箱", function() current = nil; publish() end),
                 logo(row.account.provider, 22, nil, "mail"),
             },
-            center = ui.vstack { frame = header, align = "start", spacing = 2,
-                ui.text(row.subject, { style = "title" }),
-                address("发件人", row.address ~= "" and row.address or row.sender, row.sender),
-                address("收件人", row.recipient ~= "" and row.recipient or row.account.email),
+            -- 右栏最多 88 DIP，放时间和删除按钮；验证码在中栏优先保留宽度。
+            center = ui.hstack { frame = { w = "fill", h = 58 }, spacing = 6,
+                ui.vstack { frame = { w = "fill", h = 58 }, align = "start", spacing = 2,
+                    ui.text(row.subject, { style = "title" }),
+                    address("发件人", row.address ~= "" and row.address or row.sender, row.sender),
+                    address("收件人", row.recipient ~= "" and row.recipient or row.account.email),
+                },
+                code_button(row),
             },
             trailing = ui.vstack { frame = header, align = "end", spacing = 4,
                 ui.text(stamp(row), { style = "caption", color = color.secondary, padding = { top = 4 } }),
-                code_button(row),
+                delete_button(row),
             },
             bottom = ui.scroll_text(row.body, { key = "body:" .. row.key }),
         }
@@ -387,14 +427,18 @@ function publish()
     local selected = boxes[scope] or (#boxes == 1 and boxes[1])
     local s = { scope = scope, rows = {}, unread = false, current = current, empty = #boxes == 0, multiple = #boxes > 1,
         title = selected and selected.a.email or "收件箱", provider = selected and selected.a.provider }
+    local codes_only = island.settings.code_only
     for _, box in ipairs(boxes) do
         if box.loading then s.loading = true end
         if not selected or box == selected then
             s.problem = box.problem or s.problem
             if box.high and not box.saved then s.problem = s.problem or "本机已读未保存" end
             for _, row in ipairs(box.rows) do
-                s.rows[#s.rows + 1] = row
-                if flagged(row) then s.unread = true end
+                if not row.dismissed and (not codes_only or row.code)
+                    and (not unread_only or flagged(row)) then
+                    s.rows[#s.rows + 1] = row
+                    if flagged(row) then s.unread = true end
+                end
             end
         end
     end
@@ -405,8 +449,14 @@ function publish()
             return a.key < b.key
         end)
     end
+    local empty_text
+    if unread_only then
+        empty_text = codes_only and "暂无未读验证码" or "暂无未读邮件"
+    else
+        empty_text = codes_only and "暂无验证码" or "暂无邮件"
+    end
     s.status = s.empty and "请添加或启用邮箱" or s.problem or (s.loading and "正在收信…")
-        or (#s.rows == 0 and "暂无邮件" or (s.unread and "有未读邮件" or "暂无新邮件"))
+        or (#s.rows == 0 and empty_text or (s.unread and "有未读邮件" or "暂无新邮件"))
     if act then act:set { inbox = s }
     else
         act = island.activity { id = "inbox", channel = "inbox", accent = blue,
@@ -514,6 +564,8 @@ end
 
 local function configure(cfg)
     local active, changed = {}, not act
+    local filter_changed = unread_only ~= cfg.unread_only
+    unread_only = cfg.unread_only
     for _, a in ipairs(cfg.accounts) do
         if type(a) == "table" and a.enabled ~= false and type(a.id) == "string" and type(a.email) == "string" then
             active[#active + 1] = { a = a, rows = {} }
@@ -533,6 +585,16 @@ local function configure(cfg)
         if cfg.code_only then
             dismiss("newmail")
             for _, box in ipairs(boxes) do apply_reads(box) end
+        end
+        -- 切换列表范围时恢复临时隐藏的行；本机已读仍由 seen 保留。
+        if filter_changed then
+            for _, box in ipairs(boxes) do
+                for _, row in ipairs(box.rows) do row.dismissed = nil end
+            end
+        end
+        if current and ((cfg.code_only and not current.code)
+            or (filter_changed and unread_only and not flagged(current))) then
+            current = nil
         end
         publish()
     end

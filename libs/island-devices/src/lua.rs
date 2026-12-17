@@ -17,6 +17,7 @@ type Slot = Option<Box<Module>>;
 const GLOBALS: c_int = -10002;
 const STATE: c_int = GLOBALS - 1;
 const ANCHORS: c_int = GLOBALS - 2;
+const BOOLEAN: c_int = 1;
 const TABLE: c_int = 5;
 const STRING: c_int = 4;
 const METATABLE: &CStr = c"island.devices.module";
@@ -37,6 +38,7 @@ unsafe extern "C-unwind" {
     fn luaL_checkudata(l: Lua, i: c_int, key: *const c_char) -> *mut c_void;
     fn lua_tolstring(l: Lua, i: c_int, len: *mut usize) -> *const u8;
     fn lua_tonumber(l: Lua, i: c_int) -> f64;
+    fn lua_toboolean(l: Lua, i: c_int) -> c_int;
     fn lua_touserdata(l: Lua, i: c_int) -> *mut c_void;
     fn lua_pushvalue(l: Lua, i: c_int);
     fn lua_pushinteger(l: Lua, value: isize);
@@ -225,7 +227,13 @@ impl Lua {
 }
 
 extern "C-unwind" fn list(lua: Lua) -> c_int {
-    match lua.state(|module| module.list()) {
+    let refresh = match lua.kind(1) {
+        ..=0 => false,
+        // SAFETY: 参数已确认是布尔值，不把字符串 "false" 当作刷新请求。
+        BOOLEAN => unsafe { lua_toboolean(lua, 1) != 0 },
+        _ => return lua.error(c"battery refresh must be a boolean"),
+    };
+    match lua.state(|module| module.list(refresh)) {
         Some(Ok(devices)) => lua.devices(&devices, false),
         Some(Err(e)) => lua.failure(&e.to_string()),
         None => lua.failure("devices module is closed"),
@@ -326,6 +334,7 @@ extern "C-unwind" fn luaopen_island_devices(lua: Lua) -> c_int {
             watch: None,
             queue: Default::default(),
             mta: None,
+            battery: None,
         })));
         lua_createtable(lua, 0, 0);
         lua_createtable(lua, 0, 3);
