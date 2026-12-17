@@ -3,7 +3,7 @@
 @id          mail
 @name        邮箱
 @description 合并多个 IMAP 邮箱，阅读时同步已读，可只显示未读与验证码，点按即可复制
-@version     0.1.6
+@version     0.1.7
 @author      NodeLane
 @api         1
 @min_host    0.4.2

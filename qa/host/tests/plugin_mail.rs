@@ -190,6 +190,7 @@ fn blank_install_previews_and_custom_account_store_only_a_slot() {
 const ACCOUNT: &str = r#"
 [plugins.mail.settings]
 accounts = [{ id = "a", provider = "qq", email = "test@qq.com", password = "slot" }]
+unread_only = false
 "#;
 
 const MOCK: &str = r#"
@@ -470,23 +471,24 @@ fn code_only_silences_ordinary_mail_and_keeps_reads_local_across_restarts() {
             .iter()
             .any(|cmd| matches!(cmd, HostCommand::Dismiss(_)))
     );
-    silent(&enabled);
+    let hidden = silent(&enabled);
+    assert!(has_code(&hidden) && !has(&hidden, "普通邮件"));
 
+    // 只显示验证码：普通邮件不显示也不弹窗，验证码复制只在本机标为已读。
     step(&host, "tick");
-    let list = silent(&step(&host, "m12,m11 7"));
-    click(&host, &list, "open:a:7:12");
-    let detail = silent(&step(&host, "idle"));
-    assert!(detail.primitives.iter().any(|p| matches!(&p.paint,
-        Paint::ScrollText(t) if &*t.content == "普通正文")));
-    click(&host, &detail, "back");
-    step(&host, "idle");
+    let quiet = silent(&step(&host, "m12,m11 7"));
+    assert!(has_code(&quiet) && !has(&quiet, "普通邮件"));
+    click(&host, &quiet, "copy:a:7:9");
+    assert!(!activity(&step(&host, "local copy")).active);
 
     // 同批最新的普通信不遮挡验证码。复制后服务器持续返回未读，也不能再亮红点。
     step(&host, "tick");
     let mixed = step(&host, "m14,13 7");
     assert!(alerts(&mixed, "code") && !alerts(&mixed, "newmail"));
     assert!(activity(&mixed).active);
-    click(&host, &expanded(&activity(&mixed).views), "copy:a:7:13");
+    let mixed_view = expanded(&activity(&mixed).views);
+    assert!(has_code(&mixed_view) && !has(&mixed_view, "普通邮件"));
+    click(&host, &mixed_view, "copy:a:7:13");
     assert!(!activity(&step(&host, "local copy")).active);
     step(&host, "tick");
     assert!(step(&host, "m14,13 7").is_empty());
@@ -510,9 +512,45 @@ fn code_only_silences_ordinary_mail_and_keeps_reads_local_across_restarts() {
 }
 
 #[test]
+fn unread_only_and_deleting_a_notification_only_change_the_local_view() {
+    let f = files(
+        r#"[plugins.mail.settings]
+accounts = [{ id = "a", provider = "qq", email = "test@qq.com", password = "slot" }]
+unread_only = true
+"#,
+        MOCK,
+    );
+    if !appdata::isolated(&f.dir).unwrap() {
+        return;
+    }
+    let mut host = f.start();
+    let initial = inbox_view(activity(&step(&host, "10 7")), Some(logo_hash("qq")), false);
+    assert!(!has_code(&initial));
+    step(&host, "tick");
+    let fresh = step(&host, "11 7");
+    let list = inbox_view(activity(&fresh), Some(logo_hash("qq")), true);
+    assert!(has_code(&list));
+    click(&host, &list, "delete:a:7:11");
+    let after = step(&host, "idle");
+    assert!(!activity(&after).active);
+    let hidden = inbox_view(activity(&after), Some(logo_hash("qq")), false);
+    assert!(!has_code(&hidden));
+    step(&host, "tick");
+    assert!(step(&host, "11 7").is_empty());
+    let mut cfg = host.plugins()[0].settings.clone();
+    cfg.insert("unread_only".into(), false.into());
+    assert!(host.send("mail", PluginEvent::Settings(cfg)));
+    let shown = step(&host, "idle");
+    let view = inbox_view(activity(&shown), Some(logo_hash("qq")), false);
+    assert!(has_code(&view));
+    assert_eq!(host.unload("mail"), UnloadResult::Exited);
+}
+
+#[test]
 fn distinct_mailboxes_can_share_the_same_uid_and_switch_views() {
     let f = files(
         r#"[plugins.mail.settings]
+unread_only = false
 accounts = [
     { id="1", provider="163", email="a@163.com", password="s1" },
     { id="2", provider="126", email="b@126.com", password="s2" },
