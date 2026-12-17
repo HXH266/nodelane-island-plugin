@@ -15,7 +15,7 @@ local watch = assert(devices.watch())
 island.on("unload", function() watch:cancel() end)
 ```
 
-**`island.devices`**：随包文件 `island/devices.dll`。`list()` 返回设备数组或 `nil, err`。初始枚举不投递事件。之后的连接和断开事件入队时唤醒，`poll()` 一次取走当前队列，空队列返回空数组。每项含设备字段及 `action`（`connected` 或 `disconnected`）。
+**`island.devices`**：随包文件 `island/devices.dll`。`list()` 返回设备数组或 `nil, err`。初始枚举不投递事件。之后的连接和断开事件入队时唤醒，`poll()` 一次取走当前队列，空队列返回空数组。每项含设备字段及 `action`（`connected` 或 `disconnected`）。`battery` 为 0–100 的整数，来自 Windows 蓝牙 PnP 节点属性 `{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2`（按设备容器 ID 或蓝牙地址匹配，同设备多节点取最低值），并保留 AEP 属性作为回退；`list()` 每次重新读取，电量变化不单独投递事件。设备身份优先使用 `System.Devices.Aep.ContainerId` 等容器 ID。
 
 **`island.power`**：随包文件 `island/power.dll`。收到事件后调用 `status()` 读取电池是否存在、供电、充电与节电状态。系统报告电量时提供 `percent`（0–100），能估算剩余放电时间时提供 `remaining_seconds`（正整数秒）。失败返回 `nil, err`。
 

@@ -1,6 +1,7 @@
 //! Bluetooth and audio endpoints, aggregated per physical device and per plugin VM.
 
 mod apartment;
+mod battery;
 mod discovery;
 mod lua;
 mod model;
@@ -60,11 +61,13 @@ impl Module {
     }
 
     fn list(&mut self) -> Result<Arc<Vec<Device>>> {
-        if let Some(snapshot) = self.watch.as_ref().and_then(Watch::snapshot) {
-            return Ok(snapshot);
-        }
-        let _busy = self.host.map(Host::busy);
-        discovery::list(self.mta()?).map(Arc::new)
+        let base = if let Some(snapshot) = self.watch.as_ref().and_then(Watch::snapshot) {
+            snapshot
+        } else {
+            let _busy = self.host.map(Host::busy);
+            Arc::new(discovery::list(self.mta()?)?)
+        };
+        Ok(battery::merge(base))
     }
 
     fn subscribe(&mut self, name: CString) -> std::result::Result<(), String> {

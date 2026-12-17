@@ -8,7 +8,7 @@
 ---@field kind IslandDeviceKind
 ---@field connected boolean
 ---@field bluetooth boolean
----@field battery? integer # 0–100 when reported by the device.
+---@field battery? integer # 0–100；合并自 Windows 蓝牙 PnP 节点属性（按容器 ID 或设备地址）或 AEP 属性，list() 时刷新。
 
 ---@class IslandDeviceEvent: IslandDevice
 ---@field action "connected"|"disconnected"

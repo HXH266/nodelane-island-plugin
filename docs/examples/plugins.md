@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `battery` | `island/power.dll` | 接电、低电量、告急分别使用一个 Alert Channel。「知道了」只关闭提醒 |
 | `bilibili` | `island/bilibili.dll` | 宿主 0.4.4 起。扫码登录、分类提醒、消息详情和主站每日签到 |
-| `devices` | `island/devices.dll` | 对同一设备消抖，只报告真实变化；电量未知时只显示连接结果 |
+| `devices` | `island/devices.dll` | 对同一设备消抖，只报告真实变化；在岛上常驻显示已连接蓝牙设备电量（耳机、鼠标等），电量未知时只显示连接结果 |
 | [`mail`](../modules/mail.md) | `island/mail.dll`、`island/clipboard.dll`、`mail.store/` 下的服务商图标 | 宿主 0.4.2 起。合并多个 IMAP 收件箱，历史邮件不亮红点。默认阅读时同步已读；可开启「只弹验证码」，仅在本机标为已读 |
 | `media` | `island/media.dll`、`media.store/coast.jpg`（预览封面） | 宿主 0.4.4 起。播控、整页同步歌词和系统主音量 |
 | `network` | `island/network.dll` | 宿主 0.4.2 起。上传和下载速度可左右或上下排列，展开查看外网信息和流量趋势 |

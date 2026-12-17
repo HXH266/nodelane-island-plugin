@@ -9,8 +9,8 @@ mod support;
 
 use island_core::{
     activity::{
-        AlertId, AlertSnapshot, BANNER_DURATION, ChannelPolicy, DEFAULT_ALERT_TTL, HostCommand,
-        InterruptionLevel, PEEK_DURATION, PROMINENT_MAX_DURATION,
+        ActivityId, AlertId, AlertSnapshot, BANNER_DURATION, ChannelPolicy, DEFAULT_ALERT_TTL,
+        HostCommand, InterruptionLevel, PEEK_DURATION, PROMINENT_MAX_DURATION, Residency,
     },
     arbiter::{Arbiter, ChannelOverride, Owner},
     layout::{self, CompactKind, Layout, Monospace, Paint, Primitive, Slot},
@@ -50,14 +50,20 @@ fn install_devices_dll(files: &Fixture) -> PathBuf {
 }
 
 #[test]
-fn distributed_plugin_declares_two_alert_channels_and_starts_silently() {
+fn distributed_plugin_declares_device_channels_and_starts_silently() {
     let files = installation();
     let plugins = discover(&files.dir).unwrap().plugins;
     let [spec] = &plugins[..] else {
         panic!("expected just the devices Plugin")
     };
     assert_eq!(spec.id, "devices");
-    assert_eq!(spec.policy.channels.len(), 2);
+    assert_eq!(spec.policy.channels.len(), 3);
+    assert_eq!(
+        spec.policy.channels["battery"],
+        ChannelPolicy::Activity {
+            resident: Residency::Always,
+        }
+    );
     for (name, level) in [
         ("connected", InterruptionLevel::Banner),
         ("disconnected", InterruptionLevel::Peek),
@@ -85,17 +91,28 @@ fn distributed_plugin_declares_two_alert_channels_and_starts_silently() {
     assert!(host.send("devices", PluginEvent::Presentation(id, None)));
     let deadline = Instant::now() + Duration::from_secs(15);
     while pending.strong_count() != 0 {
-        assert_eq!(host.recv_timeout(Duration::from_millis(10)), None);
+        if let Some(command) = host.recv_timeout(Duration::from_millis(10)) {
+            assert!(battery_command(&command), "unexpected {command:?}");
+        }
         assert!(
             Instant::now() < deadline,
             "devices never returned to its message pump"
         );
     }
+    while let Some(command) = host.recv_timeout(Duration::from_millis(10)) {
+        assert!(battery_command(&command), "unexpected {command:?}");
+    }
     assert!(host.generation("devices").unwrap().is_active());
     // SAFETY: Query the exact installed module without taking a second loader reference.
     unsafe { GetModuleHandleW(&dll) }.unwrap();
     update_settings(&mut host, "#FFD60A", false);
-    assert_eq!(host.recv_timeout(Duration::from_millis(300)), None);
+    // Recounting an existing battery panel with the new accent is allowed; alerts are not.
+    let idle = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < idle {
+        if let Some(command) = host.recv_timeout(Duration::from_millis(10)) {
+            assert!(battery_command(&command), "unexpected {command:?}");
+        }
+    }
     assert_eq!(host.unload("devices"), UnloadResult::Exited);
 }
 
@@ -328,6 +345,20 @@ fn alert<'a>(commands: &'a [HostCommand], device: &str, change: Change) -> &'a A
     snapshot
 }
 
+fn battery_command(command: &HostCommand) -> bool {
+    matches!(
+        command,
+        HostCommand::Upsert(snapshot) if snapshot.id == ActivityId::new("devices", "battery")
+    )
+}
+
+fn alerts_only(commands: Vec<HostCommand>) -> Vec<HostCommand> {
+    commands
+        .into_iter()
+        .filter(|command| matches!(command, HostCommand::Alert(_) | HostCommand::Dismiss(_)))
+        .collect()
+}
+
 fn placed(layout: &Layout, slot: Slot) -> impl Iterator<Item = &Primitive> {
     layout
         .primitives
@@ -432,6 +463,7 @@ fn both_presentations_place_the_device_kind_name_status_and_settled_battery() {
     let devices = Devices::new(Startup::Ready);
     preview::check(&devices.host, "devices", "connected", "已连接");
     preview::check(&devices.host, "devices", "disconnected", "已断开连接");
+    preview::check(&devices.host, "devices", "battery", "蓝牙设备电量");
     let rows = |online| {
         KINDS
             .map(|(id, _, _)| format!("row('{id}', {online})"))
@@ -451,7 +483,7 @@ fn both_presentations_place_the_device_kind_name_status_and_settled_battery() {
             });
         });
         devices.resume.open();
-        let commands = devices.settled();
+        let commands = alerts_only(devices.settled());
         let commands_per_device = if online { 1 } else { 2 };
         assert_eq!(
             commands.len(),
@@ -589,7 +621,7 @@ fn bursts_rearm_only_the_same_device_and_idle_does_no_work() {
     assert_eq!(devices.settled(), []);
     assert_eq!(
         devices.trace(),
-        "list\non island.devices\nwatch island.devices\n"
+        "list\non island.devices\nwatch island.devices\nevery\n"
     );
     devices.hold_after_events(|| {
         // Both phones share their kind and display name. Only their endpoint ids differ.
@@ -609,7 +641,7 @@ fn bursts_rearm_only_the_same_device_and_idle_does_no_work() {
     assert_eq!(count("cancel timer"), 1);
     assert_eq!(count("fire"), 3);
     assert_eq!(count("list"), 4);
-    assert_eq!(count("every"), 0);
+    assert_eq!(count("every"), 1);
     assert_eq!(devices.settled(), []);
     assert_eq!(
         devices.trace(),
@@ -642,7 +674,7 @@ fn settings_suppress_disconnect_dismiss_the_old_alert_and_recolor_the_next_conne
         devices.data("s.rows = {row('headphones', true)}; s.rows[1].battery = 15");
     });
     devices.resume.open();
-    let commands = devices.settled();
+    let commands = alerts_only(devices.settled());
     assert_eq!(commands.len(), 1);
     let a = alert(&commands, "headphones", Connected);
     let accent = Color::rgb(0xFFD60A);
@@ -656,6 +688,58 @@ fn settings_suppress_disconnect_dismiss_the_old_alert_and_recolor_the_next_conne
         accent.with_alpha(0.20),
     );
     check_battery(&compact, &expanded, 15, Color::SEMANTIC_WARNING);
+}
+
+#[test]
+fn battery_activity_lists_connected_devices_by_charge_and_ends_when_none_remain() {
+    let devices = Devices::new(Startup::Ready);
+    devices.changed(
+        "s.rows = {row('speaker', true), row('headphones', true, 'headphones'), row('mouse', true, 'bluetooth')};
+         s.rows[2].battery = 80; s.rows[3].battery = 64;
+         s.events = {s.rows[2], s.rows[3]}",
+    );
+    let commands = devices.settled();
+    let snapshot = commands
+        .iter()
+        .find_map(|command| match command {
+            HostCommand::Upsert(snapshot)
+                if snapshot.id == ActivityId::new("devices", "battery") =>
+            {
+                Some(snapshot.as_ref())
+            }
+            _ => None,
+        })
+        .expect("battery activity snapshot");
+    assert!(snapshot.views.compact_leading.is_some());
+    assert!(snapshot.views.minimal.is_some());
+    let expanded = layout::expanded(
+        &snapshot.views,
+        snapshot.views.expanded.size,
+        1920.,
+        &Monospace,
+    );
+    let mut texts = Vec::new();
+    for primitive in &expanded.primitives {
+        if let Paint::Text(run) = &primitive.paint {
+            texts.push(run.text.content.as_ref());
+        }
+    }
+    let joined = texts.join("|");
+    assert!(joined.contains("蓝牙设备电量"), "{joined}");
+    assert!(joined.contains("共 2 台设备已连接"), "{joined}");
+    assert!(joined.contains("64%") && joined.contains("80%"), "{joined}");
+    let mouse = joined.find("bluetooth wireless peripheral").expect(&joined);
+    let headphones = joined
+        .find("headphones wireless peripheral")
+        .expect(&joined);
+    assert!(
+        mouse < headphones,
+        "lowest charge device should come first: {joined}"
+    );
+
+    devices.changed("s.rows = {row('speaker', true)}; s.events = {row('mouse', false)}");
+    let commands = devices.settled();
+    assert!(commands.contains(&HostCommand::End(ActivityId::new("devices", "battery"))));
 }
 
 #[test]
@@ -718,7 +802,7 @@ fn unload_cancels_the_native_watch_and_each_outstanding_timer() {
     let (setup, cleanup) = trace.split_once("after 250\nafter 250\n").expect(&trace);
     assert_eq!(
         setup,
-        "list\non island.devices\nwatch island.devices\npoll\n"
+        "list\non island.devices\nwatch island.devices\nevery\npoll\n"
     );
     let mut cancellations: Vec<_> = cleanup.lines().collect();
     cancellations.sort_unstable();

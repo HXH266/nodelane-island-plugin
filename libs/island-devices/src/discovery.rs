@@ -25,6 +25,7 @@ use crate::{
 };
 
 const CONTAINER: &str = "System.Devices.ContainerId";
+const AEP_CONTAINER: &str = "System.Devices.Aep.ContainerId";
 const CONNECTED: &str = "System.Devices.Aep.IsConnected";
 const CATEGORY: &str = "System.Devices.Aep.Category";
 const BATTERY: &str = "{104ea319-6ee2-4701-bd47-8ddbf425bbe5} 2";
@@ -93,6 +94,7 @@ impl Query {
         let names = properties.RequestedProperties()?;
         names.Append(&HSTRING::from(CONTAINER))?;
         if source == Source::Paired {
+            names.Append(&HSTRING::from(AEP_CONTAINER))?;
             for name in [CONNECTED, CATEGORY, BATTERY] {
                 names.Append(&HSTRING::from(name))?;
             }
@@ -210,7 +212,14 @@ fn optional_property(value: Result<IInspectable>) -> Result<Option<IPropertyValu
 pub(crate) fn endpoint(source: Source, id: &str, info: &DeviceInformation) -> Result<Endpoint> {
     let props = info.Properties()?;
     let property = |key: &str| optional_property(props.Lookup(&HSTRING::from(key)));
-    let container = property(CONTAINER)?.and_then(guid);
+    let container = if source == Source::Paired {
+        match property(AEP_CONTAINER)?.and_then(guid) {
+            Some(container) => Some(container),
+            None => property(CONTAINER)?.and_then(guid),
+        }
+    } else {
+        property(CONTAINER)?.and_then(guid)
+    };
     let mut label = String::new();
     let mut charge = None;
     let connected = if source == Source::Paired {

@@ -2,8 +2,8 @@
 ==IslandPlugin==
 @id          devices
 @name        设备连接
-@description 蓝牙与音频外设连接、断开提示
-@version     0.1.4
+@description 蓝牙与音频外设连接、断开提示，并在灵动岛上显示蓝牙设备电量
+@version     0.2.0
 @author      NodeLane
 @api         1
 @icon        devices.store/icon.png
@@ -33,6 +33,12 @@ label = "设备已断开"
 description = "蓝牙或音频外设断开时提示。"
 kind  = "alert"
 level = "peek"
+
+[battery]
+label = "蓝牙设备电量"
+description = "在灵动岛上显示已连接蓝牙设备的电量。"
+kind  = "activity"
+resident = "always"
 ==/Channels==
 ]]
 local devices = require "island.devices"
@@ -83,10 +89,153 @@ local function disconnected_view(dev, kind)
   }
 end
 
+local function battery_tone(level)
+  return level <= 20 and color.warning or color.positive
+end
+
+local function battery_items(rows)
+  local list = {}
+  for _, dev in ipairs(rows or {}) do
+    if type(dev) == "table" and type(dev.battery) == "number" and dev.connected ~= false then
+      local info = kinds[dev.kind] or kinds.bluetooth
+      local name = type(dev.name) == "string" and dev.name ~= "" and dev.name or info.label
+      list[#list + 1] = {
+        id = tostring(dev.id or name), name = name,
+        symbol = info.symbol, kind_label = info.label, battery = dev.battery,
+      }
+    end
+  end
+  table.sort(list, function(a, b)
+    if a.battery ~= b.battery then return a.battery < b.battery end
+    if a.name ~= b.name then return a.name < b.name end
+    return a.id < b.id
+  end)
+  return list
+end
+
+local function same_battery(a, b)
+  if #a ~= #b then return false end
+  for i = 1, #a do
+    local x, y = a[i], b[i]
+    if x.id ~= y.id or x.name ~= y.name or x.symbol ~= y.symbol
+      or x.kind_label ~= y.kind_label or x.battery ~= y.battery then
+      return false
+    end
+  end
+  return true
+end
+
+local function battery_views(state)
+  local list = state.devices or {}
+  local first = list[1]
+  if not first then
+    local icon = ui.symbol("Bluetooth", { key = "icon", color = cfg.accent })
+    return {
+      compact = { leading = icon }, minimal = icon,
+      expanded = { size = "s", leading = icon,
+        center = p.titles("蓝牙设备电量", "暂无设备") },
+    }
+  end
+  local accent = cfg.accent
+  -- 紧凑态显示电量最低的两台设备；更多设备折叠为 +N。
+  local row = { spacing = p.gap.controls, frame = { w = "fit" } }
+  for i = 1, math.min(#list, 2) do
+    local item = list[i]
+    row[#row + 1] = ui.hstack { spacing = 4, frame = { w = "fit" },
+      ui.symbol(item.symbol, { key = "icon:" .. item.id, size = 16, color = accent }),
+      ui.text(item.battery .. "%", { key = "battery:" .. item.id, style = "metric",
+        color = battery_tone(item.battery), transition = "numeric" }),
+    }
+  end
+  if #list > 2 then
+    row[#row + 1] = ui.text("+" .. (#list - 2), { key = "more:compact", style = "caption",
+      color = color.secondary })
+  end
+  local compact = { leading = ui.hstack(row) }
+  compact.vertical = ui.vstack { spacing = 4, align = "center",
+    ui.symbol(first.symbol, { key = "vertical:icon", size = 14, color = accent }),
+    ui.text(first.battery .. "%", { key = "vertical:battery", style = "caption",
+      color = battery_tone(first.battery), transition = "numeric" }),
+  }
+  local rows = { spacing = 7, align = "start", frame = { w = "fill" } }
+  for i = 1, math.min(#list, 4) do
+    local item = list[i]
+    local tone = battery_tone(item.battery)
+    rows[#rows + 1] = ui.hstack { spacing = p.gap.inline, frame = { w = "fill" },
+      ui.symbol(item.symbol, { key = "row:icon:" .. item.id, size = 18, color = accent }),
+      ui.text(item.name, { key = "row:name:" .. item.id, style = "label", color = color.primary,
+        frame = { w = "fill" } }),
+      ui.text(item.kind_label, { key = "row:kind:" .. item.id, style = "caption",
+        color = color.secondary }),
+      ui.ring(item.battery / 100, { key = "row:ring:" .. item.id, frame = { w = 20, h = 20 },
+        width = 3, color = tone }),
+      ui.text(item.battery .. "%", { key = "row:battery:" .. item.id, style = "metric",
+        color = tone, transition = "numeric" }),
+    }
+  end
+  if #list > 4 then
+    rows[#rows + 1] = ui.text("另有 " .. (#list - 4) .. " 台设备", { key = "more:expanded",
+      style = "caption", color = color.secondary })
+  end
+  local tone = battery_tone(first.battery)
+  return {
+    active = true,
+    compact = compact,
+    minimal = ui.ring(first.battery / 100, { key = "minimal", color = tone, width = 3,
+      cap = "round", center = ui.symbol(first.symbol, { key = "minimal:icon", size = 10,
+        color = accent }) }),
+    expanded = {
+      size = "xl",
+      leading = p.badge("Bluetooth", accent, "badge"),
+      center = p.titles("蓝牙设备电量",
+        (#list == 1 and "1 台设备已连接" or ("共 " .. #list .. " 台设备已连接"))),
+      trailing = ui.hstack { spacing = p.gap.inline,
+        ui.ring(first.battery / 100, { key = "summary:ring", frame = { w = 22, h = 22 },
+          width = 3, color = tone }),
+        ui.text(first.battery .. "%", { key = "summary:battery", style = "metric", color = tone,
+          transition = "numeric" }),
+      },
+      bottom = rows,
+    },
+  }
+end
+
 local known, pending, alerts = {}, {}, {}
+local battery_act, battery_timer
 local have_baseline = false
 
+local function sync_battery(rows)
+  local list = battery_items(rows)
+  if #list == 0 then
+    if battery_act then battery_act:finish(); battery_act = nil end
+    return
+  end
+  if battery_act then
+    if same_battery(battery_act.state.devices or {}, list) then return end
+    battery_act:set { devices = list }
+  else
+    battery_act = island.activity {
+      id = "battery", channel = "battery", priority = 25, accent = cfg.accent,
+      state = { devices = list }, view = battery_views,
+    }
+  end
+end
+
+local function refresh_battery()
+  local rows = devices.list()
+  if rows then sync_battery(rows) end
+end
+
 island.preview(function(request)
+  if request.kind == "activity" and request.channel == "battery" then
+    local sample = battery_items {
+      { id = "preview-headphones", name = "蓝牙耳机", kind = "headphones",
+        connected = true, bluetooth = true, battery = 82 },
+      { id = "preview-mouse", name = "无线鼠标", kind = "bluetooth",
+        connected = true, bluetooth = true, battery = 64 },
+    }
+    return { view = battery_views { devices = sample }, accent = cfg.accent }
+  end
   if request.kind ~= "alert" then return end
   local dev = { name = "蓝牙耳机", battery = 82 }
   if request.channel == "connected" then
@@ -111,6 +260,7 @@ local function snapshot(settling_id)
     end
     have_baseline = true
   end
+  sync_battery(rows)
   return rows
 end
 
@@ -170,11 +320,22 @@ if not watch then
   return
 end
 
+battery_timer = island.every(30000, refresh_battery)
+
 island.on("settings", function(settings)
+  local previous = cfg.accent
   cfg = settings
+  if battery_act and cfg.accent ~= previous then
+    -- 强调色在创建 Activity 时指定，同一 id 重新发布即可接管现有电量面板。
+    battery_act = island.activity {
+      id = "battery", channel = "battery", priority = 25, accent = cfg.accent,
+      state = { devices = battery_act.state.devices }, view = battery_views,
+    }
+  end
 end)
 
 island.on("unload", function()
+  if battery_timer then battery_timer:cancel(); battery_timer = nil end
   watch:cancel()
   for _, timer in pairs(pending) do timer:cancel() end
 end)

@@ -10,6 +10,8 @@ crate-type = ["cdylib"]
 [dependencies]
 windows = { version = "=0.62.2", features = [
     "Devices_Enumeration",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
