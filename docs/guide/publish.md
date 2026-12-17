@@ -1,15 +1,14 @@
 # 打包、导入与发布
 
-先[准备工具并复制示例](index.md)，确认 `dev/my-status.lua` 已存在。以下命令在 `island-plugins` 仓库根目录运行，本地打包和验签不需要登录。
+先[准备工具并复制示例](index.md)，确认 `target/dev/my-status.lua` 已存在。以下命令在 `island-plugins` 仓库根目录运行，本地打包和验签不需要登录。
 
 ## 打包
 
 发布 ID 共 1–64 个字符，只用小写字母和数字，词间可加单个连字符，避开 `host` 和 Windows 保留名。`@version` 用三段规范十进制非负整数，`@min_host` 可指定最低宿主版本。
 
 ```powershell
-New-Item -ItemType Directory -Force .\target | Out-Null
 $package = '.\target\my-status-0.1.0.island'
-& $cli pack .\dev\my-status.lua --output $package
+& $cli pack .\target\dev\my-status.lua --output $package
 if ($LASTEXITCODE) { throw '打包失败' }
 & $cli verify $package
 if ($LASTEXITCODE) { throw '校验失败' }
@@ -17,7 +16,7 @@ if ($LASTEXITCODE) { throw '校验失败' }
 
 `verify` 成功输出 `my-status-0.1.0.island`，不会执行插件。`pack` 不覆盖已有文件。更新时提高 `@version`，换用新文件名。
 
-带资源或 [DLL](../modules/index.md) 时，把入口移到 `dev/my-status/init.lua`，改用 `pack .\dev\my-status`。输出文件放在打包目录之外。
+带资源或 [DLL](../modules/index.md) 时，把入口移到 `target/dev/my-status/init.lua`，改用 `pack .\target\dev\my-status`。输出文件放在打包目录之外。
 
 首次签名自动生成 Ed25519 身份，存入 Windows 凭据管理器。使用 `--key FILE` 时提供 32 字节原始种子，私钥放在仓库和打包目录之外。
 
