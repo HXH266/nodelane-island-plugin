@@ -1,2 +1,2 @@
-plugins/*.lua text eol=crlf
+plugins/**/*.lua text eol=crlf
 *.island binary

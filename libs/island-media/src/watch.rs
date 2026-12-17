@@ -21,11 +21,85 @@ use windows::{
 use crate::{
     callbacks::Callbacks,
     lua::Host,
-    media::{self, Cache, Manager, Session, State, bridge},
+    media::{self, Cache, Manager, Session, Source, State, bridge},
     runtime::{Apartment, Event, Wait, wait_for, wait_handles},
 };
 
 pub(crate) type Snapshot = Arc<std::result::Result<Option<State>, String>>;
+
+const SETTLE: Duration = Duration::from_millis(300);
+
+#[derive(Default)]
+struct Recheck {
+    settle: Option<Instant>,
+    like: Option<LikeReadback>,
+}
+
+struct LikeReadback {
+    source: Source,
+    liked: bool,
+    next: Instant,
+    second: Instant,
+    last: Instant,
+}
+
+impl LikeReadback {
+    fn new(source: Source, liked: bool, sent: Instant) -> Self {
+        Self {
+            source,
+            liked,
+            next: sent + SETTLE,
+            second: sent + Duration::from_millis(700),
+            last: sent + Duration::from_millis(1400),
+        }
+    }
+}
+
+impl Recheck {
+    fn receive(&mut self, shared: &Shared, local: bool) {
+        // 自动重置事件会合并多次通知，普通播控和喜欢各自保留截止点。
+        let pending = std::mem::take(&mut *shared.pending.lock().expect("media recheck lock"));
+        self.settle = pending.settle.or(self.settle);
+        if let Some(check) = pending.like
+            && local
+            && Instant::now() < check.last
+        {
+            self.like = Some(check);
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.settle
+            .into_iter()
+            .chain(self.like.as_ref().map(|check| check.next))
+            .min()
+    }
+
+    fn take_due(&mut self, now: Instant) -> bool {
+        let settle = self.settle.take_if(|at| *at <= now).is_some();
+        if let Some(check) = &mut self.like
+            && now >= check.next
+        {
+            // 慢读跨过多个截止点时只补读一次。
+            if now >= check.last {
+                self.like = None;
+            } else if now < check.second {
+                check.next = check.second;
+            } else {
+                check.next = check.last;
+            }
+            return true;
+        }
+        settle
+    }
+
+    fn observe(&mut self, state: &State) {
+        // 本地来源包含管理器、两端进程和歌曲编号。短暂缺失不代表已切换。
+        self.like.take_if(|check| {
+            state.source != check.source || state.liked.is_some_and(|v| v != check.liked)
+        });
+    }
+}
 
 #[derive(Default)]
 struct Route {
@@ -37,6 +111,7 @@ struct Route {
 struct Shared {
     published: Mutex<Option<Snapshot>>,
     routes: Mutex<BTreeMap<CString, Route>>,
+    pending: Mutex<Recheck>,
 }
 
 impl Shared {
@@ -135,7 +210,7 @@ impl Worker {
 
     pub fn add(&self, name: CString) {
         self.shared.add(name);
-        self.added.signal();
+        self.retry_listen();
     }
 
     pub fn remove(&self, name: &CStr) -> bool {
@@ -146,7 +221,18 @@ impl Worker {
         self.shared.read()
     }
 
+    pub fn follow_like(&self, source: Source, liked: bool) {
+        self.shared.pending.lock().expect("media recheck lock").like =
+            Some(LikeReadback::new(source, liked, Instant::now()));
+        self.added.signal();
+    }
+
     pub fn retry_listen(&self) {
+        self.shared
+            .pending
+            .lock()
+            .expect("media recheck lock")
+            .settle = Some(Instant::now() + SETTLE);
         self.added.signal();
     }
 }
@@ -242,7 +328,7 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
     let mut selected = None;
     let mut cache = Cache::default();
     let mut reload = true;
-    let mut recheck = None;
+    let mut recheck = Recheck::default();
     let mut handles = vec![
         stop.handle(),
         changed.handle(),
@@ -250,10 +336,13 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
         added.handle(),
     ];
     let fixed = handles.len();
-    const SETTLE: Duration = Duration::from_millis(300);
     loop {
         let wait = Wait::new(&callbacks, Some(stop));
         wait.check()?;
+        // 句柄持续有信号时，即便等待 0 毫秒也不会超时，须在读取前检查截止点。
+        if recheck.deadline().is_some() && recheck.take_due(Instant::now()) {
+            reload = true;
+        }
         // A failed manager cannot deliver future session changes. Reactivate it on retry.
         let session = media::session(&manager.source)?;
         let binding = if bound.as_ref().map(|b| &b.source) != session.as_ref() {
@@ -293,7 +382,7 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
         if selected.as_ref() != active {
             selected = active.cloned();
             cache = Cache::default();
-            recheck = None;
+            recheck = Recheck::default();
             reload = true;
         }
         let update = active.filter(|_| !reload).map(media::sample);
@@ -323,12 +412,16 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
             return Ok(());
         }
         if std::mem::take(&mut cache.recheck) {
-            recheck = Some(Instant::now() + SETTLE);
+            recheck.settle = Some(Instant::now() + SETTLE);
         }
         // 异步读封面时又切了歌，直接重取，避免发布旧封面和新时间轴的混合快照。
         if changed.signaled() {
             reload = true;
             continue;
+        }
+        // 丢弃的快照不会通知 Lua，不能用它提前结束喜欢回读。
+        if let Ok(Some(state)) = &value {
+            recheck.observe(state);
         }
         reload = !matches!(&value, Ok(Some(state)) if !state.track.title.is_empty());
         let retry = value.is_err();
@@ -338,8 +431,8 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
         let mut readback = false;
         loop {
             // 完整补读保留原定时间，频繁的位置和目录通知不能撤销或顺延它。
-            let timeout = recheck.map_or(INFINITE, |at| {
-                at.saturating_duration_since(Instant::now()).as_millis() as u32
+            let timeout = recheck.deadline().map_or(INFINITE, |at| {
+                at.saturating_duration_since(Instant::now()).as_millis() as u32 + 1
             });
             // 本地源决定补读间隔；没有补读需求的正常会话只等系统事件。
             let interval =
@@ -351,10 +444,6 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
             if let Err(e) = &event
                 && e.code() == ERROR_TIMEOUT.to_hresult()
             {
-                if timeout <= interval {
-                    recheck = None;
-                    reload = true;
-                }
                 break;
             }
             match event? {
@@ -364,10 +453,12 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
                     break;
                 }
                 2 => break,
-                3 if retry => break,
                 3 => {
+                    recheck.receive(shared, active.is_none());
+                    if retry {
+                        break;
+                    }
                     shared.notify(false, |name| host.post(name));
-                    recheck = Some(Instant::now() + SETTLE);
                     readback = true;
                 }
                 index => {
@@ -381,6 +472,61 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn like_readbacks_survive_frequent_notifications_and_stop_after_two_retries() {
+        use super::*;
+        let sent = Instant::now();
+        let mut state = media::tests::state("playing", 0, 0);
+        let mut check = Recheck {
+            settle: None,
+            like: Some(LikeReadback::new(state.source.clone(), false, sent)),
+        };
+        // 每 10 ms 都有通知，等待永不超时。首次回读仍是旧值，第二次控件暂不可读。
+        let mut reads = Vec::new();
+        for ms in (0..=2000).step_by(10) {
+            let now = sent + Duration::from_millis(ms);
+            if ms == 200 {
+                check.settle = Some(now + SETTLE); // 同时点暂停，两个动作各按原定时间回读。
+            }
+            let deadline = check.deadline();
+            if check.take_due(now) {
+                assert_eq!(deadline, Some(now));
+                reads.push(ms);
+            }
+            state.liked = (ms < 700).then_some(false);
+            check.observe(&state);
+        }
+        assert_eq!(reads, [300, 500, 700, 1400]);
+        assert_eq!(check.deadline(), None);
+    }
+
+    #[test]
+    fn like_confirmation_or_target_change_cancels_only_like_readbacks() {
+        use super::*;
+        let worker = Worker {
+            shared: Arc::default(),
+            stop: Event::new(true).unwrap(),
+            added: Event::new(false).unwrap(),
+            thread: None,
+        };
+        for (id, liked) in [(1, Some(false)), (2, None)] {
+            let mut state = media::tests::state("paused", 0, 0);
+            worker.follow_like(state.source.clone(), true);
+            worker.retry_listen();
+            assert!(worker.added.signaled() && !worker.added.signaled());
+            let mut check = Recheck::default();
+            check.receive(&worker.shared, true);
+            assert!(check.like.is_some());
+            let settle = check.settle.unwrap();
+            state.source = Source::Fixture(id);
+            state.liked = liked;
+            check.observe(&state);
+            assert_eq!(check.deadline(), Some(settle));
+            assert!(check.take_due(settle));
+            assert_eq!(check.deadline(), None);
+        }
+    }
+
     #[test]
     fn notify_on_new_subscriptions_and_retry_rejected_posts() {
         use super::*;
@@ -448,6 +594,18 @@ mod tests {
         Arc::get_mut(&mut same_track.track).unwrap().cover = None;
         same_track.source = media::Source::Fixture(2);
         publish(same_track, 7);
+        // 同一首暂停歌曲只有喜欢状态变化时也要通知，重复回读不重发。
+        for (liked, expected) in [
+            (Some(false), 8),
+            (Some(true), 9),
+            (Some(true), 9),
+            (None, 10),
+        ] {
+            let mut s = state("paused", 50, 120);
+            s.can_like = true;
+            s.liked = liked;
+            publish(s, expected);
+        }
     }
 
     #[test]

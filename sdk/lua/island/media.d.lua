@@ -4,7 +4,9 @@
 
 ---@class IslandMediaState
 ---@field session_id string # Opaque control target; may change with the track ID, local player or SMTC session. Do not persist.
+---@field is_local_session boolean # True only for standalone local playback. SMTC stays false even with local seek support.
 ---@field app_id string
+---@field netease_id? string # Decimal NetEase track ID from the loaded resource or enhanced session.
 ---@field title string
 ---@field artist string
 ---@field album string
@@ -15,12 +17,14 @@
 ---@field cover_url? string # Optional HTTPS thumbnail URL for this track when cover bytes are absent.
 ---@field position number # Elapsed playback position in nonnegative seconds.
 ---@field duration number # Track duration in nonnegative seconds, 0 when unknown.
----@field playback_rate number # Media seconds per real second; 0 while not playing.
+---@field playback_rate number # Media seconds per real second; 0 while paused or buffering.
 ---@field can_play boolean
 ---@field can_pause boolean
 ---@field can_toggle boolean # SMTC or local play/pause toggle, independent of can_play and can_pause.
 ---@field can_next boolean
 ---@field can_previous boolean
+---@field can_like boolean # The verified local player exposes a unique like button; not the current like state.
+---@field liked? boolean # True if liked, false if unliked; nil for SMTC or when the local button does not report a state.
 ---@field can_seek boolean # Seekable SMTC timeline or a verified local player control.
 
 ---@class IslandMediaOutput
@@ -37,6 +41,7 @@
 ---@field toggle fun(state: IslandMediaState): boolean, string?
 ---@field next fun(state: IslandMediaState): boolean, string?
 ---@field previous fun(state: IslandMediaState): boolean, string?
+---@field like fun(state: IslandMediaState): boolean, string? # Invoke the player's like toggle once.
 ---@field seek fun(state: IslandMediaState, seconds: number): boolean, string? # Request [0, duration]; watch for the actual position.
 ---@field output fun(analyze?: boolean): IslandMediaOutput?, string? # True samples loopback, false stops it, omitted reads volume and peak only.
 ---@field set_volume fun(id: string, level: number): IslandMediaOutput?, string? # Set [0, 1] only if id is still the default; positive values unmute.

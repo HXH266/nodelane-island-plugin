@@ -1,4 +1,4 @@
-//! SMTC 的时间戳是 UTC；只在收到新采样时换算，之后用与 Lua 相同的开机时钟。
+//! SMTC 的时间戳是 UTC；收到新采样时换算，之后用开机时钟，向 Lua 交付当前位置和倍率。
 use std::time::{Duration, UNIX_EPOCH};
 use windows::Win32::System::SystemInformation::GetTickCount64;
 

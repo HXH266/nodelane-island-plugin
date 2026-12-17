@@ -14,12 +14,14 @@ use island_core::{
     geometry::Viewport,
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot},
     stage::{Gesture, Input, NavigationKey, StageEvent},
-    view::{CanvasBrush, CanvasOp, Color, Rect, SeriesKind, Size, SymbolId},
+    view::{Color, Rect, ScrollMode, SeriesKind, Size, SymbolId, TextScroll},
 };
 use island_script::{PluginEvent, PluginHost, SettingsUpdate, UnloadResult, discover};
 use std::{
     collections::BTreeMap,
     fs,
+    path::PathBuf,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 use support::{Fixture, Gate};
@@ -29,18 +31,22 @@ const DEFAULT_ACCENT: Color = Color::rgb(0xFFAD89);
 
 fn plugin_files() -> Fixture {
     let files = Fixture::new();
-    fs::write(
-        files.dir.join("plugins/media.lua"),
-        include_bytes!("../../../plugins/media.lua"),
-    )
-    .unwrap();
-    let store = files.dir.join("plugins/media.store");
-    fs::create_dir(&store).unwrap();
-    fs::write(
-        store.join("coast.jpg"),
-        include_bytes!("../../../plugins/media.store/coast.jpg"),
-    )
-    .unwrap();
+    let dir = files.dir.join("plugins/media");
+    fs::create_dir_all(dir.join("island")).unwrap();
+    static DLLS: OnceLock<PathBuf> = OnceLock::new();
+    let dlls = DLLS.get_or_init(|| cdylib::build(&["json"], false));
+    fs::copy(dlls.join("island_json.dll"), dir.join("island/json.dll")).unwrap();
+    for file in fs::read_dir("../../plugins/media").unwrap() {
+        let file = file.unwrap();
+        if file.path().extension().is_some_and(|ext| ext == "lua") {
+            fs::copy(file.path(), dir.join(file.file_name())).unwrap();
+        }
+    }
+    fs::create_dir(dir.join("media.store")).unwrap();
+    for asset in ["icon.png", "coast.jpg"] {
+        let path = format!("media.store/{asset}");
+        fs::copy(format!("../../plugins/{path}"), dir.join(path)).unwrap();
+    }
     files
 }
 
@@ -48,7 +54,7 @@ fn plugin_files() -> Fixture {
 fn discover_reads_the_media_header_settings_and_channel() {
     let files = plugin_files();
     let [spec] = discover(&files.dir).unwrap().plugins.try_into().unwrap();
-    assert_eq!(spec.source, files.dir.join("plugins/media.lua"));
+    assert_eq!(spec.source, files.dir.join("plugins/media/init.lua"));
     assert_eq!(spec.id, "media");
     assert_eq!(spec.name, "正在播放");
     assert_eq!(
@@ -56,14 +62,17 @@ fn discover_reads_the_media_header_settings_and_channel() {
         Some("系统媒体播控、音量与同步歌词")
     );
     assert_eq!(spec.author.as_deref(), Some("NodeLane"));
+    assert_eq!(spec.version, "0.5.0");
     assert_eq!(spec.api, 1);
-    assert_eq!(spec.min_host.as_deref(), Some("0.4.4"));
+    assert_eq!(spec.min_host.as_deref(), Some("0.4.7"));
     assert_eq!(
         spec.settings,
         toml::Table::from_iter([
             ("accent".into(), "#FFAD89".into()),
             ("show_progress".into(), true.into()),
             ("online_lyrics".into(), true.into()),
+            ("compact_lyrics".into(), false.into()),
+            ("cover_theme".into(), true.into()),
         ])
     );
     assert_eq!(
@@ -73,23 +82,18 @@ fn discover_reads_the_media_header_settings_and_channel() {
 }
 
 #[test]
-fn original_plugin_loads_and_releases_the_distributed_media_dll() {
+fn original_plugin_loads_and_releases_the_distributed_dlls() {
     let files = plugin_files();
-    // Keep the distributed source and the native loader intact. A directory entry
-    // with the same Header acknowledges return from the plugin even without a session.
+    // 入口返回后再发布就绪标记，无媒体会话时也能校验真实模块的加载和卸载。
     let entry = files.dir.join("plugins/media");
-    fs::create_dir_all(entry.join("island")).unwrap();
     let dll = cdylib::build(&["media"], false).join("island_media.dll");
     fs::copy(dll, entry.join("island/media.dll")).unwrap();
-    fs::rename(files.dir.join("plugins/media.lua"), entry.join("media.lua")).unwrap();
-    let (header, _) = include_str!("../../../plugins/media.lua")
-        .split_once("]]")
-        .unwrap();
-    fs::write(entry.join("init.lua"), format!(
-        "{header}]]\nrequire 'media'\nisland.activity {{ id = 'fixture-ready', channel = 'playback' }}\n"
-    )).unwrap();
-    let dll = HSTRING::from(entry.join("island/media.dll").as_path());
-    let loaded = || {
+    let init = entry.join("init.lua");
+    let mut script = fs::read_to_string(&init).unwrap();
+    script.push_str("\nisland.activity { id = 'fixture-ready', channel = 'playback' }\n");
+    fs::write(init, script).unwrap();
+    let loaded = |name: &str| {
+        let dll = HSTRING::from(entry.join(format!("island/{name}.dll")).as_path());
         // SAFETY: Query by absolute path without taking or releasing a loader reference.
         unsafe { GetModuleHandleW(&dll) }.is_ok()
     };
@@ -110,13 +114,14 @@ fn original_plugin_loads_and_releases_the_distributed_media_dll() {
         }
         check_output(command);
     }
-    assert!(
-        loaded(),
-        "the plugin did not load its distributed media.dll"
-    );
+    for name in ["media", "json"] {
+        assert!(loaded(name), "未加载随包的 {name}.dll");
+    }
     host.drain().into_iter().for_each(check_output);
     assert_eq!(host.unload("media"), UnloadResult::Exited);
-    assert!(!loaded(), "the generation retained media.dll after unload");
+    for name in ["media", "json"] {
+        assert!(!loaded(name), "卸载后仍持有 {name}.dll");
+    }
     for command in host.drain() {
         assert!(matches!(command, HostCommand::End(_)), "{command:?}");
     }
@@ -133,10 +138,11 @@ ffi.cdef [[
         int (*post)(uint64_t, const char *, const char *, size_t);
     } FixtureApiPrefix;
     int SetEvent(void *);
+    uint32_t WaitForSingleObject(void *, uint32_t);
 ]]
 local api = ffi.cast("const FixtureApiPrefix *", island.native_api())
 local handle = island.native_handle()
-local function post(event) assert(api.post(handle, event, nil, 0) == 0) end
+local function post(event, data) assert(api.post(handle, event, data, data and #data or 0) == 0) end
 local function record(line)
     local file = assert(io.open(island.native("fixture.log"), "ab"))
     assert(file:write(line, "\n"))
@@ -157,7 +163,6 @@ end
 if VIRTUAL_CLOCK then
     -- 单调时钟和定时器共用时间源；延迟派发时合并错过的采样，不补发多帧波形。
     local now, timers = 0, {}
-    package.loaded.ffi = { cdef = ffi.cdef, C = { GetTickCount64 = function() return now end } }
     local function timer(ms, callback, repeating)
         local sub = { due = now + ms, run = callback, period = repeating and ms }
         timers[#timers + 1] = sub
@@ -170,6 +175,22 @@ if VIRTUAL_CLOCK then
     end
     island.every = function(ms, fn) return timer(ms, fn, true) end
     island.after = function(ms, fn) return timer(ms, fn, false) end
+    -- 虚拟时间只替换计时与回调派发，进度值仍交由宿主创建、检查和排版。
+    local clock = island.clock
+    island.clock = function(opts)
+        local start, rate = now, opts.rate or 1
+        local function position() return opts.position_ms + (now - start) * rate end
+        return {
+            now_ms = position,
+            at = function(_, target, fn)
+                assert(rate > 0)
+                return island.after((target - position()) / rate, fn)
+            end,
+            progress = function(_, from, to)
+                return clock {position_ms=position(), rate=rate}:progress(from, to)
+            end,
+        }
+    end
     island.on("fixture.advance", function(delta)
         now = now + tonumber(delta)
         local pending = timers
@@ -190,8 +211,18 @@ local png = string.char(
     137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,6,0,0,0,
     31,21,196,137,0,0,0,13,73,68,65,84,120,156,99,248,207,192,240,31,0,5,0,1,
     255,137,153,61,29,0,0,0,0,73,69,78,68,174,66,96,130)
-local pending, late
+local pending, late, lyric, stale
 package.loaded["island.http"] = { request_async = function(opts, done)
+    if opts.url:match("^https://music%.163%.com/api/song/lyric%?id=%d+&") then
+        assert(not lyric and not opts.follow_redirects)
+        record("direct " .. opts.url)
+        lyric = done
+        if not VIRTUAL_CLOCK then post("fixture.lyric", "{}") end
+        return function()
+            record("cancel direct")
+            stale, lyric = done, nil
+        end
+    end
     assert(not pending and not opts.follow_redirects)
     record("fetch " .. opts.url)
     pending = done
@@ -200,6 +231,14 @@ package.loaded["island.http"] = { request_async = function(opts, done)
         late, pending = done, nil
     end
 end }
+island.on("fixture.lyric", function(body)
+    if body == "late" then
+        return assert(stale)({status=200, body='{"lrc":{"lyric":"[00:00]已取消"}}'})
+    end
+    local done = assert(lyric)
+    lyric = nil
+    done({status=200, body=body})
+end)
 island.on("fixture.cover", function(kind)
     if kind == "late" then return late({ status = 200, body = png }) end
     local done = assert(pending)
@@ -207,6 +246,14 @@ island.on("fixture.cover", function(kind)
     done({ status = 200, body = kind == "png" and png or "bad image" })
 end)
 local scenario, position, watched = "INITIAL_SESSION", 64, nil
+local hold_like
+island.on("fixture.hold_like", function(handle) hold_like = ffi.cast("void *", tonumber(handle)) end)
+-- 便携版授权在插件自己的 VM 内模拟，不修改测试进程或依赖本机安装。
+local getenv = os.getenv
+os.getenv = function(key)
+    if key == "ISLAND_CLOUDMUSIC_DIR" then return scenario == "portable" and "D:\\Music" or nil end
+    return getenv(key)
+end
 island.on("fixture.session", function(name)
     scenario = name
     position = name == "last" and 124.25 or 64
@@ -239,6 +286,9 @@ function media.set_volume(id, value)
 end
 function media.lyrics(s, event)
     record(s and ("lookup " .. event .. " " .. s.title) or "cancel lookup")
+    if s and s.netease_id and not VIRTUAL_CLOCK then
+        post(event, "[01:00]这是一句需要水平滚动才能显示完整的歌词\n[01:30]结尾")
+    end
     return true
 end
 function media.watch(event)
@@ -256,17 +306,35 @@ function media.current()
     local playing = scenario ~= "paused" and scenario ~= "closed" and scenario ~= "toggle-paused" and scenario ~= "seek-paused"
     local unnamed = scenario == "untitled" or scenario == "album_only"
     local other = scenario == "before-event" or scenario == "other-player"
-    local art = scenario:match("^art:(%d+)$")
+    local art = scenario:match("^art:(%d+)$") or scenario == "portable" and "42"
+    local id = scenario:match("^netease:(%d+)$") or scenario == "portable" and "42"
+        or (scenario == "no-like" or scenario == "liked" or scenario == "liked-resumed"
+            or scenario == "like-denied" or scenario == "smtc-netease") and "123"
+        or scenario == "id-only" and "43" or nil
+    local standalone = id ~= nil and scenario ~= "smtc-netease"
+    local liked
+    if scenario == "liked" or scenario == "liked-resumed" then liked = true end
+    if scenario == "netease:123" then liked = false end
+    local cloud = id or scenario == "buffering"
+    local cover = scenario == "png" and png or (scenario == "corrupt" and "bad PNG" or nil)
+    if scenario:match("^large:") then
+        local file = assert(io.open(island.native("cover.bmp"), "rb"))
+        cover = file:read("*a")
+        file:close()
+        cloud = true
+    end
     return {
         title = art and "海岸线（巡演现场特别纪念版）" or unnamed and "" or (scenario == "pending" and "新歌")
-            or scenario:match("^track:(.+)$") or "夜航",
-        artist = unnamed and "" or "林声", album = scenario == "untitled" and "" or "潮汐",
-        app_id = other and "player.b" or "player.a", playing = playing,
-        playback_rate = playing and (scenario == "double" and 2 or 1) or 0,
-        session_id = other and "b" or ((scenario == "session-before-event" or scenario == "other-session") and "c" or "a"),
+            or scenario:match("^track:(.+)$") or scenario:match("^large:(.+)$") or "夜航",
+        artist = unnamed and "" or scenario == "id-only" and "  " or "林声", album = scenario == "untitled" and "" or "潮汐",
+        app_id = cloud and "cloudmusic.exe" or (other and "player.b" or "player.a"), playing = playing,
+        netease_id = id, is_local_session = standalone, can_like = standalone and scenario ~= "no-like", liked = liked,
+        playback_rate = playing and scenario ~= "buffering" and (scenario == "double" and 2 or 1) or 0,
+        session_id = other and "b" or ((scenario == "session-before-event" or scenario == "other-session"
+            or scenario == "liked-resumed") and "c" or "a"),
         status = scenario == "changing" and "changing" or (playing and "playing" or (scenario == "closed" and "closed" or "paused")),
         is_video = scenario == "video",
-        cover = scenario == "png" and png or (scenario == "corrupt" and "bad PNG" or nil),
+        cover = id and not art and png or cover,
         cover_url = art and ("https://covers.example/" .. art .. ".jpg"),
         position = position, duration = tonumber(scenario:match("^duration:(%d+)$"))
             or ((scenario == "live" or scenario == "pending") and 0 or (scenario == "last" and 125.5 or 125)),
@@ -276,14 +344,21 @@ function media.current()
         can_seek = scenario == "seekable" or scenario == "seek-denied" or scenario == "seek-paused" or scenario == "track:新歌",
     }
 end
-for _, name in ipairs({"previous", "toggle", "next", "play", "pause", "seek"}) do
+for _, name in ipairs({"previous", "toggle", "next", "play", "pause", "seek", "like"}) do
     media[name] = function(target, seconds)
         local current = media.current()
-        if current.session_id ~= target.session_id or current.title ~= target.title or current.status ~= target.status then
+        if current.session_id ~= target.session_id or current.title ~= target.title or current.status ~= target.status
+            or current.netease_id ~= (target.netease_id or nil) then
             return false, "media target changed"
         end
         record("control " .. name)
-        if scenario == "declined" or scenario == "seek-denied" then return false, "command declined" end
+        if name == "like" and hold_like then
+            assert(ffi.C.WaitForSingleObject(hold_like, 5000) == 0)
+            hold_like = nil
+        end
+        if scenario == "declined" or scenario == "seek-denied" or scenario == "like-denied" then
+            return false, "command declined"
+        end
         if name == "seek" then
             assert(current.can_seek)
             position = seconds
@@ -316,8 +391,7 @@ impl Playback {
     fn with_session(initial: &str, clock: Clock, config: &str) -> Self {
         let files = plugin_files();
         fs::write(files.dir.join("config.toml"), config).unwrap();
-        let module = files.dir.join("plugins/island");
-        fs::create_dir(&module).unwrap();
+        let module = files.dir.join("plugins/media/island");
         let ack = Gate::new();
         fs::write(
             module.join("media.lua"),
@@ -333,7 +407,7 @@ impl Playback {
                 ),
         )
         .unwrap();
-        fs::write(files.dir.join("plugins/fixture.log"), "").unwrap();
+        fs::write(files.dir.join("plugins/media/fixture.log"), "").unwrap();
         let playback = Self {
             host: files.start(),
             files,
@@ -373,6 +447,11 @@ impl Playback {
     }
 
     fn click(&self, layout: &Layout, key: &str) {
+        self.queue_click(layout, key);
+        self.sync();
+    }
+
+    fn queue_click(&self, layout: &Layout, key: &str) {
         let button = primitive(layout, key);
         assert!(matches!(button.paint, Paint::Button(_)), "{key}");
         assert!(self.host.route(StageEvent::Click {
@@ -381,7 +460,6 @@ impl Playback {
             path: button.path.clone(),
             toggle: None,
         }));
-        self.sync();
     }
 
     fn slide(&self, layout: &Layout, key: &str, value: f32) {
@@ -397,11 +475,13 @@ impl Playback {
     }
 
     fn settings(&mut self, accent: impl Into<toml::Value>, show_progress: impl Into<toml::Value>) {
-        let settings = toml::Table::from_iter([
-            ("accent".into(), accent.into()),
-            ("show_progress".into(), show_progress.into()),
-            ("online_lyrics".into(), true.into()),
-        ]);
+        let mut settings = self.host.plugins()[0].settings.clone();
+        settings.insert("accent".into(), accent.into());
+        settings.insert("show_progress".into(), show_progress.into());
+        self.apply(settings);
+    }
+
+    fn apply(&mut self, settings: toml::Table) {
         // SAFETY: The original entry and its test-local modules remain trusted on reload.
         let result = unsafe { self.host.update_settings("media", settings, None) }.unwrap();
         assert_eq!(
@@ -427,7 +507,7 @@ impl Playback {
     }
 
     fn trace(&self) -> String {
-        fs::read_to_string(self.files.dir.join("plugins/fixture.log")).unwrap()
+        fs::read_to_string(self.files.dir.join("plugins/media/fixture.log")).unwrap()
     }
 
     fn assert_timers(&self, expected: usize) {
@@ -510,7 +590,7 @@ fn button_icon<'a>(layout: &'a Layout, key: &str) -> &'a Primitive {
         .primitives
         .iter()
         .find(|p| {
-            p.parent_button.as_ref() == Some(&button.id) && matches!(p.paint, Paint::Canvas(_))
+            p.parent_button.as_ref() == Some(&button.id) && matches!(p.paint, Paint::Symbol(_))
         })
         .unwrap_or_else(|| panic!("missing icon for {key}"))
 }
@@ -597,6 +677,9 @@ fn album_images_follow_the_current_source_and_ignore_late_replies() {
     };
     p.session("art:1");
     assert!(!has_cover());
+    assert!(!p.trace().contains("fetch "), "隐藏时无需补图");
+    p.present(Some(Presentation::Compact));
+    assert!(!has_cover());
     p.session("art:2");
     assert!(!has_cover());
     reply("late");
@@ -620,6 +703,343 @@ fn album_images_follow_the_current_source_and_ignore_late_replies() {
     assert!(p.host.try_recv().is_none());
     assert_eq!(p.trace().matches("fetch ").count(), 4);
     assert_eq!(p.trace().matches("cancel cover").count(), 2);
+}
+
+#[test]
+fn portable_cover_requires_both_opt_ins_and_cancels_in_flight_downloads() {
+    let mut p = Playback::with_session("portable", Clock::Virtual, "");
+    p.present(Some(Presentation::Compact));
+    let mut settings = p.host.plugins()[0].settings.clone();
+    assert_eq!(p.trace().matches("fetch ").count(), 1);
+    for (lyrics, theme) in [(false, true), (false, false), (true, false)] {
+        settings.insert("online_lyrics".into(), lyrics.into());
+        settings.insert("cover_theme".into(), theme.into());
+        p.apply(settings.clone());
+        p.send("fixture.cover", Some("late"));
+        p.sync();
+        assert!(
+            !compact(&p.snapshot(), None)
+                .primitives
+                .iter()
+                .any(|p| matches!(p.paint, Paint::Image(..)))
+        );
+    }
+    assert_eq!(p.trace().matches("cancel cover").count(), 1);
+    assert_eq!(p.trace().matches("fetch ").count(), 1);
+    settings.insert("cover_theme".into(), true.into());
+    p.apply(settings);
+    assert_eq!(p.trace().matches("fetch ").count(), 2);
+}
+
+#[test]
+fn successive_large_covers_fit_the_host_image_budget() {
+    let p = Playback::start();
+    // 两张 4000×4000 的单色 BMP，换曲动画中上一张的滤镜纹理仍由宿主持有。
+    let mut bmp = vec![0; 62 + 500 * 4000];
+    bmp[..2].copy_from_slice(b"BM");
+    bmp[2..6].copy_from_slice(&2_000_062u32.to_le_bytes());
+    bmp[10] = 62;
+    bmp[14] = 40;
+    bmp[18..22].copy_from_slice(&4000u32.to_le_bytes());
+    bmp[22..26].copy_from_slice(&4000u32.to_le_bytes());
+    bmp[26] = 1;
+    bmp[28] = 1;
+    let mut play = |title: &str, channel: usize| {
+        bmp[54..58].fill(0);
+        bmp[54 + channel] = 255;
+        fs::write(p.files.dir.join("plugins/media/cover.bmp"), &bmp).unwrap();
+        p.session(title);
+        expanded(&p.snapshot())
+    };
+    let first = play("large:蓝", 0);
+    let second = play("large:红", 2);
+    for (view, channel) in [(first, 0), (second, 2)] {
+        assert!(view.primitives.iter().any(|p| {
+            p.path.slot == Slot::Background
+                && matches!(&p.paint, Paint::Image(i, _)
+                if i.natural == (4000, 4000) && i.bgra[channel] > i.bgra[2 - channel])
+        }));
+    }
+}
+
+#[test]
+fn scrolling_text_normalizes_hard_breaks_without_changing_the_control_target() {
+    let p = Playback::start();
+    p.session("track:甲\r\n乙\u{000b}丙\u{000c}丁\u{85}戊\u{2028}己\u{2029}庚");
+    p.present(Some(Presentation::Expanded));
+    let layout = expanded(&p.snapshot());
+    assert!(
+        matches!(&primitive(&layout, "title").paint, Paint::Text(run)
+        if run.text.content.as_ref() == "甲 乙 丙 丁 戊 己 庚"
+        && matches!(run.text.scroll, Some(TextScroll::Auto { mode: ScrollMode::Bounce, .. })))
+    );
+    p.click(&layout, "1:pause");
+    assert!(p.trace().contains("control pause"));
+}
+
+#[test]
+fn compact_lyrics_follow_netease_timing_and_keep_controls_on_the_right_track() {
+    let mut p = Playback::with_session("netease:123", Clock::Virtual, "");
+    p.present(Some(Presentation::Compact));
+    p.advance(300);
+    assert!(!p.trace().contains("direct ") && !p.trace().contains("lookup "));
+    let mut settings = p.host.plugins()[0].settings.clone();
+    settings.insert("compact_lyrics".into(), true.into());
+    p.apply(settings.clone());
+    p.advance(300);
+    assert!(p.trace().contains("song/lyric?id=123&"));
+    // 同一句的 YRC 乱序到达。第二次唱到时只匹配 64.5 秒；有两个候选的短句不推迟。
+    p.send(
+        "fixture.lyric",
+        Some(r#"{
+            "lrc":{"lyric":"\ufeff[01:00]间奏\n[00:10][01:04]这是一句\u2028必须滚动才能完整显示的长歌词\n[01:06]短句"},
+            "yrc":{"lyric":"[64500,1000](64500,900,0)这是一句 必须滚动才能完整显示的长歌词\n[10200,900](10200,800,0)这是一句 必须滚动才能完整显示的长歌词\n[66100,300](66100,100,0)短句\n[66300,500](66300,100,0)短句"}
+        }"#),
+    );
+    p.sync();
+    assert!(has_text(&compact(&p.snapshot(), None), "间奏"));
+    p.advance(200);
+    let snapshot = p.snapshot();
+    let long = compact(&snapshot, None);
+    let controls = expanded(&snapshot);
+    assert!(compact(&snapshot, Some(&controls)).primitives.is_empty());
+    assert!(matches!(&primitive(&long, "title").paint, Paint::Text(run)
+        if run.text.content.as_ref() == "这是一句 必须滚动才能完整显示的长歌词" && run.natural_width > primitive(&long, "title").rect.width
+        && matches!(run.text.scroll, Some(TextScroll::Progress(_)))));
+    assert!(
+        controls
+            .primitives
+            .iter()
+            .any(|b| b.path.slot == Slot::Background && matches!(b.paint, Paint::Image(..)))
+    );
+    assert!(
+        !controls
+            .primitives
+            .iter()
+            .any(|b| matches!(b.paint, Paint::Canvas(_)))
+    );
+    assert!(
+        matches!(&button_icon(&controls, "1:like").paint, Paint::Symbol(s) if Some(s.id) == SymbolId::parse("Heart"))
+    );
+    p.advance(1500);
+    let short = compact(&p.snapshot(), None);
+    assert!(has_text(&short, "短句") && short.size.width < long.size.width);
+    p.present(Some(Presentation::Expanded));
+    p.click(&controls, "1:like");
+    p.session("netease:124");
+    p.click(&controls, "1:like");
+    assert_eq!(p.trace().matches("control like").count(), 1);
+    p.advance(300);
+    assert!(p.trace().contains("song/lyric?id=124&"));
+    settings.insert("online_lyrics".into(), false.into());
+    settings.insert("cover_theme".into(), false.into());
+    p.apply(settings);
+    p.send("fixture.lyric", Some("late"));
+    p.sync();
+    assert!(p.trace().contains("cancel direct"));
+    let offline = p.snapshot();
+    assert!(has_text(&compact(&offline, None), "夜航"));
+    let layout = expanded(&offline);
+    assert!(has_text(&layout, "已关闭联网歌词"));
+    assert!(matches!(
+        primitive(&layout, "cover").paint,
+        Paint::Image(..)
+    ));
+    assert!(
+        !layout
+            .primitives
+            .iter()
+            .any(|b| b.path.slot == Slot::Background)
+    );
+}
+
+#[test]
+fn local_heart_follows_the_player_without_animating_other_buttons_or_repeating_clicks() {
+    let release = Gate::new();
+    let p = Playback::with_session("no-like", Clock::Virtual, "");
+    p.present(Some(Presentation::Expanded));
+    let dim = expanded(&p.snapshot());
+    assert!(matches!(&primitive(&dim, "1:like").paint, Paint::Button(b)
+        if b.disabled && b.accessible_name.as_deref() == Some("在网易云切换喜欢")));
+    assert!(
+        matches!(&button_icon(&dim, "1:like").paint, Paint::Symbol(s)
+        if s.color == Some(Color::ICON_DISABLED))
+    );
+    p.session("netease:123");
+    let ready = expanded(&p.snapshot());
+    assert_eq!(
+        primitive(&dim, "1:like").rect,
+        primitive(&ready, "1:like").rect
+    );
+    let heart = button_icon(&ready, "1:like");
+    let volume = button_icon(&ready, "show_volume");
+    assert!(matches!(&heart.paint, Paint::Symbol(s) if s.color == Some(Color::TEXT_PRIMARY)));
+    assert_eq!(heart.rect.width, volume.rect.width);
+    assert_eq!(heart.rect.height, volume.rect.height);
+    // 以暂停为中心，核对左右图标与点击区，避免音量图标又靠到末列右侧。
+    let middle = primitive(&ready, "1:pause").rect;
+    for (i, key) in ["1:like", "1:prev", "1:pause", "1:next", "show_volume"]
+        .into_iter()
+        .enumerate()
+    {
+        let rect = primitive(&ready, key).rect;
+        near(rect.width, middle.width);
+        near(rect.height, middle.height);
+        let (x, y) = button_icon(&ready, key).rect.center();
+        near(x, middle.center().0 + (i as f32 - 2.) * middle.width);
+        near(y, middle.center().1);
+        near(x, rect.center().0);
+        near(y, rect.center().1);
+    }
+
+    // 在本地调用返回前重放一次旧手势，不能替用户切换两次。
+    p.send("fixture.hold_like", Some(&release.raw().to_string()));
+    p.queue_click(&ready, "1:like");
+    let busy = upsert(p.host.recv_timeout(Duration::from_secs(3)).unwrap());
+    p.queue_click(&ready, "1:like");
+    release.open();
+    p.sync();
+    let busy = expanded(&busy);
+    assert!(matches!(&primitive(&busy, "1:like").paint, Paint::Button(b) if b.disabled));
+    assert_eq!(p.trace().matches("control like").count(), 1);
+    // 命令成功而状态未回读时仍为空心；同曲回读只改变爱心。
+    let sent = expanded(&p.snapshot());
+    let has = |view: &Layout, icon| {
+        view.primitives
+            .iter()
+            .any(|p| matches!(&p.paint, Paint::Symbol(s) if Some(s.id) == SymbolId::parse(icon)))
+    };
+    assert!(has(&sent, "Heart"));
+    assert!(matches!(&primitive(&sent, "1:like:1").paint, Paint::Button(b) if b.disabled));
+    p.session("netease:123");
+    let waiting = expanded(&p.snapshot());
+    p.click(&waiting, "1:like:1");
+    assert_eq!(p.trace().matches("control like").count(), 1);
+    p.session("liked");
+    let red = expanded(&p.snapshot());
+    assert_eq!(button_icon(&red, "1:like:1").rect, heart.rect);
+    assert!(
+        matches!(&button_icon(&red, "1:like:1").paint, Paint::Symbol(s)
+        if Some(s.id) == SymbolId::parse("HeartFill") && s.color == Some(Color::SEMANTIC_DESTRUCTIVE))
+    );
+    assert!(
+        matches!(&primitive(&red, "1:like:1").paint, Paint::Button(b)
+        if !b.disabled && b.accessible_name.as_deref() == Some("在网易云取消喜欢"))
+    );
+    p.click(&red, "1:like:1");
+    assert_eq!(p.trace().matches("control like").count(), 2);
+    // 客户端过渡期丢失按钮又暂时返回旧状态，都不能把取消喜欢误报为已完成。
+    p.session("no-like");
+    let hidden = expanded(&p.snapshot());
+    assert!(has(&hidden, "HeartFill"));
+    p.session("liked");
+    p.advance(1100);
+    let unchanged = expanded(&p.snapshot());
+    assert!(matches!(&primitive(&unchanged, "1:like:2").paint, Paint::Button(b) if b.disabled));
+    p.click(&unchanged, "1:like:2");
+    assert_eq!(p.trace().matches("control like").count(), 2);
+    p.session("netease:123");
+    let cleared = expanded(&p.snapshot());
+    assert!(has(&cleared, "Heart"));
+    assert!(matches!(&primitive(&cleared, "1:like:2").paint, Paint::Button(b) if !b.disabled));
+    for view in [&busy, &sent, &waiting, &red, &hidden, &unchanged, &cleared] {
+        for key in ["1:prev", "1:pause", "1:next", "show_volume"] {
+            assert_eq!(primitive(view, key), primitive(&ready, key));
+            assert_eq!(button_icon(view, key), button_icon(&ready, key));
+        }
+    }
+
+    // 同曲 SMTC 也能带网易云编号，但不能借此控制本地客户端。
+    p.session("smtc-netease");
+    let system = expanded(&p.snapshot());
+    assert!(!has(&system, "Heart") && !has(&system, "HeartFill"));
+    // 切到不报告喜欢状态的旧控件时，浅合并不能沿用上一首的红心。
+    p.session("liked");
+    p.session("netease:124");
+    let legacy = expanded(&p.snapshot());
+    assert!(has(&legacy, "Heart"));
+    p.click(&legacy, "2:like:2");
+    p.advance(1000);
+    assert!(
+        matches!(&primitive(&expanded(&p.snapshot()), "2:like:3").paint, Paint::Button(b) if !b.disabled)
+    );
+
+    p.session("like-denied");
+    p.click(&expanded(&p.snapshot()), "3:like:3");
+    let denied = expanded(&p.snapshot());
+    assert!(has_text(&denied, "播控失败，请在播放器中重试") && has(&denied, "Heart"));
+    assert!(matches!(&primitive(&denied, "3:like:4").paint, Paint::Button(b) if !b.disabled));
+}
+
+#[test]
+fn a_brief_session_gap_cannot_unlock_a_pending_like_toggle() {
+    let p = Playback::with_session("liked", Clock::Virtual, "");
+    p.click(&expanded(&p.snapshot()), "1:like");
+    p.session("absent");
+    p.advance(400);
+    p.session("liked-resumed");
+    let restored = expanded(&p.snapshot());
+    assert!(matches!(&primitive(&restored, "2:like:1").paint, Paint::Button(b) if b.disabled));
+    p.click(&restored, "2:like:1");
+    assert_eq!(p.trace().matches("control like").count(), 1);
+    p.advance(1600);
+    let timeout = expanded(&p.snapshot());
+    assert!(matches!(&primitive(&timeout, "2:like:1").paint, Paint::Button(b) if !b.disabled));
+    assert!(
+        matches!(&button_icon(&timeout, "2:like:1").paint, Paint::Symbol(s)
+        if Some(s.id) == SymbolId::parse("HeartFill"))
+    );
+}
+
+#[test]
+fn netease_rejects_unreachable_lines_and_never_sends_partial_metadata_to_other_sources() {
+    let p = Playback::with_session("id-only", Clock::Virtual, "");
+    p.present(Some(Presentation::Expanded));
+    p.advance(300);
+    assert!(p.trace().contains("song/lyric?id=43&"));
+    p.advance(7500);
+    assert!(has_text(&expanded(&p.snapshot()), "暂无同步歌词"));
+    assert!(!p.trace().contains("lookup island"));
+    p.session("netease:44");
+    p.advance(300);
+    p.send(
+        "fixture.lyric",
+        Some(r#"{"lrc":{"lyric":"[99:59]错歌\n[99:59.88]尾声"}}"#),
+    );
+    p.sync();
+    assert!(p.trace().contains("lookup island.media.lyrics.1 夜航"));
+}
+
+#[test]
+fn netease_uses_the_host_clock_and_falls_back_to_multi_source_lookup() {
+    let p = Playback::with_session(
+        "netease:123",
+        Clock::Host,
+        "[plugins.media.settings]\ncompact_lyrics=true\n",
+    );
+    p.present(Some(Presentation::Compact));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let cmd = p
+            .host
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("未收到同步歌词");
+        let layout = compact(&upsert(cmd), None);
+        if matches!(&primitive(&layout, "title").paint, Paint::Text(run)
+            if matches!(run.text.scroll, Some(TextScroll::Progress(b)) if b.deadline(1.).is_some()))
+        {
+            break;
+        }
+    }
+    let trace = p.trace();
+    assert!(trace.contains("song/lyric?id=123&") && trace.contains("lookup island.media.lyrics."));
+    p.session("buffering");
+    let frozen = expanded(&p.snapshot());
+    assert!(
+        matches!(primitive(&frozen, "bar").paint, Paint::Progress(bar)
+        if bar.binding.is_some_and(|b| b.deadline(1.).is_none()))
+    );
+    assert!(!p.trace().contains("warn "));
 }
 
 #[test]
@@ -787,7 +1207,7 @@ fn transport_controls_route_to_media_and_disabled_columns_keep_their_geometry() 
         assert!(matches!(&disabled.paint,
             Paint::Button(b) if b.disabled && b.accessible_name.as_deref() == Some(name)));
         let symbol = button_icon(&layout, key);
-        near(symbol.opacity, f32::from(Color::ICON_DISABLED.a) / 255.);
+        assert!(matches!(&symbol.paint, Paint::Symbol(s) if s.color == Some(Color::ICON_DISABLED)));
         near(symbol.rect.center().0, center.0);
         near(symbol.rect.center().1, center.1);
         for other in keys.into_iter().filter(|k| *k != key) {
@@ -864,18 +1284,19 @@ fn volume_follows_the_default_output_and_never_commits_to_its_replacement() {
     near(left.center().1, seek.center().1);
     assert!(position.right() < seek.x && left.x > seek.right());
     assert!(seek.width > 320. && !has_text(&initial, "60%"));
-    assert!(primitive(&initial, "show_volume").rect.x > primitive(&initial, "1:next").rect.right());
+    near(
+        primitive(&initial, "show_volume").rect.x,
+        primitive(&initial, "1:next").rect.right(),
+    );
     let speaker = button_icon(&initial, "show_volume");
     let next = button_icon(&initial, "1:next");
     near(speaker.rect.center().1, next.rect.center().1);
-    assert!(speaker.rect.height >= next.rect.height);
     let check_speaker = |icon: &Primitive, tint| {
-        let Paint::Canvas(canvas) = &icon.paint else {
+        let Paint::Symbol(symbol) = &icon.paint else {
             panic!()
         };
-        assert!(canvas.ops.iter().any(|op| matches!(op,
-            CanvasOp::Path { fill: true, color: CanvasBrush::Solid(c), .. } if *c == tint
-        )));
+        assert_eq!(Some(symbol.id), SymbolId::parse("Volume"));
+        assert_eq!(symbol.color, Some(tint));
     };
     check_speaker(speaker, Color::TEXT_PRIMARY);
     p.click(&initial, "show_volume");
@@ -981,6 +1402,7 @@ fn second_page_follows_fractional_lyric_timestamps_and_seeks_both_ways() {
                 highlighted += 1;
                 assert_eq!(t.text.content.as_ref(), text);
                 near(t.text.style.metrics().size, 24.);
+                assert!(b.rect.height >= t.text.style.metrics().line_height);
             } else {
                 assert!(t.text.style.metrics().size <= 15.);
             }
@@ -1174,6 +1596,15 @@ fn expanded_presentation_survives_an_absent_or_replaced_session() {
     p.click(&playing, "1:next");
     for state in ["changing", "closed", "absent", "error", "live"] {
         p.session(state);
+        if state == "changing" {
+            // 首次失联须发一次冻结快照，否则宿主仍会独立推进只读条。
+            let frozen = expanded(&p.snapshot());
+            assert_timeline(&frozen, 64, 125);
+            assert!(
+                matches!(primitive(&frozen, "bar").paint, Paint::Progress(bar)
+                if bar.binding.is_some_and(|b| b.deadline(1.).is_none()))
+            );
+        }
         p.advance(300);
         assert!(p.host.drain().is_empty());
     }
@@ -1191,6 +1622,7 @@ fn expanded_presentation_survives_an_absent_or_replaced_session() {
     assert_timeline(&expanded(&p.snapshot()), 65, 125);
 
     p.session("closed");
+    assert_timeline(&expanded(&p.snapshot()), 65, 125);
     p.advance(1700);
     p.session("absent");
     assert!(p.host.drain().is_empty());
@@ -1263,9 +1695,12 @@ fn wait_for_host_tick(host: &PluginHost, initial: u32, started: Instant) {
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("real timer did not advance the Expanded timeline");
         let layout = expanded(&upsert(command));
-        // GetTickCount64 和 Instant 的整秒边界不同；还原毫秒后检查时标，精确步进由虚拟时钟验证。
-        let elapsed =
-            (progress(&layout).expect("visible progress") * 125_000.).round() as u32 / 1000;
+        // 只读进度的 value 是初始锚点，实际读数由宿主按单调时钟采样。
+        let Paint::Progress(bar) = primitive(&layout, "bar").paint else {
+            panic!()
+        };
+        let binding = bar.binding.expect("只读条须绑定宿主时钟");
+        let elapsed = (binding.sample(island_core::clock::epoch().elapsed()) * 125.).floor() as u32;
         assert!(has_text(
             &layout,
             &format!("{}:{:02}", elapsed / 60, elapsed % 60)
@@ -1388,9 +1823,11 @@ fn lyrics_stay_expandable_and_readable_without_timeline_or_output() {
     p.sync();
     let large = expanded(&p.snapshot());
     assert_eq!(large.size, Size::new(480., 260.));
+    assert!(primitive(&large, "1:line:1").rect.height >= 28.);
     assert!(
         matches!(&primitive(&large, "1:line:1").paint, Paint::Text(t)
-        if t.text.color == Some(Color::TEXT_PRIMARY) && t.text.style.metrics().size == 15.)
+        if t.text.color == Some(Color::TEXT_PRIMARY) && t.text.style.metrics().size == 24.
+        && matches!(t.text.scroll, Some(TextScroll::Progress(_))))
     );
     p.click(&large, "fold");
     let folded = assert_folded(&p.snapshot(), true);
@@ -1448,6 +1885,12 @@ fn wheel_selects_lyrics_and_keeps_the_page_through_a_player_gap() {
     ] {
         if text == "第二首" {
             p.session("closed");
+            let frozen = p.snapshot();
+            assert!(
+                matches!(&primitive(&expanded(&frozen), "1:line:1").paint, Paint::Text(t)
+                if matches!(t.text.scroll, Some(TextScroll::Progress(b)) if b.deadline(1.).is_none()))
+            );
+            stage.handle(Input::Command(HostCommand::Upsert(Box::new(frozen))), now);
             p.advance(800);
             assert!(p.host.drain().is_empty());
             p.session("track:新歌");
@@ -1503,7 +1946,8 @@ fn reopening_remembers_the_last_page_and_details_without_reversing_navigation() 
 
     stage.handle(Input::OutsideDown, now);
     p.present(Some(Presentation::Compact));
-    stage.handle(Input::Command(p.host.try_recv().unwrap()), now);
+    // 0.4.7 在翻页通知后就能保存首显页，收起时不再重排两页。
+    assert!(p.host.try_recv().is_none());
     p.session("track:新歌");
     let compact = p.snapshot();
     assert_folded(&compact, false);
@@ -1534,7 +1978,7 @@ fn reopening_remembers_the_last_page_and_details_without_reversing_navigation() 
     assert!(visible[0].rect.y < 35. && visible[3].rect.bottom() >= 125.);
     assert!(
         matches!(&visible[1].paint, Paint::Text(t) if t.text.content.as_ref() == "夏"
-        && t.text.color == Some(DEFAULT_ACCENT))
+        && t.text.color == Some(DEFAULT_ACCENT) && visible[1].rect.height >= t.text.style.metrics().line_height)
     );
     stage.handle(Input::Key(NavigationKey::PageUp), now);
     route_page(&p, &mut stage, now);
@@ -1690,7 +2134,7 @@ fn invalid_config_uses_header_defaults_and_keeps_the_expanded_timeline_running()
 }
 
 #[test]
-fn published_views_keep_the_selected_accent() {
+fn published_views_keep_the_selected_accent_but_use_readable_ink_on_black() {
     let mut p = Playback::start();
     p.session("plain");
     for rgb in [0x102870, 0x000000] {
@@ -1699,10 +2143,10 @@ fn published_views_keep_the_selected_accent() {
         let accent = snapshot.accent.unwrap();
         assert_eq!(accent, Color::rgb(rgb));
         let large = expanded(&snapshot);
-        bars(&compact(&snapshot, None), accent);
+        bars(&compact(&snapshot, None), Color::TEXT_PRIMARY);
         assert!(matches!(&primitive(&large, "cover_icon").paint,
-            Paint::Symbol(s) if s.color == Some(accent)));
-        bars(&large, accent);
+            Paint::Symbol(s) if s.color == Some(Color::TEXT_PRIMARY)));
+        bars(&large, Color::TEXT_PRIMARY);
         // 深色强调色也不能淹没进度条或让播控多出彩底。
         assert!(matches!(primitive(&large, "bar").paint,
             Paint::Progress(p) if p.color == Some(Color::TEXT_TERTIARY)));
@@ -1743,6 +2187,7 @@ fn absent_closed_and_failed_sessions_end_playback_and_unload_cancels_subscriptio
         p.snapshot();
         p.assert_timers(1);
         p.session(scenario);
+        assert_timeline(&expanded(&p.snapshot()), 64, 125);
         p.advance(1799);
         assert!(p.host.drain().is_empty());
         p.advance(1);

@@ -28,7 +28,7 @@ Pop-Location
 
 ## 批量打包
 
-将 `plugins/<id>.lua` 所需的 DLL 登记到[打包清单](scripts/pack.ps1)的 `$modules`。`sdk/examples/` 不参加批量发行。
+插件入口为 `plugins/<id>.lua` 或 `plugins/<id>/init.lua`。目录插件的 Lua 模块与 `init.lua` 同级，打包时一起复制。将所需的 DLL 登记到[打包清单](scripts/pack.ps1)的 `$modules`。`sdk/examples/` 不参加批量发行。
 
 在仓库根目录运行以下命令，一次打包全部官方插件。CLI 默认使用 Windows 凭据管理器中的签名身份。
 

@@ -140,7 +140,7 @@ fn soda_metadata(track: &mut Track) {
 pub type LocalTarget = Arc<dyn LocalControl>;
 
 pub trait LocalControl: Debug + Send + Sync {
-    fn identity(&self) -> (u32, u64);
+    fn identity(&self) -> (u32, u32, u64);
     fn matches(&self, native: &Track, local: &Track) -> bool;
     fn control(&self, command: Command, check: &dyn Fn(&Track, &str) -> Result<()>)
     -> Result<bool>;
@@ -148,16 +148,21 @@ pub trait LocalControl: Debug + Send + Sync {
 
 impl PartialEq for dyn LocalControl {
     fn eq(&self, other: &Self) -> bool {
-        // 同一进程内的同一资源重读后仍可接收原手势，不能比较临时对象的地址。
+        // 日志进程和窗口进程可能不同；任一切换都要让旧手势失效。
         self.identity() == other.identity()
     }
 }
 
 impl Eq for dyn LocalControl {}
 
-type Playback = (Timeline, Option<LocalTarget>, Option<Arc<str>>);
+pub struct Playback {
+    pub timeline: Timeline,
+    pub seek: Option<LocalTarget>,
+    pub cover_url: Option<Arc<str>>,
+    pub song_id: Option<u64>,
+}
 
-// 时间轴、跳转目标和封面必须来自同一份已匹配的快照，不能在两次读日志之间切歌。
+// 时间轴、跳转目标、封面和歌词编号必须来自同一份已匹配的快照，不能在两次读日志之间切歌。
 trait Supplement {
     fn matched(
         &mut self,
@@ -215,6 +220,7 @@ impl Adapter {
         let profile = profile(&track.app_id);
         let now = now();
         let mut cover_url = None;
+        let mut song_id = track.song_id;
         let need_timeline = sample.duration == 0.;
         let needs_source = !is_video && (need_timeline || track.cover.is_none());
         self.sources
@@ -223,17 +229,18 @@ impl Adapter {
             self.open(profile);
         }
         if let Some((_, source)) = self.sources.first_mut()
-            && let Some((timeline, seek, url)) =
-                source.matched(track, rate, now, need_timeline, refresh)
+            && let Some(mut matched) = source.matched(track, rate, now, need_timeline, refresh)
         {
-            if track.cover.is_none() {
-                cover_url = url;
+            if track.cover.is_some() {
+                matched.cover_url = None;
             }
             // 单独补图不能覆盖原生时间轴，也不能授予本地跳转。
             if need_timeline {
                 self.clock = Clock::default();
-                return (timeline, seek, cover_url);
+                return matched;
             }
+            cover_url = matched.cover_url;
+            song_id = song_id.or(matched.song_id);
         }
         let timeline = self.clock.update(
             profile.calibration,
@@ -243,7 +250,12 @@ impl Adapter {
             utc_ticks(),
             now,
         );
-        (timeline, None, cover_url)
+        Playback {
+            timeline,
+            seek: None,
+            cover_url,
+            song_id,
+        }
     }
 
     pub fn poll_ms(&self, readback: bool) -> Option<u32> {
@@ -287,11 +299,11 @@ mod tests {
             updated: 0,
         };
         song.cover = Some(vec![1]);
-        let (t, local, url) = adapter.resolve(&song, false, native, 0., false, true);
-        assert!(local.is_none());
-        assert_eq!(t.position_at(now()), 13.);
+        let playback = adapter.resolve(&song, false, native, 0., false, true);
+        assert!(playback.seek.is_none());
+        assert_eq!(playback.timeline.position_at(now()), 13.);
         assert!(
-            url.is_none() && adapter.sources.is_empty(),
+            playback.cover_url.is_none() && adapter.sources.is_empty(),
             "系统已提供时间轴和封面时不打开本地补充源"
         );
     }

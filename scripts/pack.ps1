@@ -20,7 +20,7 @@ $modules = [ordered]@{
     bilibili = @('bilibili')
     devices = @('devices')
     mail = @('mail', 'clipboard')
-    media = @('media')
+    media = @('media', 'json')
     network = @('network')
     nodeseek = @('json', 'nodeseek')
     privacy = @()
@@ -51,7 +51,12 @@ try {
         $dir = Join-Path $stage $id
         # 源码和安装目录共用 @icon 相对路径，运行包只带所需素材，不带展示截图。
         [void][IO.Directory]::CreateDirectory("$dir\$id.store")
-        Copy-Item -LiteralPath "plugins\$id.lua" -Destination "$dir\init.lua"
+        if (Test-Path -LiteralPath "plugins\$id\init.lua" -PathType Leaf) {
+            # 目录插件只收集入口同级的 Lua 源文件，资源和原生模块仍按清单装配。
+            Copy-Item -Path "plugins\$id\*.lua" -Destination $dir
+        } else {
+            Copy-Item -LiteralPath "plugins\$id.lua" -Destination "$dir\init.lua"
+        }
         Copy-Item -LiteralPath "plugins\$id.store\icon.png" -Destination "$dir\$id.store"
         if ($id -eq 'qq') {
             Copy-Item -LiteralPath "plugins\qq.store\mail.png" -Destination "$dir\qq.store"

@@ -40,6 +40,7 @@ pub(crate) enum Command {
     Toggle,
     Next,
     Previous,
+    Like,
     Seek(f64),
 }
 
@@ -97,6 +98,7 @@ pub(crate) enum Source {
 pub(crate) struct State {
     pub source: Source,
     pub track: Arc<Track>,
+    pub netease_id: Option<u64>,
     pub cover_url: Option<Arc<str>>,
     pub is_video: bool,
     pub status: &'static str,
@@ -105,6 +107,8 @@ pub(crate) struct State {
     pub can_toggle: bool,
     pub can_next: bool,
     pub can_previous: bool,
+    pub can_like: bool,
+    pub liked: Option<bool>,
     pub can_seek: bool,
     pub timeline: Timeline,
 }
@@ -261,7 +265,12 @@ pub(crate) fn snapshot(
     } else {
         0.
     };
-    let (timeline, local, cover_url) = cache.adapter.resolve(
+    let players::Playback {
+        timeline,
+        seek,
+        cover_url,
+        song_id,
+    } = cache.adapter.resolve(
         &track,
         is_video,
         sample,
@@ -269,7 +278,7 @@ pub(crate) fn snapshot(
         switched,
         playback_update.is_none(),
     );
-    let local_seek = local.filter(|_| matches!(status, "playing" | "paused"));
+    let local_seek = seek.filter(|_| matches!(status, "playing" | "paused"));
     // 补充源先切歌会暂时匹配不上旧标题；即使缺少下一次属性通知也再读一次。
     cache.recheck = switched
         || cache.track.is_none() && track.title.is_empty()
@@ -287,6 +296,8 @@ pub(crate) fn snapshot(
     Ok(Some(State {
         // 同名歌曲也可能是不同版本。编号变化时同时更新 Lua 的动作身份。
         source: Source::System(manager.clone(), session.clone(), track.song_id, local_seek),
+        // 日志补齐的歌曲编号只供查词，不能写回系统曲目缓存或代替 SMTC 的播控凭据。
+        netease_id: song_id,
         // 有些播放器只在播放状态里标记视频；它独立变化，不能写回曲目缓存。
         is_video,
         track,
@@ -297,6 +308,8 @@ pub(crate) fn snapshot(
         can_toggle: controls.IsPlayPauseToggleEnabled()?,
         can_next: controls.IsNextEnabled()?,
         can_previous: controls.IsPreviousEnabled()?,
+        can_like: false,
+        liked: None,
         can_seek,
         timeline,
     }))
@@ -453,6 +466,8 @@ pub(crate) fn control(
             Command::Toggle => bound.TryTogglePlayPauseAsync(),
             Command::Next => bound.TrySkipNextAsync(),
             Command::Previous => bound.TrySkipPreviousAsync(),
+            // SMTC 没有喜欢命令，不能把手势转交给后台的本地播放器。
+            Command::Like => return Ok(Some(false)),
             Command::Seek(seconds) => {
                 // 拖动期间增强能力可能消失。日志时长不能代替播放器当前授权的时间轴。
                 if !playback.Controls()?.IsPlaybackPositionEnabled()? {
@@ -483,6 +498,7 @@ pub(super) mod tests {
     pub(crate) fn state(status: &'static str, position: i64, updated: i64) -> State {
         State {
             source: Source::Fixture(1),
+            netease_id: None,
             cover_url: None,
             is_video: false,
             track: Arc::new(Track {
@@ -500,6 +516,8 @@ pub(super) mod tests {
             can_toggle: true,
             can_next: false,
             can_previous: false,
+            can_like: false,
+            liked: None,
             can_seek: true,
             timeline: Timeline::new(
                 position as f64 / TICKS_PER_SECOND,

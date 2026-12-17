@@ -1,28 +1,38 @@
 //! 移植自 ClearDesk v2.4.6（MIT，Copyright (c) 2026 visual-life）。
 //! https://github.com/visual-life/ClearDesk/tree/v2.4.6/src
 //! 对应 MusicAccessibility.cs、NetEaseMusic.cs 和 WindowPeek.PostClick。
-use crate::media::Command;
+use crate::{
+    media::Command,
+    timeline::{TICKS_PER_SECOND, now, utc_ticks},
+};
 use std::{
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr,
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM},
+        Foundation::{FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_TIMEOUT, WPARAM},
+        Globalization::{CSTR_EQUAL, CompareStringOrdinal},
         Graphics::Gdi::{ClientToScreen, ScreenToClient},
         System::{
             Com::IDispatch,
-            Threading::{
-                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-                QueryFullProcessImageNameW,
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
             },
-            Variant::VARIANT,
+            Threading::{
+                GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+                WaitForSingleObject,
+            },
+            Variant::{VARIANT, VT_I4},
         },
         UI::{
             Accessibility::{
                 AccessibleChildren, AccessibleObjectFromWindow, IAccessible,
-                ROLE_SYSTEM_BUTTONMENU, ROLE_SYSTEM_PUSHBUTTON, ROLE_SYSTEM_STATICTEXT,
-                WindowFromAccessibleObject,
+                ROLE_SYSTEM_BUTTONMENU, ROLE_SYSTEM_GROUPING, ROLE_SYSTEM_PUSHBUTTON,
+                ROLE_SYSTEM_STATICTEXT, WindowFromAccessibleObject,
             },
             HiDpi::{
                 DPI_AWARENESS_CONTEXT, GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext,
@@ -36,15 +46,20 @@ use windows::{
             },
         },
     },
-    core::{BOOL, Interface, PWSTR, Type, w},
+    core::{BOOL, HSTRING, Interface, Owned, PWSTR, Type, w},
 };
 
 const SEEK_BAR: &str = "播放进度调节";
 
-fn owns(window: HWND, pid: u32) -> bool {
+fn owner(window: HWND) -> u32 {
     let mut owner = 0;
     // SAFETY: 不解引用窗口句柄，失效时系统返回 0。
-    unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) != 0 && owner == pid }
+    unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
+    owner
+}
+
+fn owns(window: HWND, pid: u32) -> bool {
+    owner(window) == pid
 }
 
 fn document(window: HWND) -> Option<IAccessible> {
@@ -78,7 +93,15 @@ fn children(node: &IAccessible) -> Vec<IAccessible> {
 
 fn role(node: &IAccessible) -> Option<u32> {
     // SAFETY: CHILDID_SELF = 0，读取节点自身的角色。
-    u32::try_from(&unsafe { node.get_accRole(&0.into()) }.ok()?).ok()
+    msaa_number(&unsafe { node.get_accRole(&0.into()) }.ok()?)
+}
+
+fn msaa_number(value: &VARIANT) -> Option<u32> {
+    // 空 VARIANT 和字符串也可能被系统强转为整数，不能把未知状态当作可用按钮。
+    if value.vt() != VT_I4 {
+        return None;
+    }
+    u32::try_from(i32::try_from(value).ok()?).ok()
 }
 
 fn name(node: &IAccessible) -> String {
@@ -88,9 +111,82 @@ fn name(node: &IAccessible) -> String {
         .to_string()
 }
 
+fn unique<'a, T: 'a>(
+    buttons: impl IntoIterator<Item = &'a (Command, T)>,
+    command: Command,
+) -> Option<&'a T> {
+    let mut matches = buttons.into_iter().filter(|(action, _)| *action == command);
+    let (_, button) = matches.next()?;
+    matches.next().is_none().then_some(button)
+}
+
+fn playback_group<T>(buttons: &[(Command, T)]) -> bool {
+    [Command::Previous, Command::Toggle, Command::Next]
+        .into_iter()
+        .all(|action| unique(buttons, action).is_some())
+}
+
+fn action(label: &str) -> Option<Command> {
+    Some(match label {
+        "pre" => Command::Previous,
+        "play" | "pause" => Command::Toggle,
+        "next" => Command::Next,
+        "like" => Command::Like,
+        _ => return None,
+    })
+}
+
+// 计数按钮可无数字，或带一个空格和 123、999+、10w+ 等计数；保留原全名供投递前复核。
+fn numbered(label: &str, key: &str) -> bool {
+    let Some((name, count)) = label.split_once(' ') else {
+        return label == key;
+    };
+    let count = count.strip_suffix('+').unwrap_or(count);
+    let count = count.strip_suffix('w').unwrap_or(count);
+    name == key && !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit())
+}
+
+// 只有新版按钮名区分点亮状态；旧版 like、焦点和计数都不能说明是否喜欢。
+fn liked(label: &str) -> Option<bool> {
+    if numbered(label, "like_number") {
+        Some(false)
+    } else {
+        numbered(label, "likenumber_red").then_some(true)
+    }
+}
+
+// 3.1.45 歌曲信息组内喜欢和评论并列。评论仅作定位，不把评论或收藏到歌单当成喜欢。
+fn song_likes<T>(
+    buttons: impl IntoIterator<Item = T>,
+    label: impl Fn(&T) -> &str,
+) -> Vec<(Command, T)> {
+    let mut likes = Vec::new();
+    let mut has_comment = false;
+    for button in buttons {
+        let name = label(&button);
+        if liked(name).is_some() {
+            likes.push((Command::Like, button));
+        } else if numbered(name, "comment_number") {
+            has_comment = true;
+        }
+    }
+    if !has_comment {
+        likes.clear();
+    }
+    likes
+}
+
+#[derive(Clone)]
+struct Button {
+    node: IAccessible,
+    label: String,
+    role: u32,
+}
+
 #[derive(Clone, Copy)]
 struct Search {
     host: HWND,
+    view: HWND,
     started: Instant,
     visited: usize,
 }
@@ -100,6 +196,18 @@ impl Search {
         self.visited > 1800 || self.started.elapsed() > Duration::from_millis(1100)
     }
 
+    fn valid(&self, pid: u32) -> bool {
+        // SAFETY: 文档可能来自子窗，查找期间若 CEF 重建了视图，不向失效的对象发送动作。
+        !self.expired()
+            && owns(self.host, pid)
+            && unsafe {
+                (self.view == self.host
+                    || owns(self.view, pid) && IsChild(self.host, self.view).as_bool())
+                    && IsWindowEnabled(self.host).as_bool()
+                    && !IsHungAppWindow(self.host).as_bool()
+            }
+    }
+
     // MusicAccessibility.Walk：倒序找同时包含上一首、播放、下一首的同一组，跳过歌单里的播放按钮。
     fn walk(&mut self, node: &IAccessible, depth: usize) -> Option<Controls> {
         self.visited += 1;
@@ -107,7 +215,7 @@ impl Search {
             return None;
         }
         let mut groups = Vec::new();
-        let (mut pre, mut play, mut next) = (None, None, None);
+        let mut buttons = Vec::new();
         for child in children(node) {
             if self.expired() {
                 return None;
@@ -115,29 +223,38 @@ impl Search {
             // 上游把未知角色当作容器继续查找，不因单个控件失效跳过整组。
             match role(&child).unwrap_or_default() {
                 // 网易云 3.1.45 把播放按钮从普通按钮改成了菜单按钮。
-                ROLE_SYSTEM_PUSHBUTTON | ROLE_SYSTEM_BUTTONMENU => match name(&child).as_str() {
-                    "pre" => pre = Some(child),
-                    "play" | "pause" => play = Some(child),
-                    "next" => next = Some(child),
-                    _ => {}
-                },
+                role @ (ROLE_SYSTEM_PUSHBUTTON | ROLE_SYSTEM_BUTTONMENU) => {
+                    let label = name(&child);
+                    if let Some(command) = action(&label) {
+                        buttons.push((
+                            command,
+                            Button {
+                                node: child,
+                                label,
+                                role,
+                            },
+                        ));
+                    }
+                }
                 ROLE_SYSTEM_STATICTEXT => {}
-                _ => groups.push(child),
+                role => groups.push((role, child)),
             }
         }
-        if let (Some(pre), Some(play), Some(next)) = (pre, play, next) {
+        // 三个主按钮都必须唯一。复用已读角色，只保留首个直属分组，查喜欢时再看其子按钮。
+        if playback_group(&buttons) {
             return Some(Controls {
-                pre,
-                play,
-                next,
+                buttons,
                 group: node.clone(),
+                song_info: groups
+                    .into_iter()
+                    .find_map(|(role, child)| (role == ROLE_SYSTEM_GROUPING).then_some(child)),
                 search: *self,
             });
         }
         groups
             .iter()
             .rev()
-            .find_map(|child| self.walk(child, depth + 1))
+            .find_map(|(_, child)| self.walk(child, depth + 1))
     }
 
     fn find_playback(&mut self, pid: u32) -> Option<Controls> {
@@ -163,7 +280,10 @@ impl Search {
             if self.expired() {
                 break;
             }
-            if let Some(group) = document(window).and_then(|root| self.walk(&root, 0)) {
+            self.view = window;
+            if self.valid(pid)
+                && let Some(group) = document(window).and_then(|root| self.walk(&root, 0))
+            {
                 return Some(group);
             }
         }
@@ -195,8 +315,7 @@ pub(super) fn window() -> Option<HWND> {
     unsafe { FindWindowExW(None, None, w!("OrpheusBrowserHost"), None).ok() }
 }
 
-pub(super) fn caption(pid: u32) -> Option<(String, String)> {
-    let host = host(pid)?;
+pub(super) fn caption(host: HWND) -> Option<(String, String)> {
     let mut buf = [0; 512];
     // SAFETY: GetWindowTextW 最多写入 buf 容量。按 NetEaseMusic.ParseTitle 从最后一个分隔符切分。
     let len = unsafe { GetWindowTextW(host, &mut buf) } as usize;
@@ -206,26 +325,151 @@ pub(super) fn caption(pid: u32) -> Option<(String, String)> {
     (!title.is_empty() && !artist.is_empty()).then(|| (title.into(), artist.into()))
 }
 
-pub(super) fn host(pid: u32) -> Option<HWND> {
-    let host = window().filter(|&w| owns(w, pid))?;
-    // SAFETY: 与 ClearDesk 一样限定 cloudmusic 进程。没有系统会话时不能仅凭日志或窗口类名认领播控。
-    let mut path = [0; 1024];
-    let mut len = path.len() as u32;
+fn parent_pid(pid: u32) -> Option<u32> {
+    // SAFETY: 快照只在绑定新日志进程时创建一次，由 Owned 在所有返回路径关闭。
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let result = QueryFullProcessImageNameW(
-            process,
+        let snapshot = Owned::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        Process32FirstW(*snapshot, &mut entry).ok()?;
+        while entry.th32ProcessID != pid {
+            Process32NextW(*snapshot, &mut entry).ok()?;
+        }
+        Some(entry.th32ParentProcessID)
+    }
+}
+
+fn alive(process: &OwnedHandle) -> bool {
+    // SAFETY: 零等待原进程句柄；即使系统复用了 PID，旧句柄也不会重新变成运行中。
+    unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 0) == WAIT_TIMEOUT }
+}
+
+fn image_matches(path: &[u16], image: Option<&[u16]>) -> bool {
+    if let Some(expected) = image {
+        // SAFETY: 便携版按 Windows 不区分大小写的完整 UTF-16 路径比较，不能只匹配文件名。
+        return unsafe { CompareStringOrdinal(path, expected, true) == CSTR_EQUAL };
+    }
+    let name = path
+        .rsplit(|&c| c == b'\\' as u16)
+        .next()
+        .unwrap_or_default();
+    String::from_utf16_lossy(name).eq_ignore_ascii_case(super::APP)
+}
+
+fn process(pid: u32, image: Option<&[u16]>) -> Option<(OwnedHandle, i64, HSTRING)> {
+    let mut path = vec![0; 32768];
+    let mut len = path.len() as u32;
+    let mut created = FILETIME::default();
+    // SAFETY: 只查询映像和创建时间，接管本次打开的句柄，保留到绑定失效或命令结束。
+    unsafe {
+        let handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+        .ok()?;
+        let process = OwnedHandle::from_raw_handle(handle.0);
+        QueryFullProcessImageNameW(
+            handle,
             PROCESS_NAME_WIN32,
             PWSTR(path.as_mut_ptr()),
             &mut len,
-        );
-        let _ = CloseHandle(process);
-        result.ok()?;
+        )
+        .ok()?;
+        if !image_matches(&path[..len as usize], image) {
+            return None;
+        }
+        GetProcessTimes(
+            handle,
+            &mut created,
+            &mut FILETIME::default(),
+            &mut FILETIME::default(),
+            &mut FILETIME::default(),
+        )
+        .ok()?;
+        let start = (i64::from(created.dwHighDateTime) << 32) | i64::from(created.dwLowDateTime);
+        alive(&process).then(|| (process, start, HSTRING::from_wide(&path[..len as usize])))
     }
-    let name = path[..len as usize].rsplit(|&c| c == b'\\' as u16).next()?;
-    String::from_utf16_lossy(name)
-        .eq_ignore_ascii_case(super::APP)
-        .then_some(host)
+}
+
+fn unique_window(
+    windows: impl Iterator<Item = (HWND, u32)>,
+    pid: u32,
+    parent: Option<u32>,
+) -> Option<(HWND, u32)> {
+    let mut found = None;
+    for (i, (window, owner)) in windows.enumerate() {
+        if i >= 64 {
+            return None;
+        }
+        if owner != 0 && (owner == pid || Some(owner) == parent) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((window, owner));
+        }
+    }
+    found
+}
+
+#[derive(Debug)]
+pub(super) struct Client {
+    pid: u32,
+    log: OwnedHandle,
+    image: HSTRING,
+    started: f64,
+    parent: Option<u32>,
+    ui: Option<OwnedHandle>,
+}
+
+impl Client {
+    pub(super) fn open(pid: u32, image: Option<&[u16]>) -> Option<Self> {
+        let (log, created, path) = process(pid, image)?;
+        // 仅便携版允许日志进程的直接父进程持有主窗。父 PID 可能已被复用，须同路径且先创建。
+        let parent = if image.is_some() {
+            Some(parent_pid(pid)?)
+        } else {
+            None
+        };
+        let ui = parent.and_then(|id| {
+            let (process, start, _) = process(id, image)?;
+            (start <= created).then_some(process)
+        });
+        let started = now() - (utc_ticks() - created) as f64 / TICKS_PER_SECOND;
+        Some(Self {
+            pid,
+            log,
+            image: path,
+            started,
+            parent,
+            ui,
+        })
+    }
+
+    pub(super) fn matches(&self, pid: u32, loaded: f64) -> bool {
+        // 冷读旧日志同样要防 PID 复用；两种时钟的采样和取整允许相差 100 毫秒。
+        self.pid == pid && self.started <= loaded + 0.1 && self.running()
+    }
+
+    pub(super) fn running(&self) -> bool {
+        alive(&self.log)
+    }
+
+    pub(super) fn matches_path(&self, app_id: &str) -> bool {
+        image_matches(&self.image, Some(&HSTRING::from(app_id.replace('/', "\\"))))
+    }
+
+    pub(super) fn host(&self) -> Option<(HWND, u32)> {
+        // SAFETY: 每次操作重新枚举同类主窗，不跨线程缓存 HWND。
+        let windows = std::iter::successors(window(), |&last| unsafe {
+            FindWindowExW(None, Some(last), w!("OrpheusBrowserHost"), None).ok()
+        });
+        let (host, pid) = unique_window(windows.map(|h| (h, owner(h))), self.pid, self.parent)?;
+        (self.running() && (pid == self.pid || self.ui.as_ref().is_some_and(alive)))
+            .then_some((host, pid))
+    }
 }
 
 pub(super) fn can_locate_bar(host: HWND) -> bool {
@@ -237,62 +481,105 @@ pub(super) fn can_locate_bar(host: HWND) -> bool {
     }
 }
 
-// MusicAccessibility.CanInvoke：不可用或没有默认动作的按钮不得对外宣称可用。
-fn can_invoke(button: &IAccessible) -> bool {
+// CEF 会原地复用控件；查询状态和默认动作之后再比对角色与完整名称。
+fn can_invoke(button: &Button) -> bool {
     // SAFETY: 所有操作都针对当前线程持有的按钮自身，状态的最低位为 STATE_SYSTEM_UNAVAILABLE。
     unsafe {
         button
+            .node
             .get_accState(&0.into())
-            .and_then(|state| u32::try_from(&state))
-            .is_ok_and(|s| s & 1 == 0)
+            .is_ok_and(|state| msaa_number(&state).is_some_and(|s| s & 1 == 0))
             && button
+                .node
                 .get_accDefaultAction(&0.into())
-                .is_ok_and(|action| !action.is_empty())
+                .is_ok_and(|action| !action.to_string().trim().is_empty())
+            && role(&button.node) == Some(button.role)
+            && name(&button.node) == button.label
     }
 }
 
 pub(super) struct Controls {
     search: Search,
     group: IAccessible,
-    pre: IAccessible,
-    play: IAccessible,
-    next: IAccessible,
+    song_info: Option<IAccessible>,
+    buttons: Vec<(Command, Button)>,
 }
 
 impl Controls {
     pub(super) fn find(host: HWND, pid: u32) -> Option<Self> {
-        // SAFETY: 窗口归属已核对，模态或挂起期间只保留日志状态。
-        if unsafe { IsHungAppWindow(host).as_bool() || !IsWindowEnabled(host).as_bool() } {
-            return None;
-        }
-        Search {
+        let mut search = Search {
             host,
+            view: host,
             started: Instant::now(),
             visited: 0,
+        };
+        if !search.valid(pid) {
+            return None;
         }
-        .find_playback(pid)
+        search.find_playback(pid).filter(|c| c.search.valid(pid))
     }
 
-    pub(super) fn button(&self, command: Command) -> Option<&IAccessible> {
-        let button = match command {
-            Command::Toggle => &self.play,
-            Command::Next => &self.next,
-            Command::Previous => &self.pre,
-            _ => return None,
-        };
-        can_invoke(button).then_some(button)
+    fn button(&self, command: Command) -> Option<Button> {
+        let mut likes = Vec::new();
+        if command == Command::Like
+            && let Some(info) = &self.song_info
+            && role(&self.group) == Some(ROLE_SYSTEM_GROUPING)
+        {
+            // 只枚举信息组直属的普通按钮；沿用本轮上限，超时不能拿部分结果判重。
+            let mut search = self.search;
+            if search.expired() {
+                return None;
+            }
+            let buttons = children(info)
+                .into_iter()
+                .take_while(|_| {
+                    search.visited += 1;
+                    !search.expired()
+                })
+                .filter_map(|node| {
+                    let role = role(&node)?;
+                    (role == ROLE_SYSTEM_PUSHBUTTON).then(|| Button {
+                        label: name(&node),
+                        node,
+                        role,
+                    })
+                });
+            likes = song_likes(buttons, |b| &b.label);
+            if search.expired() {
+                return None;
+            }
+        }
+        // 新旧布局的喜欢一起判重，不能在多个候选中择一投递。
+        let button = unique(self.buttons.iter().chain(&likes), command)?;
+        can_invoke(button).then(|| button.clone())
     }
 
-    pub(super) fn invoke(&self, pid: u32, command: Command, playing: bool) -> bool {
-        let Some(button) = self.button(command) else {
-            return false;
-        };
+    pub(super) fn can(&self, command: Command) -> bool {
+        self.button(command).is_some()
+    }
+
+    pub(super) fn like_state(&self) -> (bool, Option<bool>) {
+        self.button(Command::Like)
+            .map_or((false, None), |b| (true, liked(&b.label)))
+    }
+
+    pub(super) fn prepare_button(
+        &self,
+        pid: u32,
+        command: Command,
+        playing: bool,
+    ) -> Option<impl FnOnce() -> bool> {
+        let button = self.button(command)?;
         // NetEaseMusic.CommandAsync：只执行同一播控组的默认动作，不发送全局媒体键。
-        if command == Command::Toggle && name(button) != if playing { "pause" } else { "play" } {
-            return false;
+        if command == Command::Toggle && button.label != if playing { "pause" } else { "play" } {
+            return None;
         }
-        // SAFETY: 投递前再次检查窗口归属，失败不重复切歌或切换播放状态。
-        owns(self.search.host, pid) && unsafe { button.accDoDefaultAction(&0.into()).is_ok() }
+        Some(move || {
+            // SAFETY: 补读日志后再次核对按钮与窗口，只投递一次，不重试。
+            can_invoke(&button)
+                && self.search.valid(pid)
+                && unsafe { button.node.accDoDefaultAction(&0.into()).is_ok() }
+        })
     }
 
     // 能力探测只取命中结果；实际跳转要等调用方复核曲目和会话后，才能执行一次。
@@ -463,6 +750,120 @@ fn post_click(pid: u32, (target, at): (HWND, LPARAM)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_unambiguous_playback_group_can_offer_like() {
+        let group = |labels: &[&str]| {
+            labels
+                .iter()
+                .filter_map(|name| Some((action(name)?, ())))
+                .collect::<Vec<_>>()
+        };
+        let buttons = group(&["pre", "pause", "next", "like"]);
+        assert!(playback_group(&buttons));
+        assert!(unique(&buttons, Command::Like).is_some());
+        assert!(!playback_group(&group(&["pre", "play", "like"])));
+        assert!(!playback_group(&group(&["pre", "play", "pause", "next"])));
+        for names in [
+            ["pre", "play", "next", "like", "like"],
+            ["pre", "play", "next", "unlike", "liked"],
+        ] {
+            let buttons = group(&names);
+            assert!(playback_group(&buttons));
+            assert!(unique(&buttons, Command::Like).is_none());
+        }
+        assert_eq!(msaa_number(&VARIANT::from(0)), Some(0));
+        for state in [VARIANT::from(-1), VARIANT::default(), VARIANT::from("0")] {
+            assert!(msaa_number(&state).is_none());
+        }
+    }
+
+    #[test]
+    fn song_info_only_accepts_an_exact_like_counter() {
+        for (like, comment, lit) in [
+            ("like_number 10w+", "comment_number 1w+", false),
+            ("like_number 999+", "comment_number 78", false),
+            ("likenumber_red 999+", "comment_number 1w+", true),
+            ("like_number 0", "comment_number", false),
+            ("like_number", "comment_number 0", false),
+            ("likenumber_red", "comment_number", true),
+        ] {
+            let matches = song_likes([like, comment, "collect", "like"], |s| s);
+            assert_eq!(matches, [(Command::Like, like)]);
+            assert_eq!(liked(like), Some(lit));
+            assert_eq!(action(like), None);
+        }
+        assert!(song_likes(["like_number 999+", "collect"], |s| s).is_empty());
+        for label in [
+            "like",
+            "collect",
+            "comment_number 1w+",
+            "unlike_number 2",
+            "like_number_more",
+            "like_number ",
+            "like_number  2",
+            "like_number w+",
+            "like_number 1++",
+            "like_number 1w+ collect",
+            "likenumber_red_more",
+            "likenumber_red 1w+ collect",
+        ] {
+            assert_eq!(liked(label), None, "{label}");
+        }
+        assert_eq!(action("collect"), None);
+    }
+
+    #[test]
+    fn like_must_be_unique_across_both_layouts() {
+        let direct = ["pre", "pause", "next", "collect"]
+            .into_iter()
+            .filter_map(|name| Some((action(name)?, name)))
+            .collect::<Vec<_>>();
+        let song = song_likes(["like_number 10w+", "comment_number 1w+"], |s| s);
+        assert!(playback_group(&direct));
+        assert_eq!(
+            unique(direct.iter().chain(&song), Command::Like),
+            Some(&"like_number 10w+")
+        );
+        let both = direct.iter().chain(&song).chain(&[(Command::Like, "like")]);
+        assert!(unique(both.clone(), Command::Like).is_none());
+        assert_eq!(unique(both, Command::Toggle), Some(&"pause"));
+        let duplicate = song_likes(
+            ["like_number", "comment_number 78", "likenumber_red 999+"],
+            |s| s,
+        );
+        assert!(unique(&duplicate, Command::Like).is_none());
+    }
+
+    #[test]
+    fn portable_identity_requires_the_full_image_and_a_single_related_window() {
+        let expected = HSTRING::from(r"C:\便携版\cloudmusic.exe");
+        let same = HSTRING::from(r"c:\便携版\CloudMusic.EXE");
+        let other = HSTRING::from(r"D:\便携版\cloudmusic.exe");
+        assert!(image_matches(&same, Some(&expected)));
+        assert!(!image_matches(&other, Some(&expected)));
+        assert!(image_matches(&other, None));
+        let pid = std::process::id();
+        assert!(process(pid, Some(&expected)).is_none());
+        // 用测试自身的映像验证真实的路径、父 PID 查询和旧日志拒绝边界。
+        let exe = HSTRING::from(std::env::current_exe().unwrap().as_path());
+        let client = Client::open(pid, Some(&exe)).unwrap();
+        assert!(client.matches_path(&exe.to_string_lossy().replace('\\', "/")));
+        assert!(!client.matches_path(&other.to_string_lossy()));
+        assert!(client.matches(pid, now()));
+        assert!(!client.matches(pid, client.started - 1.));
+        assert!(!client.matches(0, now()));
+        let find = |owners: &[u32], parent| {
+            unique_window(owners.iter().map(|&pid| (HWND::default(), pid)), 77, parent)
+                .map(|(_, pid)| pid)
+        };
+        assert_eq!(find(&[66, 77], None), Some(77));
+        assert_eq!(find(&[66], None), None);
+        assert_eq!(find(&[99, 66], Some(66)), Some(66));
+        assert_eq!(find(&[77, 66], Some(66)), None);
+        assert_eq!(find(&[77, 77], Some(66)), None);
+        assert_eq!(find(&[99], Some(66)), None);
+    }
 
     #[test]
     fn seek_points_stay_in_the_bar_on_a_negative_origin_monitor() {

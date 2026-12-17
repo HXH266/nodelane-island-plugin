@@ -49,6 +49,7 @@ extern "C-unwind" fn luaopen_island_media_fixture(lua: Lua) -> c_int {
         b"toggle" => Command::Toggle,
         b"next" => Command::Next,
         b"previous" => Command::Previous,
+        b"like" => Command::Like,
         b"seek" => Command::Seek(1.25),
         _ => return lua.error(c"unknown fixture command"),
     };
@@ -93,6 +94,15 @@ fn fixture_state(expected: Command) -> crate::State {
     s.can_toggle = expected == Command::Toggle;
     s.can_next = expected == Command::Next;
     s.can_previous = expected == Command::Previous;
+    s.can_like = expected == Command::Like;
+    if s.can_like {
+        let track = Arc::get_mut(&mut s.track).unwrap();
+        track.app_id = "cloudmusic.exe".into();
+        s.netease_id = Some(9_007_199_254_740_993);
+        s.liked = Some(false);
+        // 模拟正在缓冲的本地播放器：播放状态仍为真，时间轴却不推进。
+        s.status = "playing";
+    }
     s.can_seek = matches!(expected, Command::Seek(_));
     s
 }

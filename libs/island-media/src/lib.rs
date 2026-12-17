@@ -33,6 +33,7 @@ struct Module {
     output: Option<audio::Output>,
     callbacks: Option<Callbacks>,
     source: Option<Source>,
+    liked: Option<bool>,
     session_id: u64,
     // 会话跨调用保留，须先释放所有 WinRT 引用，再平衡本线程的 COM 初始化。
     _apartment: Option<Apartment>,
@@ -47,6 +48,7 @@ impl Module {
             output: None,
             callbacks: None,
             source: None,
+            liked: None,
             session_id: 0,
             _apartment: Apartment::for_query()?,
         })
@@ -117,6 +119,7 @@ const FUNCTIONS: &[(&CStr, lua::Function)] = &[
     (c"toggle", toggle),
     (c"next", next),
     (c"previous", previous),
+    (c"like", like),
     (c"seek", seek),
     (c"output", lua::output),
     (c"set_volume", lua::set_volume),
@@ -138,10 +141,10 @@ extern "C-unwind" fn luaopen_island_media(lua: Lua) -> c_int {
 extern "C-unwind" fn current(lua: Lua) -> c_int {
     let Some((snapshot, id)) = lua.with_module(|m| {
         let snapshot = m.current(media::current);
-        let id = m.bind(match snapshot.as_ref() {
-            Ok(Some(state)) => Some(&state.source),
-            _ => None,
-        });
+        // 喜欢的基准和播控目标取自同一份已交给 Lua 的快照。
+        let state = snapshot.as_ref().as_ref().ok().and_then(Option::as_ref);
+        m.liked = state.and_then(|s| s.liked);
+        let id = m.bind(state.map(|s| &s.source));
         (snapshot, id)
     }) else {
         return lua.failure(CLOSED);
@@ -155,7 +158,7 @@ extern "C-unwind" fn current(lua: Lua) -> c_int {
 }
 
 fn push_state(lua: Lua, state: &State, id: u64) {
-    lua.table(18);
+    lua.table(22);
     lua.bytes(id.to_string().as_bytes());
     lua.set(c"session_id");
     for (key, value) in [
@@ -167,6 +170,15 @@ fn push_state(lua: Lua, state: &State, id: u64) {
     ] {
         lua.bytes(value.as_bytes());
         lua.set(key);
+    }
+    // 网易云日志和增强会话的编号可能超过 Lua 数值的精确整数范围。
+    if let Some(song) = state.netease_id.filter(|&id| id > 0) {
+        lua.bytes(song.to_string().as_bytes());
+        lua.set(c"netease_id");
+    }
+    if let Some(liked) = state.liked {
+        lua.boolean(liked);
+        lua.set(c"liked");
     }
     if let Some(cover) = &state.track.cover {
         lua.bytes(cover);
@@ -184,11 +196,17 @@ fn push_state(lua: Lua, state: &State, id: u64) {
     for (name, value) in [
         (c"playing", state.status == "playing"),
         (c"is_video", state.is_video),
+        // SMTC 借用本地跳转时仍是系统会话。
+        (
+            c"is_local_session",
+            matches!(state.source, Source::Local(..)),
+        ),
         (c"can_play", state.can_play),
         (c"can_pause", state.can_pause),
         (c"can_toggle", state.can_toggle),
         (c"can_next", state.can_next),
         (c"can_previous", state.can_previous),
+        (c"can_like", state.can_like),
         (c"can_seek", state.can_seek),
     ] {
         lua.boolean(value);
@@ -227,7 +245,14 @@ fn control(lua: Lua, command: Command) -> c_int {
         };
         // 拒绝或断连也要重新读取能力和会话，不能让下一次点击一直复用失败的快照。
         if let Some(worker) = &m.worker {
-            worker.retry_listen();
+            if command == Command::Like
+                && matches!(result, Ok(Some(true)))
+                && let (Some(source @ Source::Local(..)), Some(liked)) = (&m.source, m.liked)
+            {
+                worker.follow_like(source.clone(), liked);
+            } else {
+                worker.retry_listen();
+            }
         }
         result
     });
@@ -260,6 +285,9 @@ extern "C-unwind" fn next(lua: Lua) -> c_int {
 }
 extern "C-unwind" fn previous(lua: Lua) -> c_int {
     control(lua, Command::Previous)
+}
+extern "C-unwind" fn like(lua: Lua) -> c_int {
+    control(lua, Command::Like)
 }
 extern "C-unwind" fn seek(lua: Lua) -> c_int {
     match lua.seconds() {

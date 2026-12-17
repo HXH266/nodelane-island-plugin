@@ -70,12 +70,14 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
     let mut ids = BTreeSet::new();
     for entry in fs::read_dir(&source)? {
         let path = entry?.path();
-        if path.is_file()
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
+        if path.join("init.lua").is_file()
+            || path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
         {
-            ids.insert(path.file_stem().unwrap().to_str().unwrap().to_owned());
+            let id = path.file_stem().unwrap().to_str().unwrap();
+            assert!(ids.insert(id.to_owned()), "同名文件和目录插件：{id}");
         }
     }
     assert!(!ids.is_empty());
@@ -132,10 +134,39 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
                 package::extract(&bytes, &verified, dest).map_err(io::Error::other)?;
                 let icon = dest.join(r.icon.as_ref().unwrap());
                 assert_eq!(fs::read(icon)?, fs::read(store.join("icon.png"))?);
-                assert_eq!(
-                    fs::read(dest.join("init.lua"))?,
-                    fs::read(source.join(format!("{}.lua", r.id)))?
-                );
+                if r.id == "media" {
+                    for dll in ["media.dll", "json.dll"] {
+                        assert!(dest.join("island").join(dll).is_file(), "媒体包缺少 {dll}");
+                    }
+                }
+                let dir = source.join(&r.id);
+                if dir.join("init.lua").is_file() {
+                    // 同时检查清单与内容，防止目录包漏模块或残留已删除的脚本。
+                    let scripts = |root: &Path| -> io::Result<_> {
+                        let mut names = BTreeSet::new();
+                        for file in fs::read_dir(root)? {
+                            let file = file?;
+                            if file
+                                .path()
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
+                            {
+                                names.insert(file.file_name());
+                            }
+                        }
+                        Ok(names)
+                    };
+                    let names = scripts(&dir)?;
+                    assert_eq!(scripts(dest)?, names);
+                    for name in names {
+                        assert_eq!(fs::read(dest.join(&name))?, fs::read(dir.join(name))?);
+                    }
+                } else {
+                    assert_eq!(
+                        fs::read(dest.join("init.lua"))?,
+                        fs::read(dir.with_extension("lua"))?
+                    );
+                }
                 Ok(())
             }
         )?);

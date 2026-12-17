@@ -278,16 +278,19 @@ fn check_current(lua: &Lua) -> mlua::Result<bool> {
             local status = {closed=true, opened=true, changing=true, stopped=true, playing=true, paused=true}
             assert(status[s.status], "status")
             assert(s.playing == (s.status == "playing"), "playing")
-            assert(s.playback_rate >= 0 and s.playback_rate <= 16 and (s.playback_rate > 0) == s.playing)
+            assert(s.playback_rate >= 0 and s.playback_rate <= 16 and (s.playing or s.playback_rate == 0))
+            assert(s.netease_id == nil or s.netease_id:match("^[1-9]%d*$"))
             assert(s.cover == nil or (type(s.cover) == "string" and #s.cover > 0), "cover")
             assert(s.cover_url == nil or (not s.cover and s.cover_url:match("^https://")), "cover_url")
             for _, key in ipairs({"position", "duration"}) do
                 local seconds = s[key]
                 assert(type(seconds) == "number" and seconds >= 0 and seconds < math.huge, key)
             end
-            for _, key in ipairs({"is_video", "can_play", "can_pause", "can_toggle", "can_next", "can_previous", "can_seek"}) do
+            for _, key in ipairs({"is_video", "is_local_session", "can_play", "can_pause", "can_toggle", "can_next", "can_previous", "can_seek", "can_like"}) do
                 assert(type(s[key]) == "boolean", key)
             end
+            assert(not s.can_like or s.is_local_session, "like requires a local session")
+            assert(s.liked == nil or (s.can_like and type(s.liked) == "boolean"), "liked")
             return true
         end
         return check(require("island.media").current())
@@ -310,16 +313,22 @@ fn lua_state_and_all_controls_follow_the_session_and_watchdog_contract() -> Resu
             r#"
         return function(open, command, outcome)
             local media, s = open(command, outcome)
-            local playing = command == "pause" or command == "toggle" or command == "previous"
-            assert(s.app_id == "test.player" and s.title == "曲名")
+            local moving = command == "pause" or command == "toggle" or command == "previous"
+            local playing = moving or command == "like"
+            assert(s.app_id == (command == "like" and "cloudmusic.exe" or "test.player") and s.title == "曲名")
+            assert(s.netease_id == (command == "like" and "9007199254740993" or nil))
+            -- 夹具始终是 Source::Fixture，模拟网易云编号和喜欢能力也不能改变会话来源。
+            assert(s.is_local_session == false)
+            -- 明确未喜欢的 false 和无法判断的 nil 必须能区分。
+            if s.can_like then assert(s.liked == false) else assert(s.liked == nil) end
             assert(s.artist == "artist" and s.album == "album")
             assert(s.status == (playing and "playing" or "paused") and s.playing == playing)
             assert(s.is_video == false)
-            assert(s.playback_rate == (playing and 1 or 0) and s.duration == 90)
-            assert(s.position >= 1.25 and s.position <= (playing and 1.5 or 1.25))
-            assert(s.cover == (playing and string.char(255, 0, 129) or nil))
-            assert(s.cover_url == (not playing and "https://covers.example/1.jpg" or nil))
-            for _, name in ipairs({"play", "pause", "toggle", "next", "previous", "seek"}) do
+            assert(s.playback_rate == (moving and 1 or 0) and s.duration == 90)
+            assert(s.position >= 1.25 and s.position <= (moving and 1.5 or 1.25))
+            assert(s.cover == (moving and string.char(255, 0, 129) or nil))
+            assert(s.cover_url == (not moving and "https://covers.example/1.jpg" or nil))
+            for _, name in ipairs({"play", "pause", "toggle", "next", "previous", "seek", "like"}) do
                 assert(s["can_" .. name] == (command == name), name)
             end
             assert(type(s.session_id) == "string" and s.session_id ~= "")
@@ -340,7 +349,9 @@ fn lua_state_and_all_controls_follow_the_session_and_watchdog_contract() -> Resu
     "#,
         )
         .eval()?;
-    for command in ["play", "pause", "toggle", "next", "previous", "seek"] {
+    for command in [
+        "play", "pause", "toggle", "next", "previous", "seek", "like",
+    ] {
         for outcome in ["accepted", "declined", "absent"] {
             check.call::<()>((&open, command, outcome))?;
             let dispatched = vm.posts.try_recv()?;
@@ -478,7 +489,7 @@ fn standalone_module_reads_current_and_reports_the_missing_host() -> Result {
     lua.load(r#"
         assert(island == nil)
         local media = require "island.media"
-        for _, key in ipairs({"current", "watch", "play", "pause", "toggle", "next", "previous", "seek", "output", "set_volume", "lyrics"}) do
+        for _, key in ipairs({"current", "watch", "play", "pause", "toggle", "next", "previous", "seek", "like", "output", "set_volume", "lyrics"}) do
             assert(type(media[key]) == "function", key)
         end
         local function missing(...)
@@ -505,6 +516,7 @@ fn invalid_media_arguments_are_rejected_before_dispatch() -> Result {
         end
         for _, event in ipairs({"", "prefix\0suffix", "\xff", false, 123, {}}) do rejects(media.watch, event) end
         rejects(media.toggle)
+        rejects(media.like, {})
         rejects(media.play, {})
         rejects(media.pause, {app_id = false})
         rejects(media.seek, 1.25)
