@@ -3,7 +3,7 @@
 @id          devices
 @name        设备电量
 @description 显示蓝牙与 2.4G 无线鼠标、键盘、耳机等设备电量，并提示蓝牙与音频外设连接、断开
-@version     0.3.0
+@version     0.3.1
 @author      NodeLane
 @api         1
 @icon        devices.store/icon.png
@@ -127,8 +127,8 @@ local kinds = {
   phone      = { symbol = "Phone",      label = "手机音频" },
   camera     = { symbol = "Video",      label = "视频设备" },
   bluetooth  = { symbol = "Bluetooth",  label = "蓝牙设备" },
-  mouse      = { symbol = "Bluetooth",  label = "无线鼠标" },
-  keyboard   = { symbol = "Bluetooth",  label = "无线键盘" },
+  mouse      = { symbol = string.char(0xEE, 0xA5, 0xA2), label = "无线鼠标" },
+  keyboard   = { symbol = string.char(0xEE, 0x9D, 0xA5), label = "无线键盘" },
   wireless   = { symbol = "Bluetooth",  label = "无线设备" },
 }
 
@@ -166,28 +166,8 @@ local function battery_ring(level, tint, size, width, key, center)
 end
 
 local function device_icon(kind, size, tint, key)
-  if kind == "mouse" then
-    return ui.canvas(24, 24, function(g)
-      g:path({{10, 3}, {8, 4}, {6.5, 7}, {6, 11}, {6, 15}, {7, 19}, {9, 21},
-        {15, 21}, {17, 19}, {18, 15}, {18, 11}, {17.5, 7}, {16, 4}, {14, 3}},
-        { color = tint, width = 1.8, closed = true })
-      g:line(12, 3, 12, 9.5, { color = tint, width = 1.8 })
-      g:rect(11.1, 5.2, 1.8, 3.6, { corner = 0.9, color = tint })
-    end, { key = key, frame = { w = size, h = size } })
-  elseif kind == "keyboard" then
-    return ui.canvas(24, 24, function(g)
-      g:path({{5, 7}, {19, 7}, {21, 9}, {21, 16}, {19, 18}, {5, 18}, {3, 16}, {3, 9}},
-        { color = tint, width = 1.8, closed = true })
-      for i = 0, 4 do
-        g:rect(6 + i * 2.8, 10, 1.5, 1.5, { corner = 0.4, color = tint })
-      end
-      for i = 0, 3 do
-        g:rect(7.4 + i * 2.8, 12.8, 1.5, 1.5, { corner = 0.4, color = tint })
-      end
-      g:line(8, 16.2, 16, 16.2, { color = tint, width = 1.4 })
-    end, { key = key, frame = { w = size, h = size } })
-  end
   local info = kinds[kind] or kinds.wireless
+  -- 鼠标/键盘使用 Segoe MDL2 Assets 与 Segoe Fluent Icons 共有的字形（U+E962 / U+E765）。
   return ui.symbol(info.symbol or "Bluetooth", { key = key, size = size - 2, color = tint })
 end
 
@@ -303,7 +283,7 @@ local function battery_views(state)
     local tint = item_tint(item)
     row[#row + 1] = ui.hstack { spacing = cfg.show_numbers and 4 or 0, frame = { w = "fit" },
       battery_ring(item.battery, tone, 22, 3, "icon:" .. item.id,
-        device_icon(item.kind, 12, tint, "ring:icon:" .. item.id)),
+        device_icon(item.kind, 14, tint, "ring:icon:" .. item.id)),
       cfg.show_numbers and ui.text(item.battery .. "%", { key = "battery:" .. item.id,
         style = "label", color = tone, transition = "numeric" }) or nil,
     }
@@ -316,12 +296,12 @@ local function battery_views(state)
   local first_tone = battery_tone(first.battery, first)
   compact.vertical = ui.vstack { spacing = 4, align = "center",
     battery_ring(first.battery, first_tone, 22, 3, "vertical:ring",
-      device_icon(first.kind, 12, item_tint(first), "vertical:icon")),
+      device_icon(first.kind, 14, item_tint(first), "vertical:icon")),
     cfg.show_numbers and ui.text(first.battery .. "%", { key = "vertical:battery", style = "caption",
       color = first_tone, transition = "numeric" }) or nil,
   }
   local minimal = battery_ring(first.battery, first_tone, 22, 3, "minimal",
-    device_icon(first.kind, 12, item_tint(first), "minimal:icon"))
+    device_icon(first.kind, 14, item_tint(first), "minimal:icon"))
   local rows = { spacing = 6, align = "start", frame = { w = "fill" } }
   if #expanded_items == 0 then
     rows[#rows + 1] = ui.text("未选择在展开页显示的设备", { key = "empty:expanded", style = "caption",
