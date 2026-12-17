@@ -57,7 +57,7 @@ fn distributed_plugin_declares_device_channels_and_starts_silently() {
         panic!("expected just the devices Plugin")
     };
     assert_eq!(spec.id, "devices");
-    assert_eq!(spec.policy.channels.len(), 3);
+    assert_eq!(spec.policy.channels.len(), 4);
     assert_eq!(
         spec.policy.channels["battery"],
         ChannelPolicy::Activity {
@@ -67,6 +67,7 @@ fn distributed_plugin_declares_device_channels_and_starts_silently() {
     for (name, level) in [
         ("connected", InterruptionLevel::Banner),
         ("disconnected", InterruptionLevel::Peek),
+        ("battery_low", InterruptionLevel::Banner),
     ] {
         assert_eq!(
             spec.policy.channels[name],
@@ -464,6 +465,7 @@ fn both_presentations_place_the_device_kind_name_status_and_settled_battery() {
     preview::check(&devices.host, "devices", "connected", "已连接");
     preview::check(&devices.host, "devices", "disconnected", "已断开连接");
     preview::check(&devices.host, "devices", "battery", "设备电量");
+    preview::check(&devices.host, "devices", "battery_low", "电量告急");
     let rows = |online| {
         KINDS
             .map(|(id, _, _)| format!("row('{id}', {online})"))
@@ -534,7 +536,7 @@ fn both_presentations_place_the_device_kind_name_status_and_settled_battery() {
             );
             assert_eq!(title.x, subtitle.x, "unaligned Center text for {id}");
             let battery = match (online, id) {
-                (true, "headphones") => Some((21, Color::SEMANTIC_POSITIVE)),
+                (true, "headphones") => Some((21, Color::SEMANTIC_WARNING)),
                 (true, "speaker") => Some((20, Color::SEMANTIC_WARNING)),
                 _ => None,
             };
@@ -687,7 +689,7 @@ fn settings_suppress_disconnect_dismiss_the_old_alert_and_recolor_the_next_conne
         accent,
         accent.with_alpha(0.20),
     );
-    check_battery(&compact, &expanded, 15, Color::SEMANTIC_WARNING);
+    check_battery(&compact, &expanded, 15, Color::SEMANTIC_DESTRUCTIVE);
 }
 
 #[test]
