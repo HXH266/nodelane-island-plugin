@@ -139,6 +139,12 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
                         assert!(dest.join("island").join(dll).is_file(), "媒体包缺少 {dll}");
                     }
                 }
+                if r.id == "wechat" {
+                    assert!(
+                        dest.join("island/wechat.dll").is_file(),
+                        "微信包缺少 wechat.dll"
+                    );
+                }
                 let dir = source.join(&r.id);
                 if dir.join("init.lua").is_file() {
                     // 同时检查清单与内容，防止目录包漏模块或残留已删除的脚本。

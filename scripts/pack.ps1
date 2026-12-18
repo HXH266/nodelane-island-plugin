@@ -32,6 +32,7 @@ $modules = [ordered]@{
     timer = @()
     translate = @('clipboard', 'json', 'selection', 'utf8')
     weather = @('json', 'location')
+    wechat = @('wechat')
 }
 
 if (!$Only) { $Only = $modules.Keys }
@@ -72,6 +73,9 @@ try {
         }
         if ($id -eq 'quota') {
             Copy-Item -LiteralPath "plugins\quota.store\logos" -Destination "$dir\quota.store" -Recurse
+        }
+        if ($id -eq 'wechat') {
+            Copy-Item -LiteralPath "plugins\wechat.store\NOTICE.txt" -Destination "$dir\wechat.store"
         }
         Copy-Item -LiteralPath "plugins\$id.store" -Destination "$dir.store" -Recurse
         foreach ($name in $modules[$id]) {

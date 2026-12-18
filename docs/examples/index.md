@@ -39,8 +39,6 @@ Copy-Item .\plugins\notes.store\icon.png "$dir\notes.store"
 
 记录与提醒保存在本机 `%LOCALAPPDATA%\Island\state\notes.sqlite3`，使用 Windows 自带的 SQLite，首次运行自动升级 0.1.0 的数据库。已完成待办默认保留 30 天，可在设置中调整。渠道预览使用示例内容。
 
-`dev/prototypes/notes-reminder.lua` 是独立的交互原型，长按时间可模拟到点。它只用内存示例，不读写随手记的记录。
-
 ## 偏好页
 
 把命令中的 `pomodoro.lua` 换成下列文件名。进入「NodeLane Island 插件与偏好 → 插件 → 已安装」选择示例。这四项只提供偏好页，使用本地模拟数据。
