@@ -3,7 +3,7 @@
 @id          notes
 @name        随手记
 @description 写便签、勾选待办，设置一次或每周提醒，把重要的一条钉在胶囊上
-@version     0.2.0
+@version     0.2.1
 @author      NodeLane
 @api         1
 @min_host    0.4.7
@@ -544,9 +544,19 @@ local function add_button()
       on_long_press = function() new(cfg.default_kind ~= "todo") end })
 end
 
+-- 原生编辑框覆盖正文并自带黑底，焦点框画在 L / XL 正文区域之外，不挤占输入空间。
+local function focus_ring(w, h, y)
+  return ui.canvas(w, h, function(g)
+    g:rect(12, y, w - 24, h - y - 10, { corner = 15, color = "#FFD60ACC" })
+    g:rect(13.5, y + 1.5, w - 27, h - y - 13, { corner = 13.5, color = "#000000" })
+  end)
+end
+local ring_l, ring_xl = focus_ring(380, 204, 80), focus_ring(480, 260, 90)
+
 local function editor(s)
   local item, empty = s.edit, #s.rows == 0 and not s.edit.id
   local wide = item.alarm or item.large
+  local focused = s.focused == item.key
   local leading
   if empty and s.undo then
     leading = undo_button(s.undo)
@@ -565,15 +575,24 @@ local function editor(s)
       if item.id then save(item) else refresh() end
     end, { key = "kind:" .. item.key, color = yellow, frame = { w = wide and 124 or 100, h = 32 },
       { key = "note", label = "便签" }, { key = "todo", label = "待办" } })
+  -- 状态行借用工具栏下的留白，聚焦与失焦时按钮和正文都不移位。
+  local hint = focused and ui.hstack { spacing = 5, ui.symbol("Edit", { size = 12, color = yellow }),
+    ui.text("编辑中", { style = "caption", color = yellow, shrink = false }),
+    ui.text(" ·  Ctrl+Enter 保存", { style = "caption", color = color.secondary }) }
+    or ui.text("点击正文编辑", { style = "caption", color = color.secondary })
   return {
-    size = wide and "xl" or "l", leading = leading,
-    center = ui.hstack { key = group_key(item), spacing = 6, mode, ui.spacer(4),
-      item.id and icon("Delete", "删除", "delete:" .. item.key, function() remove(item) end) or nil,
-      item.done == 0 and bell(item) or nil },
-    trailing = item.done == 0 and ui.hstack { spacing = 6, pin_button(item), add_button() } or nil,
+    size = wide and "xl" or "l", background = focused and (wide and ring_xl or ring_l) or nil,
+    leading = ui.vstack { padding = { bottom = 22 }, leading },
+    center = ui.vstack { key = group_key(item), spacing = 8,
+      ui.hstack { spacing = 6, frame = { h = 34 }, mode, ui.spacer(4),
+        item.id and icon("Delete", "删除", "delete:" .. item.key, function() remove(item) end) or nil,
+        item.done == 0 and bell(item) or nil }, hint },
+    trailing = item.done == 0 and ui.hstack { padding = { bottom = 22 }, spacing = 6, pin_button(item), add_button() } or nil,
     bottom = ui.text_editor(item.text, {
-      key = "body:" .. item.key, placeholder = item.todo and "点这里写待办…" or "点这里记一笔…",
+      key = "body:" .. item.key, placeholder = item.todo and "写一条待办…" or "记一笔…",
       autofocus = empty,
+      on_focus = function() act:set { focused = item.key } end,
+      on_blur = function() act:set { focused = false } end,
       on_commit = function(text)
         -- 仅显式删除能移除原条目；清空后失焦不能误删。
         if not text:gsub("　", " "):find("%S") then refresh(); return end
@@ -726,10 +745,13 @@ local function state()
   local fixed = not history and rows[1] and (rows[1].pin or rows[1].held) or false
   if offset >= #rows - (fixed and 1 or 0) then offset, page = 0, 1 end
   arm(first)
-  return { rows = rows, count = count, pending = pending, pinned = pinned or false, fixed = fixed,
+  local s = { rows = rows, count = count, pending = pending, pinned = pinned or false, fixed = fixed,
     picker = picker or false, reminders = not history and first ~= nil,
     edit = edit or false, history = history, group = offset, page = page, undo = undo or false,
     completed = completed or false }
+  -- 正文离场后宿主会丢弃旧文档的失焦事件；重开同一条时不能沿用上次焦点。
+  if not edit or picker or retry then s.focused = false end
+  return s
 end
 
 refresh = function() act:set(state()) end

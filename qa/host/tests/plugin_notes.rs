@@ -201,11 +201,27 @@ fn capture_pin_and_restore_across_restart() {
 fn pin_while_typing_and_undo_the_last_deletion() {
     let Some(files) = setup() else { return };
     let mut host = files.start();
-    let draft = expanded(&next(&host));
+    let empty = next(&host);
+    edit(&host, &expanded(&empty), "", EditorEvent::Focus);
+    let focused = next(&host);
+    let draft = expanded(&focused);
+    assert!(focused.views.expanded.background.is_some());
+    assert!(
+        draft
+            .primitives
+            .iter()
+            .any(|p| matches!(&p.paint, Paint::Text(t) if &*t.text.content == "编辑中"))
+    );
+    // 同一个原生编辑框保留草稿、选区和撤销栈。
+    assert_eq!(focused.views.expanded.bottom, empty.views.expanded.bottom);
     let text = "行李清单\n充电器\n雨伞\n耳机\n水杯\n眼罩";
     // 鼠标按下触发提交，松开时仍要点到原地的图钉，不能因为正文变长而错位。
     commit(&host, &draft, text);
+    let committed = next(&host);
+    edit(&host, &draft, text, EditorEvent::Blur);
     let saved = next(&host);
+    assert!(saved.views.expanded.background.is_none());
+    assert_eq!(saved.views.expanded.bottom, committed.views.expanded.bottom);
     assert_eq!(
         button(&draft, "置顶 新记录").rect,
         button(&expanded(&saved), "置顶 行李清单").rect
@@ -216,6 +232,13 @@ fn pin_while_typing_and_undo_the_last_deletion() {
     let list = tap(&host, &pinned, "返回列表");
     let opened = tap(&host, &list, "打开 行李清单");
     assert_eq!(opened.views.expanded.size, ExpandedSize::Xl);
+    edit(&host, &expanded(&opened), text, EditorEvent::Focus);
+    let focused = next(&host);
+    assert!(focused.views.expanded.background.is_some());
+    // 确认直接回列表，旧编辑框的 Blur 不会再投递。
+    edit(&host, &expanded(&focused), text, EditorEvent::Submit);
+    let opened = tap(&host, &next(&host), "打开 行李清单");
+    assert!(opened.views.expanded.background.is_none());
     let todo = choose_kind(&host, &expanded(&opened), "待办");
     commit(&host, &expanded(&todo), "");
     let kept = next(&host);

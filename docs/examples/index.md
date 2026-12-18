@@ -24,14 +24,14 @@ Copy-Item .\sdk\examples\pomodoro.lua .\target\examples\
 `dev/notes.lua` 使用宿主 0.4.7 起提供的 `ui.text_editor`。正式版可[打包后导入](../guide/publish.md)，Debug 或 `dev-tools` 构建也可监听源码：
 
 ```powershell
-& $cli pack .\dev\notes.lua --output .\target\notes-0.2.0.island
-& $cli verify .\target\notes-0.2.0.island
+& $cli pack .\dev\notes.lua --output .\target\notes-0.2.1.island
+& $cli verify .\target\notes-0.2.1.island
 
 # 仅源码联调时运行
 & $island --dev-plugins .\dev
 ```
 
-- **记录**：空列表单击或用键盘展开即可输入。点「＋」按默认类型连续新建，长按新建另一种，点正文开始写。`Enter` 换行，`Ctrl+Enter` 保存并返回列表，`Tab`、`Esc` 或失焦也会保存。
+- **记录**：空列表单击或用键盘展开即可输入。点「＋」按默认类型连续新建，长按新建另一种。打开已有记录时点正文开始写，出现黄色边框和「编辑中」即表示正文已获得焦点。`Enter` 换行，`Ctrl+Enter` 保存并返回列表，`Tab`、`Esc` 或失焦也会保存。
 - **置顶**：点任一行的图钉即可换钉，再点取消。未置顶时顶行随页切换；置顶后只翻下方列表。从编辑或提醒页返回时恢复原页。横排胶囊默认显示未完成待办数，没有待办时显示便签数；置顶后显示首行，过长时往返滚动，可在设置中隐藏。
 - **提醒**：长按记录、点已有时间或编辑页的铃铛。只选时间提醒一次，已过的时刻顺延到明天。多选星期即每周重复，可快捷选择周一至五、周末或每天。点「保存」生效；空白草稿要写入正文才会计时。
 - **到点**：横幅显示首行，可选「10 分钟后再提醒」。重复待办点「完成本次」保留置顶和后续提醒。可在「到点提醒」渠道调整打扰等级。宿主退出或电脑睡眠期间不弹出，重启或唤醒后每条记录最多补发一次。
