@@ -25,6 +25,106 @@ const FIXTURE: &str = r#"
 local time = "10:41"
 os.date = function(fmt) assert(fmt == "%H:%M"); return time end
 
+local ffi = require "ffi"
+local browser_hwnd = ffi.cast("void *", 101)
+local pool_hwnd = ffi.cast("void *", 102)
+local tool_hwnd = ffi.cast("void *", 103)
+local qq_hwnd = ffi.cast("void *", 104)
+local foreground = browser_hwnd
+local attached, qq_iconic, raised, allowed_any = false, false, 0, 0
+local scheduled
+
+local raw_load = ffi.load
+ffi.load = function(name)
+  if name == "kernel32" then
+    return {
+      GetCurrentThreadId = function() return 11 end,
+      OpenProcess = function(access, inherit, pid)
+        assert(access == 0x1000 and inherit == 0)
+        return ffi.cast("void *", pid)
+      end,
+      QueryFullProcessImageNameW = function(proc, flags, buf, len)
+        assert(flags == 0)
+        local path = proc == ffi.cast("void *", 777) and [[D:\QQNT\QQ.exe]] or [[C:\App\chrome.exe]]
+        for i = 1, #path do buf[i - 1] = path:byte(i) end
+        len[0] = #path
+        return 1
+      end,
+      CloseHandle = function() return 1 end,
+    }
+  elseif name == "dwmapi" then
+    return {
+      DwmGetWindowAttribute = function(_, attr, out, size)
+        assert(attr == 14 and size == 4)
+        out[0] = 0
+        return 0
+      end,
+    }
+  elseif name == "user32" then
+    local order = { browser_hwnd, pool_hwnd, tool_hwnd, qq_hwnd }
+    return {
+      FindWindowExW = function(parent, after, cls, title)
+        assert(parent == nil and title == nil)
+        if cls[0] ~= string.byte("C") then return nil end
+        if after == nil then return order[1] end
+        for i = 1, #order - 1 do
+          if after == order[i] then return order[i + 1] end
+        end
+        return nil
+      end,
+      IsWindow = function(h) return h ~= nil and 1 or 0 end,
+      IsWindowVisible = function(h) return h == pool_hwnd and 0 or 1 end,
+      GetWindow = function(_, cmd) assert(cmd == 4); return nil end,
+      GetWindowLongW = function(h, idx)
+        if idx == -20 and h == tool_hwnd then return 0x80 end
+        return 0
+      end,
+      IsHungAppWindow = function() return 0 end,
+      GetWindowPlacement = function(_, p)
+        p.normal.left, p.normal.top, p.normal.right, p.normal.bottom = 0, 0, 900, 640
+        return 1
+      end,
+      GetWindowThreadProcessId = function(h, out)
+        if out ~= nil then out[0] = h == browser_hwnd and 500 or 777 end
+        return h == browser_hwnd and 22 or 33
+      end,
+      IsIconic = function(h) return (h == qq_hwnd and qq_iconic) and 1 or 0 end,
+      ShowWindow = function(h, cmd)
+        assert(h == qq_hwnd and cmd == 9)
+        qq_iconic = false
+        return 1
+      end,
+      GetForegroundWindow = function() return foreground end,
+      AllowSetForegroundWindow = function(pid)
+        if pid == 0xFFFFFFFF then allowed_any = allowed_any + 1 else assert(pid == 777) end
+        return 1
+      end,
+      AttachThreadInput = function(cur, fg_tid, enable)
+        assert(cur == 11 and fg_tid == 22)
+        attached = enable ~= 0
+        return 1
+      end,
+      BringWindowToTop = function(h) assert(h == qq_hwnd); return 1 end,
+      SetForegroundWindow = function(h)
+        assert(h == qq_hwnd)
+        -- 模拟 Windows 前台锁：未挂载当前前台线程输入队列时拒绝抢焦。
+        if attached then
+          foreground = h
+          raised = raised + 1
+          return 1
+        end
+        return 0
+      end,
+    }
+  end
+  return raw_load(name)
+end
+
+island.after = function(ms, fn)
+  scheduled = { ms = ms, fn = fn }
+  return { cancel = function() scheduled = nil end }
+end
+
 local function action(id, success)
   return function(...)
     assert(select('#', ...) == 0)
@@ -54,12 +154,31 @@ island.notifications.watch = function(filter, callback)
   }, updated={}, removed={} }
   -- 同批撤回和替换列表里的消息与在途提醒。
   island.on("step", function(name)
-    assert(name == "revise")
-    time = "10:42"
-    callback { added={}, removed={"a","f"}, updated={
-      {id="c", texts={"摄影交流", "看图"}, activation={chattype="4"}, activate=action("new", true)},
-      {id="d", texts={"新邮件来自 阿远", "集合地点"}, activate=action("mail", true)},
-    } }
+    if name == "revise" then
+      time = "10:42"
+      callback { added={}, removed={"a","f"}, updated={
+        {id="c", texts={"摄影交流", "看图"}, activation={chattype="4"}, activate=action("new", true)},
+        {id="d", texts={"新邮件来自 阿远", "集合地点"}, activate=action("mail", true)},
+      } }
+    elseif name == "verify_no_raise" then
+      assert(foreground == browser_hwnd and raised == 0 and scheduled == nil and not attached)
+      assert(allowed_any == 3)
+    elseif name == "followup" then
+      -- 点击会话后立即级联置顶且已解绑输入队列；随后模拟协议异步恢复/重排导致失焦，由跟进定时器拉回前台并停表。
+      assert(foreground == qq_hwnd and raised == 1 and not attached)
+      assert(scheduled and scheduled.ms == 240)
+      foreground, qq_iconic = browser_hwnd, true
+      local first = scheduled.fn
+      scheduled = nil
+      first()
+      assert(qq_iconic and foreground == browser_hwnd and scheduled and scheduled.ms == 140)
+      local second = scheduled.fn
+      scheduled = nil
+      second()
+      assert(not qq_iconic and foreground == qq_hwnd and raised == 2 and not attached and scheduled == nil)
+    else
+      error("未知步骤：" .. tostring(name))
+    end
     island.activity {id="receipt"}
   end)
 end
@@ -204,11 +323,12 @@ fn qq_notifications_follow_their_id_from_banner_to_inbox() {
     assert_eq!(&text[6..], ["阿远 · 车友群", "@我", "[图片]", "10:41"]);
     finish(updated, Activated);
     activity("mail");
-    // 原动作失败后仍可重试，不能弹出额外提醒或移除该行。
+    // 原动作失败后仍可重试，不能弹出额外提醒或移除该行；邮件与失败点击均不置顶 QQ 聊天窗。
     for _ in 0..2 {
         click(&host, &list, "open:b");
         activity("failed");
     }
+    assert!(step(&host, "verify_no_raise").is_empty());
     click(&host, &list, "ignore:b");
     let single = expanded(&activity("inbox").views);
     assert_eq!(labels(&single)[1], "1 条待处理");
@@ -216,6 +336,7 @@ fn qq_notifications_follow_their_id_from_banner_to_inbox() {
     click(&host, &single, "open:c");
     activity("new");
     assert_eq!(next(&host), HostCommand::End(inbox.clone()));
+    assert!(step(&host, "followup").is_empty());
 
     // 没有原动作的消息只保留忽略按钮。
     finish(&empty, Timeout);

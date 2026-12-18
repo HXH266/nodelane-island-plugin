@@ -6,7 +6,7 @@
 
 新邮件提醒和列表里的邮件都显示 [QQ 邮箱](https://apps.apple.com/cn/app/id473225145)的黄橙色信封图标。其他提醒优先显示通知附带的头像，头像缺失、损坏或预览时显示 QQ 图标。Windows 更新通知时，内容和点击目标一起更新；移除通知时，对应提醒和积压记录也会撤回。
 
-点击提醒（包括留白）或积压列表中的消息时，只把 QQ 在 Windows 通知本体上指定的协议链接原样交给系统，目标由 QQ 决定。仅支持 `ntqq-notification://ExternalCommand` 和 `guild-notification://ExternalCommand`，不执行正文链接或「去发言」等附加动作。没有可用动作的消息只能查看和忽略。
+点击提醒（包括留白）或积压列表中的消息时，先移交前台激活权，再把 QQ 在 Windows 通知本体上指定的协议链接原样交给系统，并对可见的 QQ 窗口用 `AttachThreadInput + BringWindowToTop + SetForegroundWindow` 级联置顶，避免已在屏幕上的 QQ 窗口退到后台窗口下方。仅支持 `ntqq-notification://ExternalCommand` 和 `guild-notification://ExternalCommand`，不执行正文链接或「去发言」等附加动作。没有可用动作的消息只能查看和忽略。
 
 ## 积压通知
 

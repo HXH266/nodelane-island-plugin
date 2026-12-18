@@ -3,7 +3,7 @@
 @id          qq
 @name        QQ 消息
 @description 好友、群、频道、新邮件和运营活动提醒可单独开关，有待处理消息时点带红点的 QQ 图标查看
-@version     0.2.2
+@version     0.2.3
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -19,8 +19,155 @@ mail = { label = "新邮件提醒", kind = "alert", level = "banner" }
 campaign = { label = "运营活动提醒", kind = "alert", level = "banner" }
 ==/Channels==
 ]]
+local ffi = require "ffi"
+local bit = require "bit"
 local ui = island.ui
 local p = require "island.presentation"
+
+ffi.cdef [[
+  typedef void *HWND;
+  typedef void *HANDLE;
+  typedef struct { int32_t left, top, right, bottom; } RECT;
+  typedef struct {
+    uint32_t length, flags, showCmd;
+    int32_t minX, minY, maxX, maxY;
+    RECT normal;
+  } WINDOWPLACEMENT;
+  HWND __stdcall FindWindowExW(HWND parent, HWND after, const uint16_t *cls, const uint16_t *title);
+  HWND __stdcall GetWindow(HWND hwnd, uint32_t cmd);
+  HWND __stdcall GetForegroundWindow(void);
+  int32_t __stdcall GetWindowLongW(HWND hwnd, int index);
+  int __stdcall GetWindowPlacement(HWND hwnd, WINDOWPLACEMENT *placement);
+  int __stdcall IsWindow(HWND hwnd);
+  int __stdcall IsWindowVisible(HWND hwnd);
+  int __stdcall IsIconic(HWND hwnd);
+  int __stdcall IsHungAppWindow(HWND hwnd);
+  int __stdcall ShowWindow(HWND hwnd, int cmd);
+  int __stdcall BringWindowToTop(HWND hwnd);
+  int __stdcall SetForegroundWindow(HWND hwnd);
+  int __stdcall AllowSetForegroundWindow(uint32_t pid);
+  uint32_t __stdcall GetWindowThreadProcessId(HWND hwnd, uint32_t *pid);
+  uint32_t __stdcall GetCurrentThreadId(void);
+  int __stdcall AttachThreadInput(uint32_t attach, uint32_t to, int enable);
+  HANDLE __stdcall OpenProcess(uint32_t access, int inherit, uint32_t pid);
+  int __stdcall QueryFullProcessImageNameW(HANDLE process, uint32_t flags, uint16_t *path, uint32_t *size);
+  int __stdcall CloseHandle(HANDLE handle);
+  int32_t __stdcall DwmGetWindowAttribute(HWND hwnd, uint32_t attr, void *value, uint32_t size);
+]]
+local kernel = ffi.load("kernel32")
+local user32 = ffi.load("user32")
+local dwmapi = ffi.load("dwmapi")
+
+local function wide_literal(text)
+  local wide = ffi.new("uint16_t[?]", #text + 1)
+  for i = 1, #text do wide[i - 1] = text:byte(i) end
+  return wide
+end
+
+local window_classes = { wide_literal("Chrome_WidgetWin_1"), wide_literal("TXGuiFoundation") }
+local pid_box, cloaked = ffi.new("uint32_t[1]"), ffi.new("uint32_t[1]")
+local path_buf, path_len = ffi.new("uint16_t[1024]"), ffi.new("uint32_t[1]")
+local placement = ffi.new("WINDOWPLACEMENT")
+placement.length = ffi.sizeof(placement)
+
+local function is_qq_exe(pid)
+  if pid == 0 then return false end
+  local proc = kernel.OpenProcess(0x1000, 0, pid)
+  if proc == nil then return false end
+  path_len[0] = 1024
+  local ok = kernel.QueryFullProcessImageNameW(proc, 0, path_buf, path_len) ~= 0
+  kernel.CloseHandle(proc)
+  local n = ok and path_len[0] or 0
+  return n >= 7 and (path_buf[n - 7] == 92 or path_buf[n - 7] == 47)
+    and bit.bor(path_buf[n - 6], 0x20) == 113 and bit.bor(path_buf[n - 5], 0x20) == 113
+    and path_buf[n - 4] == 46 and bit.bor(path_buf[n - 3], 0x20) == 101
+    and bit.bor(path_buf[n - 2], 0x20) == 120 and bit.bor(path_buf[n - 1], 0x20) == 101
+end
+
+-- 按桌面 Z 序自顶向下筛选已可见的 QQ 窗口，绝不触碰未显示的预加载池窗口或悬浮工具窗。
+local function find_qq_window(allow_iconic)
+  local pids, fallback, fallback_pid = {}
+  for _, cls in ipairs(window_classes) do
+    local hwnd = nil
+    while true do
+      hwnd = user32.FindWindowExW(nil, hwnd, cls, nil)
+      if hwnd == nil then break end
+      if user32.IsWindowVisible(hwnd) ~= 0 and user32.GetWindow(hwnd, 4) == nil
+          and bit.band(user32.GetWindowLongW(hwnd, -16), 0x08000000) == 0
+          and bit.band(user32.GetWindowLongW(hwnd, -20), 0x08000080) == 0
+          and user32.IsHungAppWindow(hwnd) == 0 then
+        cloaked[0] = 0
+        dwmapi.DwmGetWindowAttribute(hwnd, 14, cloaked, 4)
+        if cloaked[0] == 0 and user32.GetWindowPlacement(hwnd, placement) ~= 0
+            and placement.normal.right - placement.normal.left >= 260
+            and placement.normal.bottom - placement.normal.top >= 300 then
+          pid_box[0] = 0
+          user32.GetWindowThreadProcessId(hwnd, pid_box)
+          local pid = pid_box[0]
+          local match = pids[pid]
+          if match == nil then match = is_qq_exe(pid); pids[pid] = match end
+          if match then
+            if user32.IsIconic(hwnd) == 0 then return hwnd, pid end
+            if allow_iconic and not fallback then fallback, fallback_pid = hwnd, pid end
+          end
+        end
+      end
+    end
+  end
+  return fallback, fallback_pid
+end
+
+local function raise_window(hwnd)
+  if hwnd == nil or user32.IsWindow(hwnd) == 0 or user32.IsHungAppWindow(hwnd) ~= 0 then return false end
+  if user32.IsIconic(hwnd) ~= 0 then user32.ShowWindow(hwnd, 9) end
+  if user32.GetForegroundWindow() == hwnd then return true end
+  user32.BringWindowToTop(hwnd)
+  user32.SetForegroundWindow(hwnd)
+  if user32.GetForegroundWindow() == hwnd then return true end
+  local fg = user32.GetForegroundWindow()
+  local cur = kernel.GetCurrentThreadId()
+  local fg_tid = (fg ~= nil and user32.IsHungAppWindow(fg) == 0) and user32.GetWindowThreadProcessId(fg, nil) or 0
+  local attached = fg_tid ~= 0 and fg_tid ~= cur and user32.AttachThreadInput(cur, fg_tid, 1) ~= 0
+  user32.BringWindowToTop(hwnd)
+  user32.SetForegroundWindow(hwnd)
+  if attached then user32.AttachThreadInput(cur, fg_tid, 0) end
+  return user32.GetForegroundWindow() == hwnd
+end
+
+local focus_timer
+local focus_delays = { 240, 140, 220, 400, 500 }
+
+local function schedule_focus(step)
+  focus_timer = island.after(focus_delays[step], function()
+    focus_timer = nil
+    user32.AllowSetForegroundWindow(0xFFFFFFFF)
+    local hwnd, pid = find_qq_window(step >= 2)
+    if hwnd ~= nil then
+      user32.AllowSetForegroundWindow(pid)
+      if raise_window(hwnd) and step >= 2 then return end
+    end
+    if step < #focus_delays then schedule_focus(step + 1) end
+  end)
+end
+
+local function bind_activate(activate, channel)
+  if not activate then return nil end
+  return function()
+    user32.AllowSetForegroundWindow(0xFFFFFFFF)
+    if not activate() then return end
+    -- 新邮件提醒会打开网页邮箱，不将 QQ 聊天窗口覆盖到浏览器上方。
+    if channel ~= "mail" then
+      local hwnd, pid = find_qq_window(false)
+      if hwnd ~= nil then
+        user32.AllowSetForegroundWindow(pid)
+        raise_window(hwnd)
+      end
+      if focus_timer then focus_timer:cancel(); focus_timer = nil end
+      schedule_focus(1)
+    end
+    return true
+  end
+end
 local icon, mail = "qq.store/icon.png", "qq.store/mail.png"
 local function images(source)
   -- 邮箱保留应用图标的圆角方形，避免圆形头像裁掉信封四角。
@@ -70,7 +217,8 @@ local function notification(item, channel)
   if title == "" then title = "QQ" end
   if body == "" then body = "收到一条新消息" end
   local photo = channel == "mail" and envelope or item.avatar and images { bytes = item.avatar } or qq
-  return { id = item.id, channel = channel, title = title, body = body, activate = item.activate, photo = photo,
+  return { id = item.id, channel = channel, title = title, body = body,
+    activate = bind_activate(item.activate, channel), photo = photo,
     mention = channel ~= "mail" and (title:find(prefix) or body:find(prefix)) }
 end
 
