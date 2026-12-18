@@ -1,19 +1,20 @@
-# 邮箱 · IMAP 收信与已读同步
+# 邮箱 · IMAP 收信与 SMTP 发信
 
-邮箱需要 NodeLane Island 0.4.2 或更高版本。随包文件为 `island/mail.dll` 和 [剪贴板模块](tools.md#islandclipboard) `island/clipboard.dll`。
+邮箱需要 NodeLane Island 0.4.7 或更高版本。随包文件为 `island/mail.dll` 和 [剪贴板模块](tools.md#islandclipboard) `island/clipboard.dll`。
 
 ## 添加邮箱
 
-在「插件 → 已安装 → 邮箱 → 收信」点「添加邮箱」。先在邮箱服务商处开启 IMAP，填入邮箱地址和对应凭据，点「测试连接」，成功后保存。可添加多个账号，单独启停或移除。凭据由 Windows 凭据库保存，设置中只有槽名。更换服务器请新增账号。
+在「插件 → 已安装 → 邮箱 → 收信」点「添加邮箱」，在「选择邮箱服务」里选择邮箱服务。连接页会显示该服务的网页操作步骤和「打开 … ↗」入口，填入邮箱地址和对应凭据后可点「测试连接」验证登录，成功后显示提示但不写入；点「保存」才提交账号和凭据，失败显示本地原因。可添加多个账号，单独启停或移除。凭据由 Windows 凭据库保存，设置中只有槽名。已有账号点右侧编辑可重新连接：留空授权码沿用已保存凭据，或填写新的授权码替换；自定义服务器可在连接页修改。更换服务商请新增账号。
 
-| 服务 | 收信主机 | 凭据 |
-| --- | --- | --- |
-| QQ 邮箱 | `imap.qq.com` | IMAP 授权码 |
-| 网易 163 / 126 | `imap.163.com` / `imap.126.com` | 客户端授权码 |
-| 腾讯企业邮箱 | `imap.exmail.qq.com` | 管理员允许第三方客户端后使用客户端专用密码或授权码 |
-| Gmail | `imap.gmail.com` | 开启两步验证后生成的应用专用密码，允许粘贴分组空格 |
-| iCloud | `imap.mail.me.com` | Apple 账户的 App 专用密码；默认取 `@` 前的登录名，必要时改填完整地址 |
-| 自定义 IMAP | 填服务器域名或 IPv4 地址 | 服务器接受的 IMAP 登录名和密码 |
+| 服务 | 收信主机 | 发信主机 | 凭据 |
+| --- | --- | --- | --- |
+| QQ 邮箱 | `imap.qq.com` | `smtp.qq.com`（465 直接 TLS） | IMAP 授权码 |
+| 网易 163 / 126 | `imap.163.com` / `imap.126.com` | `smtp.163.com` / `smtp.126.com`（465 直接 TLS） | 客户端授权码 |
+| 腾讯企业邮箱 | `imap.exmail.qq.com` | `smtp.exmail.qq.com`（465 直接 TLS） | 管理员允许第三方客户端后使用客户端专用密码或授权码 |
+| Outlook | `outlook.office365.com` | `smtp-mail.outlook.com`（587 STARTTLS） | Outlook.com 或 Microsoft 365 在允许 IMAP/SMTP 后使用应用专用密码或密码；强制 OAuth 的账户暂时无法连接 |
+| Gmail | `imap.gmail.com` | `smtp.gmail.com`（465 直接 TLS） | 开启两步验证后生成的应用专用密码，允许粘贴分组空格 |
+| iCloud | `imap.mail.me.com` | `smtp.mail.me.com`（587 STARTTLS） | Apple 账户的 App 专用密码；默认取 `@` 前的登录名，必要时改填完整地址 |
+| 自定义 IMAP | 填服务器域名或 IPv4 地址 | 选填 SMTP 服务器、端口和加密方式 | 服务器接受的 IMAP/SMTP 登录名和密码 |
 
 默认端口 `993`，使用直接 TLS 1.2 / 1.3，由 Windows 校验证书和主机名。自定义端口也须在建立连接时立即使用 TLS。仅允许 OAuth 登录的组织账号不适用。
 
@@ -21,12 +22,13 @@
 
 各服务开启步骤（与插件「收信」页的说明一致）：
 
-1. **QQ 邮箱**：网页登录 `mail.qq.com` → 设置 → 账户；在「POP3/IMAP/SMTP/Exchange/CardDAV/CalDAV 服务」开启 IMAP/SMTP；按提示完成手机验证并保存 16 位授权码；添加邮箱时密码填授权码，不是 QQ 密码。
-2. **网易 163 / 126**：网页登录 `mail.163.com` 或 `mail.126.com` → 设置 → POP3/SMTP/IMAP；开启「IMAP/SMTP 服务」并完成手机验证；密码填页面显示的授权密码。
-3. **腾讯企业邮箱**：网页登录 `exmail.qq.com` → 设置 → 客户端设置，确认开启 IMAP/SMTP；若管理员限制第三方客户端，请先在管理后台允许或在「安全设置」生成客户端专用密码；密码填专用密码或授权码。
-4. **Gmail**：Google 账户 → 安全性 → 开启两步验证；生成并复制 16 位应用专用密码；Gmail 网页版 → 设置 → 转发和 POP/IMAP，确认已启用 IMAP 访问；密码填应用专用密码（可保留分组空格）。仅允许 OAuth 登录的组织账号不适用。
-5. **iCloud**：Apple 账户 → 登录与安全 → App 专用密码，生成并复制专用密码（需开启双重认证）；确认 iCloud 设置中已开启「邮件」；密码填 App 专用密码，登录名默认取地址 `@` 前部分，别名或自定义域请改填完整登录名。
-6. **自定义 IMAP**：确认服务器支持标准 IMAP 登录和直接 TLS（默认端口 993）；填写服务器域名或 IPv4、端口、登录名（可选）、邮箱与密码；更换服务器请新增账号。
+1. **QQ 邮箱**：网页登录 `mail.qq.com` → 设置 → 账号与安全 → 安全设置；在「POP3/IMAP/SMTP/Exchange/CardDAV 服务」下点击「开启服务」，按提示完成验证并生成 16 位授权码；连接页填入完整邮箱地址和授权码（不是 QQ 密码）。
+2. **网易 163 / 126**：网页登录 `mail.163.com` 或 `mail.126.com` → 设置 → POP3/SMTP/IMAP；开启「IMAP/SMTP 服务」并完成手机验证；在连接页填入页面显示的授权密码（不是邮箱登录密码）。
+3. **腾讯企业邮箱**：网页登录 `exmail.qq.com` → 设置 → 收发信设置，确认开启 IMAP；开启了安全登录时在「邮箱绑定」生成客户端专用密码；连接页密码填专用密码，其他账号填邮箱密码。
+4. **Outlook**：Outlook 网页版 → 设置 → 邮件 → 转发和 IMAP，打开「让设备和应用使用 IMAP」。个人账户开启双重验证并创建应用专用密码；Microsoft 365 需管理员允许 IMAP 和 SMTP AUTH 后填写邮箱密码或应用专用密码；服务器仍拒绝则说明账户要求 Microsoft OAuth，当前版本未实现。Outlook 通知使用透明底信封图标。
+5. **Gmail**：Google 账户 → 安全性 → 开启两步验证；在「应用专用密码」页面创建 16 位密码；Gmail 网页版 → 设置 → 转发和 POP/IMAP，确认已启用 IMAP 访问；连接页密码填应用专用密码（可保留分组空格）。仅允许 OAuth 登录的组织账号不适用。
+6. **iCloud**：Apple 账户 → 登录与安全 → App 专用密码，生成并复制专用密码（需开启双重认证）；确认 iCloud 设置中已开启「邮件」；连接页密码填 App 专用密码，登录名默认取地址 `@` 前部分，别名或自定义域请改填完整登录名。
+7. **自定义 IMAP**：确认服务器支持标准 IMAP 登录和直接 TLS（默认端口 993）；在连接页填写 IMAP 服务器域名或 IPv4、端口、登录名（可选）、邮箱和密码或授权码；需要发信时再填写 SMTP 服务器、端口和加密方式（直接 TLS 常见 465，STARTTLS 常见 587）。更换服务器请新增账号。
 
 ## 阅读和复制
 
@@ -42,12 +44,19 @@
 - 在主题和正文中识别带中英文验证提示的 4–8 位短码。点薄荷绿色的短码或验证码横幅即可复制，成功后只写入短码。横幅会展示验证码，可在「渠道与诊断」单独关闭。剪贴板历史与同步由 Windows 管理。
 - 每封最多取开头 64 KiB，解码 MIME 和常用中文字符集，HTML 转为纯文本，最多预览 8192 个字符。附件、图片中的文字和截断部分不参与识别。正文与验证码仅缓存在内存中。
 
+## 发信、回复与转发
+
+在收件箱展开卡右上方点铅笔「写邮件」，或在邮件详情右上角点「回复」或「转发」，会直接在灵动岛内打开一封草稿。草稿顶部单独显示 `收件人`、`主题` 两行和 `抄送`、`密送`、`正文` 入口，底部原生编辑框只编辑当前字段：默认编辑正文，点字段行或入口可切换编辑收件人、抄送、密送、主题或正文。点一下编辑区即可修改，正文内 `Ctrl+Enter` 或右侧「发送」发送，左侧圆钮关闭草稿；字段切换或发送前会先提交当前编辑内容。新邮件的收件人、抄送、密送和主题留空；回复预填发件地址（优先 `Reply-To`）、`回复:` 主题和空白正文，并保留 `In-Reply-To`、`References` 线程头；转发预填 `Fwd:` 主题和附原邮件头与正文的转发块，收件人留空等待填写。发件邮箱取当前收件箱对应的账号。
+
+收件人、抄送和密送填写裸邮箱地址，多个地址用逗号或分号分隔；暂不支持 `名字 <地址>` 形式的显示名。发送成功后关闭草稿并提示「邮件已发送」，失败时保留草稿和已填内容并显示本地错误原因。正文为 UTF-8 纯文本，最多 256 KiB；附件和 HTML 暂不支持。发信复用账号的登录名和授权码，各服务自动使用对应 SMTP 主机和加密方式（QQ、163、126、腾讯企业邮和 Gmail 为 465 直接 TLS；Outlook 和 iCloud 为 587 STARTTLS）；自定义邮箱需在账号设置里补充 SMTP 服务器，按需填写端口和加密方式。发信使用独立线程，取消或卸载会回收；发送中的编辑框只读、发送按钮禁用。设置页的「写信」页签保留为独立的全屏写信表单。
+
 ## `island.mail`
 
-先监听 `island.mail.ready`，再调用 `mail.open { host, port, user, password, timeout_ms }`。`port` 可省略，每轮总时限 `timeout_ms` 默认为 10000 毫秒。`mail.test` 参数相同，只验证登录和 `EXAMINE INBOX`，成功时返回空列表和 `validity`，不下载邮件。
+先监听 `island.mail.ready`，再调用 `mail.open { host, port, user, password, timeout_ms }`。`port` 可省略，每轮总时限 `timeout_ms` 默认为 10000 毫秒。`mail.test` 参数相同，只验证登录和 `EXAMINE INBOX`，成功时返回空列表和 `validity`，不下载邮件。`mail.send(options, message)` 启动一次性 SMTP 发信任务，成功返回任务句柄；`options` 为 `{ host, port?, tls?, user, password, timeout_ms? }`（`tls` 默认 `"tls"` 直接 TLS，可设 `"starttls"`，`port` 默认 465），`message` 为 `{ from, to, cc?, bcc?, subject?, body?, in_reply_to?, references? }`。参数、地址、头部或正文无效时同步返回 `nil, "invalid"`。
 
 - 两个入口返回会话，启动失败返回 `nil, "invalid" | "unavailable"`。事件不含邮件和凭据。收到事件后检查等待中的各会话，并用一次定时器兜底以免事件丢失。
-- `session:poll()` 未完成时无返回值；完成后取走一次结果。成功返回按 UID 降序排列的数组，附 `validity`。每封含 `uid`、`unread`、`time`（Unix 秒或 `0`）、`sender`、`address`、`recipient`（单个收件地址，否则为空串）、`subject`、`body` 和可选 `code` 字符串。失败返回 `nil` 和 `network`（网络）、`tls`（握手）、`timeout`（超时）、`auth`（登录被拒）、`mailbox`（收件箱被拒）、`mark_read`（已读写入被拒或未生效）、`protocol`（协议异常）、`unavailable`（运行环境不可用）或 `closed`（已关闭），关闭会话后才能重新连接。
+- `session:poll()` 未完成时无返回值；完成后取走一次结果。成功返回按 UID 降序排列的数组，附 `validity`。每封含 `uid`、`unread`、`time`（Unix 秒或 `0`）、`sender`、`address`、`recipient`（单个收件地址，否则为空串）、`subject`、`body` 和可选 `code` 字符串；可选 `reply_to`、`message_id`（含尖括号）、`references`（空格分隔的 Message-ID）以及 `to`、`cc` 地址数组（各最多 20 个）。失败返回 `nil` 和 `network`（网络）、`tls`（握手）、`timeout`（超时）、`auth`（登录被拒）、`mailbox`（收件箱被拒）、`mark_read`（已读写入被拒或未生效）、`protocol`（协议异常）、`unavailable`（运行环境不可用）或 `closed`（已关闭），关闭会话后才能重新连接。
+- `mail.send` 返回的 `IslandMailSendJob` 提供 `job:poll()` 和 `job:close()`。`poll` 未完成时无返回值，成功返回 `true`，失败返回 `nil` 和 `network`、`tls`、`timeout`、`auth`、`sender`、`recipient`、`rejected`、`protocol`、`unavailable` 或 `closed`。结果取走后关闭任务，卸载前也须关闭。SMTP 支持 AUTH PLAIN 和 AUTH LOGIN，仅通过 TLS 或完成 STARTTLS 后发送凭据。邮件对象使用固定 `Date`、`Message-ID`、`From`、`To`、可选 `Cc`、`Subject`、可选 `In-Reply-To`/`References`、`MIME-Version` 与 UTF-8 Base64 正文；拒绝含换行、控制字符或非 ASCII 的发件/收件地址，避免邮件头注入和只走 ASCII SMTP 时产生地址歧义。
 - `session:refresh()` 在上次收信成功并取走结果后复用 TLS 连接。返回 `true`，或 `nil, "busy" | "closed"`。按 UID 有效期和 UID 复用正文，只下载缺失的部分。
 - `session:mark_read(validity, uid)` 只接受两个非零 32 位无符号整数。返回同 `refresh`，参数不合法时返回 `nil, "invalid"`。仅对当前快照内的未读邮件，在 `SELECT INBOX` 后再次核对 UID 有效期，再通过 `UID STORE` 追加 `\Seen`，不覆盖其他标志。过期请求只刷新。用 `poll` 取回最新收件箱。
 - `mail.read_state(key[, data])` 读写本机已读记录，不连接服务器。`key` 是由账号 ID、服务器、端口和登录名组成的 1–1024 字节键，不含凭据。记录保存在 `%LOCALAPPDATA%\Island\state\mail`，文件名为键的 SHA-256 摘要。`data` 用冒号分隔 UID 有效期、首次收信起点、普通邮件静默水位和预览内至多 12 个单独已读的 UID，均为 32 位无符号整数。省略时读取，首次读取返回空串。成功返回记录，失败返回 `nil, "invalid" | "unavailable"`。文件不可用时插件仅在内存中维护已读状态。

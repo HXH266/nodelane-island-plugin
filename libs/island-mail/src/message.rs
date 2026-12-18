@@ -6,10 +6,15 @@ use std::sync::LazyLock;
 pub struct Message {
     pub sender: String,
     pub address: String,
+    pub reply_to: String,
     pub recipient: String,
     pub subject: String,
     pub body: String,
     pub code: Option<String>,
+    pub message_id: String,
+    pub references: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
 }
 
 // 只认紧邻验证提示的短码，不能把订单号、日期或链接中的数字当作验证码。
@@ -63,14 +68,67 @@ fn line(value: Option<&str>) -> String {
         .collect()
 }
 
+fn addresses(list: Option<mail_parser::AddressList<'_>>) -> Vec<String> {
+    list.map(|list| {
+        list.mailboxes()
+            .filter_map(|mailbox| {
+                let address = line(mailbox.address());
+                (!address.is_empty()).then_some(address)
+            })
+            .take(20)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn message_id(raw: Option<&str>) -> String {
+    let raw = raw.unwrap_or_default().trim();
+    if raw.is_empty()
+        || raw.len() > 900
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>' | b'"' | b'\\'))
+    {
+        return String::new();
+    }
+    format!("<{raw}>")
+}
+
+fn references(raw: Option<mail_parser::TextList<'_>>) -> String {
+    let joined = raw
+        .map(|list| {
+            list.iter()
+                .filter_map(|id| {
+                    let id = message_id(Some(id));
+                    (!id.is_empty()).then_some(id)
+                })
+                .take(20)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    if joined.len() <= 2048 {
+        joined
+    } else {
+        String::new()
+    }
+}
+
 pub fn parse(raw: &[u8], mut partial: bool) -> Message {
     let mut result = Message::default();
     if let Some(mail) = MessageParser::new().parse(raw) {
         result.subject = line(mail.subject());
+        result.message_id = message_id(mail.message_id());
+        result.references = references(mail.references());
         if let Some(from) = mail.from().and_then(|list| list.first()) {
             result.sender = line(from.name());
             result.address = line(from.address());
         }
+        if let Some(reply_to) = mail.reply_to().and_then(|list| list.first()) {
+            result.reply_to = line(reply_to.address());
+        }
+        result.to = addresses(mail.to());
+        result.cc = addresses(mail.cc());
         // 单个 To 能显示收信别名；群发、密送或缺失时由界面显示实际收信账号。
         if let Some(to) = mail.to() {
             let mut addresses = to.mailboxes();
@@ -171,5 +229,14 @@ mod tests {
         assert!(mail.recipient.is_empty());
         assert_eq!(mail.code.as_deref(), Some("001234"));
         assert!(mail.body.contains("部分"));
+        let mail = parse(
+            b"From: Ann <ann@example.org>\r\nReply-To: reply@example.org\r\nTo: Bob <bob@example.org>, cy@example.org\r\nCc: copy@example.org\r\nMessage-ID: <id@example.org>\r\nReferences: <root@example.org> <old@example.org>\r\nSubject: Thread\r\n\r\nHello",
+            false,
+        );
+        assert_eq!(mail.reply_to, "reply@example.org");
+        assert_eq!(mail.to, ["bob@example.org", "cy@example.org"]);
+        assert_eq!(mail.cc, ["copy@example.org"]);
+        assert_eq!(mail.message_id, "<id@example.org>");
+        assert_eq!(mail.references, "<root@example.org> <old@example.org>");
     }
 }

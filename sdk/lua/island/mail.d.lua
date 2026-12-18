@@ -13,10 +13,43 @@
 ---@field time integer # INTERNALDATE 的 Unix 秒，缺失时为 0。
 ---@field sender string
 ---@field address string
+---@field reply_to? string # Reply-To 首个地址；缺失时省略。
 ---@field recipient string # 单一 To 地址，群发或缺失时为空字符串。
 ---@field subject string
 ---@field body string # 纯文本预览。
 ---@field code? string # 本地识别的验证码，保留大小写和前导零。
+---@field message_id? string # RFC Message-ID，含尖括号；缺失时省略。
+---@field references? string # 空格分隔的 References，含尖括号；缺失时省略。
+---@field to? string[] # To 中最多 20 个地址；缺失时省略。
+---@field cc? string[] # Cc 中最多 20 个地址；缺失时省略。
+
+---@class IslandMailSendOptions
+---@field host string # SMTP 服务器名，不含协议或端口。
+---@field port? integer # 1–65535，默认 465。
+---@field tls? "tls"|"starttls" # 默认 "tls"（直接 TLS）；STARTTLS 常见于 587。
+---@field user string # SMTP 登录名。
+---@field password string # 只在发信时从凭据槽取用。
+---@field timeout_ms? integer # 总时限，默认 10000。
+
+---@class IslandMailOutgoing
+---@field from string # 发件地址，仅支持纯 ASCII 邮箱地址。
+---@field to string # 收件地址，逗号或分号分隔。
+---@field cc? string
+---@field bcc? string # 只用于 SMTP 信封，不写入邮件头。
+---@field subject? string # UTF-8；非 ASCII 主题按 RFC 2047 编码。
+---@field body? string # UTF-8 纯文本，最多 256 KiB。
+---@field in_reply_to? string # RFC Message-ID，可带尖括号。
+---@field references? string # 空格分隔的 Message-ID，可带尖括号。
+
+---@class IslandMailSendJob
+local job = {}
+
+---收到 island.mail.ready 后取结果。未完成时无返回值；成功返回 true，失败返回 nil 和错误码。
+---@return true? ok, "network"|"tls"|"timeout"|"auth"|"sender"|"recipient"|"rejected"|"protocol"|"unavailable"|"closed"|nil err
+function job:poll() end
+
+---取消并回收发信线程，允许重复关闭。结果取走后也应调用。
+function job:close() end
 
 ---@class IslandMailInbox
 ---@field [integer] IslandMailMessage
@@ -53,6 +86,12 @@ function mail.open(options) end
 ---@param options IslandMailOptions
 ---@return IslandMailSession? session, "invalid"|"unavailable"|nil err
 function mail.test(options) end
+
+---启动异步 SMTP 发信任务。参数或邮件内容无效时返回 nil 和 "invalid"。
+---@param options IslandMailSendOptions
+---@param message IslandMailOutgoing
+---@return IslandMailSendJob? job, "invalid"|"unavailable"|nil err
+function mail.send(options, message) end
 
 ---读写本机已读记录。省略 data 时读取，首次读取返回空串。不会修改 IMAP 标志。
 ---@param key string # 账号标识、服务器、端口和登录名组成的稳定键，不含授权码。

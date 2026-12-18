@@ -1,6 +1,6 @@
 # AI 额度
 
-显示灵动岛时自动识别本机登录的 Codex、Claude Code 和 Antigravity。点齿轮可接入 TRAE、DeepSeek Harness、WorkBuddy 或 Magpie，管理各来源并查看查询失败的原因。订阅每页最多两张，落单的订阅独占一张宽卡。
+显示灵动岛时自动识别本机登录的 Codex、Claude Code、Antigravity 和 TRAE CN。点齿轮可接入 TRAE、DeepSeek Harness、WorkBuddy 或 Magpie，管理各来源并查看查询失败的原因。订阅每页最多两张，落单的订阅独占一张宽卡。
 
 ![Antigravity 的 Gemini 5 小时和周限额，示例数据](plugin-quota-single.png)
 
@@ -8,7 +8,7 @@
 
 - 关闭「启用额度同步」会停止定时器、取消未完成的查询并隐藏读数，保留配置和凭据。手动刷新和发现账号也会暂停。
 - 关闭「可见时自动刷新」可保留当前读数。打开设置、展开卡片和到达重置时间都不会自动查询。点击刷新只查询已启用的来源。
-- 关闭「允许自动刷新启动 CLI」可以避免定时启动 Antigravity、TRAE CLI 和 Codex 的命令行进程。手动刷新仍可调用它们。Codex 有可用本机登录时仍会自动直连。
+- 关闭「允许自动刷新启动 CLI」可以避免定时启动 Antigravity 和 Codex 的命令行进程。手动刷新仍可调用它们。Codex 有可用本机登录时仍会自动直连。
 - 本机订阅、环境变量和已保存的账户可分别开关。环境变量另有每个平台的开关。
 
 ## 从 Magpie 读取 WorkBuddy 等账号
@@ -35,12 +35,12 @@ WorkBuddy 主卡取总积分，详情分别列出基础和额外积分，不重�
 | MiMo 套餐 | 使用 `tp-` 开头的套餐密钥，读取周期剩余积分和结束时间 |
 | GLM 套餐 | Token 和工具窗口分别按已用百分比计算剩余比例 |
 | MiniMax | 分模型显示当前周期和周额度，优先读取剩余百分比，旧格式按剩余次数处理 |
-| TRAE CN | 填写国区授权令牌，查看档位、剩余 / 总积分、最早到期时间 |
+| TRAE CN 令牌 | 填写国区授权令牌，查看档位、剩余 / 总积分、最早到期时间 |
 | TRAE 国际版 | 填写国际版授权令牌，查看美元额度或积分 |
 
 TRAE 令牌只填令牌本身，不含 `Cloud-IDE-JWT ` 前缀。国区和国际版分开保存，分别发往 `api.trae.cn` 和 `api-sg-central.trae.ai`，过期后重新填写。
 
-已有 [TRAE CLI 2.0](https://docs.trae.cn/cli_get-started-with-trae-cli-2) 登录时，可直接打开「同步与本机订阅 → TRAE CLI」查询积分、个人套餐和周期额度。用 `traecli login status` 确认登录，CLI 需支持 `account/rateLimits/read`。已配置任一区服直连或启用 TRAE 缓存账号时，不再启动 CLI。
+已安装并登录 Trae CN 或 TRAE SOLO CN 桌面端时，可直接打开「同步与本机订阅 → TRAE CN」读取 `%APPDATA%\Trae CN\User\globalStorage\storage.json`（或 `TRAE SOLO CN`）中的加密登录，查询积分、个人套餐和周期额度。只读本机登录，不续期也不修改文件；企业/SaaS 账号暂不支持。已配置 TRAE CN 令牌直连或启用国区 TRAE 缓存账号时，不再读取桌面端登录。
 
 ## 读懂订阅卡
 

@@ -2,8 +2,8 @@
 ==IslandPlugin==
 @id          weather
 @name        天气
-@description 电脑定位或手动选城（可到区县乡镇），使用和风天气或 Open-Meteo 查看实况、逐时和未来 6 天预报
-@version     0.3.1
+@description 电脑定位或手动选城（可到区县乡镇），使用小米天气、和风天气或 Open-Meteo 查看实况、逐时和未来 6 天预报，主源失败时自动切换
+@version     0.3.2
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -19,7 +19,7 @@ type = "select"
 label = "天气数据源"
 default = "stoeaves"
 style = "dropdown"
-options = [{ value = "stoeaves", label = "StoneLeaves · 和风天气" }, { value = "open_meteo", label = "Open-Meteo" }]
+options = [{ value = "stoeaves", label = "StoneLeaves · 和风天气" }, { value = "xiaomi", label = "小米天气" }, { value = "open_meteo", label = "Open-Meteo" }]
 ==/Settings==
 
 ==Channels==
@@ -32,9 +32,10 @@ local sky_blue, gold, ice = "#85D9FF", "#FFD479", "#D9F2FF"
 local act, refresh, activate
 local cache = {}
 local conditions = {
-    [0] = "晴", [1] = "晴间少云", [2] = "多云", [3] = "阴", [45] = "雾", [48] = "雾凇",
+    [0] = "晴", [1] = "晴间少云", [2] = "多云", [3] = "阴", [5] = "霾", [6] = "浮尘", [7] = "扬沙",
+    [9] = "沙尘暴", [10] = "薄雾", [34] = "强沙尘暴", [38] = "暴雪", [45] = "雾", [47] = "浓雾", [48] = "雾凇",
     [51] = "毛毛雨", [53] = "毛毛雨", [55] = "毛毛雨", [56] = "冻毛毛雨", [57] = "冻毛毛雨",
-    [61] = "小雨", [63] = "中雨", [65] = "大雨", [66] = "冻雨", [67] = "强冻雨",
+    [61] = "小雨", [63] = "中雨", [65] = "大雨", [66] = "冻雨", [67] = "强冻雨", [68] = "雨夹雪",
     [71] = "小雪", [73] = "中雪", [75] = "大雪", [77] = "米雪", [80] = "阵雨",
     [81] = "较强阵雨", [82] = "强阵雨", [85] = "阵雪", [86] = "强阵雪",
     [95] = "雷暴", [96] = "雷暴伴冰雹", [97] = "强雷暴", [99] = "雷暴伴强冰雹",
@@ -48,7 +49,7 @@ local function scene(code)
     if code == 3 then return "overcast" end
     if code <= 48 then return "fog" end
     if code >= 95 then return "storm" end
-    if code >= 85 or code >= 71 and code <= 77 then return "snow" end
+    if code == 38 or code >= 85 or code >= 71 and code <= 77 then return "snow" end
     return "rain"
 end
 
@@ -224,9 +225,10 @@ end
 
 local function clock(value)
     if type(value) ~= "string" then return end
-    -- 两个源均给出城市当地时间，带时区偏移的读数也不转换为设备时间。
+    -- 各源均给出城市当地时间，带时区偏移和秒的读数也不转换为设备时间。
     local stamp = value:gsub("[+-][01]%d:[0-5]%d$", "")
-    return hhmm(stamp:match("^%d%d%d%d%-%d%d%-%d%dT(.+)$"))
+    local time = stamp:match("^%d%d%d%d%-%d%d%-%d%dT(.+)$")
+    return time and hhmm(time:sub(1, 5))
 end
 
 -- 接口已按城市时区给出日期，不能用设备时区推算明天。
@@ -368,6 +370,177 @@ local function decode_stoeaves(realtime, hourly, daily)
     return s
 end
 
+-- 小米天气（weatherapi.market.xiaomi.com/wtr-v3）只服务中国大陆的地点。天气代码与中国天气网一致。
+local xiaomi_codes = {
+    [0] = 0, [1] = 2, [2] = 3, [3] = 80, [4] = 95, [5] = 96, [6] = 68,
+    [7] = 61, [8] = 63, [9] = 65, [10] = 65, [11] = 65, [12] = 65, [13] = 85, [14] = 71,
+    [15] = 73, [16] = 75, [17] = 38, [18] = 45, [19] = 66, [20] = 9, [21] = 63, [22] = 65,
+    [23] = 65, [24] = 65, [25] = 65, [26] = 73, [27] = 75, [28] = 38, [29] = 6, [30] = 7,
+    [31] = 34, [32] = 47, [49] = 47, [53] = 5, [54] = 5, [55] = 5, [56] = 5, [57] = 47, [58] = 47,
+    [301] = 61, [302] = 71,
+}
+
+local function xiaomi_number(value)
+    if type(value) == "number" then
+        return value == value and value ~= math.huge and value ~= -math.huge and value or nil
+    end
+    if type(value) ~= "string" then return end
+    local text = value:match("^%s*(.-)%s*$")
+    if text == "" or text:find("%s") then return end
+    local parsed = tonumber(text)
+    return parsed and parsed == parsed and parsed ~= math.huge and parsed ~= -math.huge and parsed or nil
+end
+
+local function xiaomi_values(parent, name)
+    local box = type(parent) == "table" and parent[name] or nil
+    local values = type(box) == "table" and box.value or nil
+    return type(values) == "table" and values or {}
+end
+
+local function xiaomi_code(value)
+    if type(value) == "number" then value = tostring(value) end
+    if type(value) ~= "string" then return end
+    local text = value:match("^%s*(.-)%s*$")
+    if text == "" then return end
+    local first = text:sub(1, 1)
+    if first == "d" or first == "n" then text = text:sub(2) end
+    local code = tonumber(text)
+    return code and xiaomi_codes[code] or nil
+end
+
+local function xiaomi_percent(value)
+    local n = xiaomi_number(value)
+    if n and n >= 0 and n <= 100 then return math.floor(n + 0.5) end
+end
+
+local function date_only(value)
+    return type(value) == "string" and value:match("^(%d%d%d%d%-%d%d%-%d%d)") or nil
+end
+
+local function add_days(date, offset)
+    local y, m, d = date:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+    if not y then return end
+    return os.date("%Y-%m-%d", os.time {
+        year = tonumber(y), month = tonumber(m), day = tonumber(d) + offset, hour = 12,
+    })
+end
+
+local function day_part(at, sunrise, sunset)
+    if type(at) ~= "string" then return true end
+    if sunrise and sunset and sunrise < sunset then return at >= sunrise and at < sunset end
+    local hour = tonumber(at:sub(1, 2))
+    return hour ~= nil and hour >= 6 and hour < 18 or false
+end
+
+local function xiaomi_hours(source, full, sunrise, sunset)
+    local box = type(source) == "table" and source.temperature or nil
+    if type(box) ~= "table" then return {} end
+    local start = clock(box.pubTime)
+    local temps = xiaomi_values(source, "temperature")
+    if not start or #temps == 0 then return {} end
+    local weathers = xiaomi_values(source, "weather")
+    local chances = full and xiaomi_values(source, "precipitationProbability") or {}
+    local winds = full and xiaomi_values(source, "wind") or {}
+    local start_hour, start_minute = tonumber(start:sub(1, 2)), tonumber(start:sub(4, 5))
+    if not start_hour or not start_minute then return {} end
+    local rows = {}
+    for i = 1, math.min(#temps, 6) do
+        local wind = type(winds[i]) == "table" and winds[i] or nil
+        local at = wind and clock(wind.datetime)
+            or ("%02d:%02d"):format((start_hour + i - 1) % 24, start_minute)
+        local code = xiaomi_code(weathers[i])
+        rows[#rows + 1] = {
+            at = at, chance = xiaomi_percent(chances[i]),
+            temperature = degrees(xiaomi_number(temps[i])) or "—", kind = scene(code),
+            day = day_part(at, sunrise, sunset),
+        }
+    end
+    return rows
+end
+
+local function decode_xiaomi(all, hourly)
+    if type(all) ~= "table" then return end
+    local c = type(all.current) == "table" and all.current or {}
+    local function value(name)
+        local box = c[name]
+        return type(box) == "table" and xiaomi_number(box.value) or nil
+    end
+    local at = clock(c.pubTime)
+    local temp = value("temperature")
+    local temperature = at and temp and degrees(temp)
+    if not temperature then return end
+    local daily = type(all.forecastDaily) == "table" and all.forecastDaily or {}
+    local start_date = date_only(c.pubTime) or date_only(daily.pubTime)
+    if not start_date then return end
+    local d_temps = xiaomi_values(daily, "temperature")
+    local d_weather = xiaomi_values(daily, "weather")
+    local d_sun = xiaomi_values(daily, "sunRiseSet")
+    local d_rain = xiaomi_values(daily, "precipitationProbability")
+    local count = math.max(#d_temps, #d_weather, #d_sun)
+    local function sun_of(i)
+        local row = type(d_sun[i]) == "table" and d_sun[i] or {}
+        return clock(row.from), clock(row.to)
+    end
+    local function date_of(i)
+        local row = type(d_sun[i]) == "table" and d_sun[i] or {}
+        return date_only(row.from) or add_days(start_date, i - 1)
+    end
+    local sunrise, sunset, low, high
+    for i = 1, count do
+        if date_of(i) == start_date then
+            local row = type(d_temps[i]) == "table" and d_temps[i] or {}
+            sunrise, sunset = sun_of(i)
+            high, low = xiaomi_number(row.from), xiaomi_number(row.to)
+            break
+        end
+    end
+    if not sunrise and count >= 1 then
+        local row = type(d_temps[1]) == "table" and d_temps[1] or {}
+        sunrise, sunset = sun_of(1)
+        high, low = xiaomi_number(row.from), xiaomi_number(row.to)
+    end
+    local wind = type(c.wind) == "table" and c.wind or {}
+    local direction = type(wind.direction) == "table" and xiaomi_number(wind.direction.value) or nil
+    local kmh = type(wind.speed) == "table" and xiaomi_number(wind.speed.value) or nil
+    local speed = number(kmh and kmh / 3.6, 0, 200)
+    local code = xiaomi_code(c.weather)
+    local raw = type(c.weather) == "string" and c.weather:match("^%s*([dn])") or nil
+    local day
+    if raw then day = raw == "d" else day = day_part(at, sunrise, sunset) end
+    local humidity = number(value("humidity"), 0, 100)
+    local pressure = number(value("pressure"), 0, 1200)
+    local visibility = number(value("visibility"), 0, 1000)
+    local uv = number(xiaomi_number(c.uvIndex), 0, 100)
+    local s = {
+        at = at, day = day, kind = scene(code),
+        weather = conditions[code] or "天气未知", temperature = temperature,
+        feels = degrees(value("feelsLike")) or "—",
+        sunrise = sunrise, sunset = sunset, uv = uv, uv_label = "今日紫外线",
+        wind = kmh == 0 and "静风" or direction and winds[math.floor(direction / 45 + 0.5) % 8 + 1],
+        speed = speed, extra = "气压", extra_value = pressure and ("%.0f hPa"):format(pressure),
+        humidity = humidity, visibility = visibility,
+    }
+    set_range(s, temp, low, high)
+    local hours = xiaomi_hours(hourly, true, sunrise, sunset)
+    if #hours == 0 then hours = xiaomi_hours(all.forecastHourly, false, sunrise, sunset) end
+    if #hours > 0 then s.hours = hours end
+    local days = {}
+    for i = 1, count do
+        local when = future_date(date_of(i), start_date)
+        if when and #days < 6 then
+            local t = type(d_temps[i]) == "table" and d_temps[i] or {}
+            local w = type(d_weather[i]) == "table" and d_weather[i] or {}
+            days[#days + 1] = {
+                at = when, low = degrees(xiaomi_number(t.to)) or "—",
+                high = degrees(xiaomi_number(t.from)) or "—",
+                kind = scene(xiaomi_code(w.from)), day = true, chance = xiaomi_percent(d_rain[i]),
+            }
+        end
+    end
+    if #days > 0 then s.days = days end
+    return s
+end
+
 local function location(place)
     return place and ("%.5f,%.5f"):format(place.latitude, place.longitude)
 end
@@ -402,22 +575,28 @@ local function chart(d, daily)
     local series = d[daily and "days" or "hours"]
     if not series then return ui.text((daily and "逐日" or "逐时") .. "预报暂不可用，请刷新") end
     local cols = { frame = { w = "fill" }, padding = { x = 10 } }
+    local has_amount = series.amount_label ~= nil
     local function column(at, sky, first, second, last)
         local header = #cols == 0
-        cols[#cols + 1] = ui.vstack { spacing = 5, shrink = not header, frame = { w = header and 60 or "fill" },
-            caption(at), sky, metric(first, daily and sky_blue or color.primary),
-            metric(second, daily and gold or sky_blue), caption(last) }
+        local children = { caption(at), sky, metric(first, daily and sky_blue or color.primary),
+            metric(second, daily and gold or sky_blue) }
+        if last then children[#children + 1] = caption(last) end
+        children.spacing = 5
+        children.shrink = not header
+        children.frame = { w = header and 60 or "fill" }
+        cols[#cols + 1] = ui.vstack(children)
     end
     local weather = ui.text("天气", { style = "caption", color = ice, frame = { h = 22 } })
-    if daily then column("当地日期", weather, "最低气温", "最高气温", series.amount_label or "降水概率")
-    else column("当地时间", weather, "气温", "降水概率", series.amount_label) end
+    -- 小米天气没有逐时降水量，逐时表只保留四列；逐日末列改用降水概率。
+    if daily then column("当地日期", weather, "最低气温", "最高气温", has_amount and series.amount_label or "降水概率")
+    else column("当地时间", weather, "气温", "降水概率", has_amount and series.amount_label or nil) end
     for i, item in ipairs(series) do
         local sky = item.kind ~= "unknown" and icon(item.kind, item.day, 22, (daily and "day:" or "hour:") .. i)
             or ui.text("—", { frame = { h = 22 } })
         local chance = item.chance and ("%.0f%%"):format(item.chance) or "—"
         local amount = item.amount and ("%.1f"):format(item.amount) or "—"
-        if daily then column(item.at, sky, item.low, item.high, series.amount_label and amount or chance)
-        else column(item.at, sky, item.temperature, chance, amount) end
+        if daily then column(item.at, sky, item.low, item.high, has_amount and amount or chance)
+        else column(item.at, sky, item.temperature, chance, has_amount and amount or nil) end
     end
     return ui.hstack(cols)
 end
@@ -625,7 +804,106 @@ local forecast = "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude
     .. "&daily=temperature_2m_max,temperature_2m_min,sunrise,sunset,weather_code,precipitation_probability_max"
     .. "&timezone=auto&wind_speed_unit=ms&forecast_hours=7&forecast_days=7"
 
--- 数据源只定义署名、请求和解码。各响应按声明顺序传给解码器，失败的位置保留 nil。
+-- 数据源定义署名、请求和解码。主源失败时按顺序自动改试其他源，实际给出数据的源写在 result.source。
+local function batch_fetch(source, place, done)
+    local urls = source.requests(place)
+    local remaining, replies, cancels, reason = #urls, {}, {}
+    for i, url in ipairs(urls) do
+        cancels[i] = request(url, function(data, status)
+            if status == 429 then reason = "请求受限，请稍后重试" end
+            replies[i], remaining = data, remaining - 1
+            if remaining == 0 then
+                done(source.decode(unpack(replies, 1, #urls)), reason)
+            end
+        end)
+    end
+    -- 启动失败会同步回调，不能留下假的在途请求，也不能因中间空位漏取消。
+    if remaining > 0 then
+        return function() for _, cancel in pairs(cancels) do cancel() end end
+    end
+end
+
+local xiaomi_host = "https://weatherapi.market.xiaomi.com/wtr-v3/"
+local xiaomi_fixed = "appKey=weather20151024&sign=zUFJoAR2ZVrDy1vF3D07&isGlobal=false&locale=zh_cn"
+
+local function xiaomi_fetch(place, done)
+    local stopped, cancels = false, {}
+    local function stop()
+        stopped = true
+        for i = #cancels, 1, -1 do
+            local cancel = cancels[i]
+            cancels[i] = nil
+            if cancel then cancel() end
+        end
+    end
+    local function fail(reason)
+        if stopped then return end
+        stop()
+        done(nil, reason)
+    end
+    local function drop(handle)
+        for i = #cancels, 1, -1 do
+            if cancels[i] == handle then table.remove(cancels, i) end
+        end
+    end
+    local function geo_url()
+        return xiaomi_host .. "location/city/geo?latitude=" .. ("%.4f"):format(place.latitude)
+            .. "&longitude=" .. ("%.4f"):format(place.longitude) .. "&locale=zh_cn"
+    end
+    local function key_of(data)
+        if type(data) ~= "table" then return end
+        for _, item in ipairs(data) do
+            if type(item) == "table" then
+                local key = item.locationKey
+                if type(key) ~= "string" then key = item.key end
+                if type(key) == "string" and key:match("^weathercn:") then return key end
+            end
+        end
+    end
+    local geo
+    geo = request(geo_url(), function(data, status)
+        drop(geo)
+        if stopped then return end
+        local key = key_of(data)
+        if not key then
+            if status == 429 then return fail("请求受限，请稍后重试") end
+            return fail()
+        end
+        local location = ("latitude=%.4f&longitude=%.4f&locationKey=%s"):format(place.latitude, place.longitude, key)
+        local replies, remaining, reason = {}, 2, nil
+        local function finish()
+            if stopped or remaining > 0 then return end
+            if not replies.all then return fail(reason) end
+            local result = decode_xiaomi(replies.all, replies.hourly)
+            if not result then return fail(reason) end
+            stopped = true
+            cancels = {}
+            done(result)
+        end
+        local function issue(name, url)
+            local cancel
+            cancel = request(url, function(data, status)
+                drop(cancel)
+                if stopped then return end
+                remaining = remaining - 1
+                if name == "all" then
+                    if data then replies.all = data
+                    elseif status == 429 then reason = "请求受限，请稍后重试" end
+                elseif data then
+                    replies.hourly = data
+                end
+                finish()
+            end)
+            if not stopped and cancel then cancels[#cancels + 1] = cancel end
+        end
+        issue("all", xiaomi_host .. "weather/all?" .. location .. "&days=15&" .. xiaomi_fixed)
+        if stopped then return end
+        issue("hourly", xiaomi_host .. "weather/forecast/hourly?" .. location .. "&" .. xiaomi_fixed)
+    end)
+    if not stopped and geo then cancels[#cancels + 1] = geo end
+    return stop
+end
+
 local providers = {
     open_meteo = {
         name = "Open-Meteo", url = "https://open-meteo.com/", decode = decode_meteo,
@@ -640,7 +918,15 @@ local providers = {
             return { url("realtime"), url("24h"), url("7d") }
         end,
     },
+    xiaomi = {
+        name = "小米天气", url = "https://weather.mi.com/", fetch = xiaomi_fetch,
+    },
 }
+for id, source in pairs(providers) do
+    if not source.fetch then
+        source.fetch = function(place, done) return batch_fetch(source, place, done) end
+    end
+end
 
 local function selected(settings)
     return providers[settings.provider] or providers.stoeaves
@@ -648,22 +934,49 @@ end
 
 local provider = selected(island.settings)
 local function fetch(place, done)
-    local urls = provider.requests(place)
-    local remaining, replies, cancels, reason = #urls, {}, {}
-    for i, url in ipairs(urls) do
-        cancels[i] = request(url, function(data, status)
-            if status == 429 then reason = "请求受限，请稍后重试" end
-            replies[i], remaining = data, remaining - 1
-            if remaining == 0 then
-                local result = provider.decode(unpack(replies, 1, #urls))
-                if result then result.source = provider end
+    local order = { provider }
+    for _, id in ipairs { "xiaomi", "stoeaves", "open_meteo" } do
+        if providers[id] ~= provider then order[#order + 1] = providers[id] end
+    end
+    local index, cancelled, active, last_reason = 1, false, nil, nil
+    local start
+    start = function()
+        if cancelled then return end
+        local source = order[index]
+        if not source then
+            cancelled = true
+            done(nil, last_reason)
+            return
+        end
+        local settled = false
+        local handle = source.fetch(place, function(result, reason)
+            if cancelled or settled then return end
+            settled = true
+            active = nil
+            if result then
+                cancelled = true
+                result.source = source
                 done(result, reason)
+            else
+                if reason then last_reason = reason end
+                index = index + 1
+                start()
             end
         end)
+        if settled then
+            if handle then handle() end
+        elseif not cancelled then
+            active = handle
+        end
     end
-    -- 启动失败会同步回调，不能留下假的在途请求，也不能因中间空位漏取消。
-    if remaining > 0 then
-        return function() for _, cancel in pairs(cancels) do cancel() end end
+    start()
+    if cancelled then return end
+    return function()
+        if cancelled then return end
+        cancelled = true
+        local handle = active
+        active = nil
+        if handle then handle() end
     end
 end
 
@@ -928,8 +1241,6 @@ local function mount(ctx)
         },
         view = function()
             local list, indices, by_id, located = cities(ctx.settings.cities)
-            local source = selected(ctx.settings)
-            local meteo = source == providers.open_meteo
             -- 输入在失焦时才提交，定位期间先提供切换入口，避免结果覆盖编辑中的文字。
             local rows = {
                 prefs.row { visible = fix ~= nil, title = reverse and "正在识别城市…" or "正在获取电脑位置…", icon = "Location",
@@ -957,13 +1268,14 @@ local function mount(ctx)
                     actions = { prefs.action { label = fix and "取消定位" or located and "重新定位" or "使用电脑定位",
                         icon = fix and "Dismiss" or "Location", on_click = fix and "cancel" or "locate" } },
                     description = "拖动排序，启动时显示第一项。电脑定位时将大致坐标发给 BigDataCloud 查询城市名，不随设备移动而更新。" },
-                prefs.section { title = "数据来源", description = "天气查询只向所选天气源发送当前城市的中心坐标或大致位置。天气值已取整或换算。搜索只把输入的地名发给 Photon。", children = {
+                prefs.section { title = "数据来源", description = "天气查询先向所选数据源发送当前城市的中心坐标或大致位置；所选源获取失败时按顺序自动改试其他可用源。天气值已取整或换算。搜索只把输入的地名发给 Photon。", children = {
                     prefs.setting { key = "provider" },
-                    prefs.link { label = "天气数据 · " .. source.name, url = source.url },
+                    prefs.link { label = "天气数据 · StoneLeaves · 和风天气", url = providers.stoeaves.url },
+                    prefs.link { label = "天气数据 · 小米天气（中国大陆）", url = providers.xiaomi.url },
+                    prefs.link { label = "Open-Meteo 天气数据 · CC BY 4.0", url = "https://creativecommons.org/licenses/by/4.0/" },
+                    prefs.link { label = "Open-Meteo 使用条款与隐私（仅限非商业使用）", url = "https://open-meteo.com/en/terms" },
                     prefs.link { label = "定位城市名 · BigDataCloud", url = "https://www.bigdatacloud.com/free-api/free-reverse-geocode-to-city-api" },
                     prefs.link { label = "地名数据 · © OpenStreetMap 贡献者 · ODbL", url = "https://www.openstreetmap.org/copyright" },
-                    prefs.link { label = "Open-Meteo 天气数据 · CC BY 4.0", url = "https://creativecommons.org/licenses/by/4.0/", visible = meteo },
-                    prefs.link { label = "Open-Meteo 使用条款与隐私（仅限非商业使用）", url = "https://open-meteo.com/en/terms", visible = meteo },
                 } },
             } }} }
         end,

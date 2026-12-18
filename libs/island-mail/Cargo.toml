@@ -8,6 +8,7 @@ rust-version.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
+base64 = "0.22"
 imap = { version = "=3.0.0-alpha.15", default-features = false }
 mail-parser = { version = "1", features = ["full_encoding"] }
 regex = "1"

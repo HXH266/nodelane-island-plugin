@@ -1,9 +1,9 @@
 --[[
 ==IslandPlugin==
 @id          devices
-@name        设备电量
+@name        显示与设备
 @description 显示蓝牙与 2.4G 无线鼠标、键盘、耳机等设备电量，并提示蓝牙与音频外设连接、断开
-@version     0.3.3
+@version     0.3.7
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -15,12 +15,6 @@
 type = "color"
 label = "设备强调色"
 default = "#0A84FF"
-
-[show_battery]
-type = "toggle"
-label = "显示设备电量"
-description = "在灵动岛上显示已连接无线设备的电量面板。"
-default = true
 
 [show_numbers]
 type = "toggle"
@@ -250,6 +244,14 @@ local function active_items(list)
   return out
 end
 
+local function circle(key, symbol, label, click, loading)
+  return ui.button(ui.symbol(symbol, { size = 16 }), click, {
+    key = key, accessible_name = label, frame = { w = 36, h = 36 }, shrink = false, loading = loading,
+  })
+end
+
+local refresh_devices
+
 local function battery_views(state)
   local active = state.devices
   if #active == 0 then
@@ -277,13 +279,27 @@ local function battery_views(state)
       color = color.secondary })
   end
   local compact = { leading = ui.hstack(row) }
+  -- 侧边竖排宽 22 DIP、内容至多 128 DIP：列出所有设备，而不是只画第一台。
+  -- 带百分比时每台占 40 DIP（三台正好 128）；超过三台时省略百分比但保留全部图标（最多五台，多于五台用 +N 收口）。
+  local vertical = { spacing = 4, align = "center" }
+  local numbers = cfg.show_numbers and #active <= 3
+  local shown = numbers and math.min(#active, 3) or math.min(#active, #active > 5 and 4 or 5)
+  for i = 1, shown do
+    local item = active[i]
+    local tone = battery_tone(item.battery)
+    vertical[#vertical + 1] = battery_ring(item.battery, tone, 22, 3, "vertical:ring:" .. item.id,
+      device_icon(item.kind, 14, accent, "vertical:icon:" .. item.id))
+    if numbers then
+      vertical[#vertical + 1] = ui.text(item.battery .. "%", { key = "vertical:battery:" .. item.id,
+        style = "caption", color = tone, transition = "numeric" })
+    end
+  end
+  if #active > shown then
+    vertical[#vertical + 1] = ui.text("+" .. (#active - shown), { key = "vertical:more",
+      style = "caption", color = color.secondary })
+  end
+  compact.vertical = ui.vstack(vertical)
   local first_tone = battery_tone(first.battery)
-  compact.vertical = ui.vstack { spacing = 4, align = "center",
-    battery_ring(first.battery, first_tone, 22, 3, "vertical:ring",
-      device_icon(first.kind, 14, accent, "vertical:icon")),
-    cfg.show_numbers and ui.text(first.battery .. "%", { key = "vertical:battery", style = "caption",
-      color = first_tone, transition = "numeric" }) or nil,
-  }
   local minimal = battery_ring(first.battery, first_tone, 22, 3, "minimal",
     device_icon(first.kind, 14, accent, "minimal:icon"))
   local rows = { spacing = 6, align = "start", frame = { w = "fill" } }
@@ -320,13 +336,13 @@ local function battery_views(state)
       leading = p.badge("Battery", accent, "badge"),
       center = p.titles("设备电量",
         (#active == 1 and "1 台设备已连接" or ("共 " .. #active .. " 台设备已连接"))),
-      trailing = ui.hstack { spacing = 6,
-        battery_ring(first.battery, first_tone, 22, 3, "summary:ring", nil),
-        ui.zstack { align = "end", frame = { w = 38 },
-          ui.text(first.battery .. "%", { key = "summary:battery", style = "metric", color = first_tone,
-            transition = "numeric" }),
-        },
+      trailing = ui.hstack { spacing = 6, frame = { w = "fit" },
+        circle("refresh", "Refresh", "刷新设备电量", function()
+          if refresh_devices then refresh_devices() end
+        end, state.refreshing == true),
+        circle("settings", "Settings", "设备设置", island.open_settings),
       },
+      -- 表头只说明连接数量，不再重复最低设备的电量环和百分比。
       bottom = ui.vstack(rows),
     },
   }
@@ -342,7 +358,7 @@ local function sample_items()
 end
 
 local known, pending, alerts = {}, {}, {}
-local battery_act, page, save_failed
+local battery_act, page, save_failed, refreshing, refresh_timeout = nil, nil, nil, false, nil
 local last_rows, last_items
 local low_state, low_alerts = {}, {}
 local have_baseline = false
@@ -419,11 +435,11 @@ local function sync_battery(rows, force, quiet)
   if not changed and not force then return end
   update_low_alerts(list, quiet)
   local active = active_items(list)
-  if not cfg.show_battery or #active == 0 then
+  if #active == 0 then
     if battery_act then battery_act:finish(); battery_act = nil end
     return
   end
-  local state = { devices = active }
+  local state = { devices = active, refreshing = refreshing }
   if battery_act then
     battery_act:set(state)
   else
@@ -470,6 +486,26 @@ local function snapshot(settling_id, cached)
   return rows
 end
 
+refresh_devices = function()
+  if refreshing then return end
+  refreshing = true
+  if refresh_timeout then refresh_timeout:cancel() end
+  refresh_timeout = island.after(8000, function()
+    refresh_timeout = nil
+    if not refreshing then return end
+    refreshing = false
+    if last_rows then sync_battery(last_rows, true, true) end
+  end)
+  local rows = snapshot()
+  if rows then
+    sync_battery(rows, true, true)
+  else
+    refreshing = false
+    if refresh_timeout then refresh_timeout:cancel(); refresh_timeout = nil end
+    if last_rows then sync_battery(last_rows, true, true) end
+  end
+end
+
 local function settle(event)
   local id = event.id
   pending[id] = nil
@@ -509,7 +545,11 @@ end
 
 -- 回执只读取已完成的快照，不触发下一轮查询。
 island.on("island.devices.battery", function()
-  snapshot(nil, true)
+  local was_refreshing = refreshing
+  refreshing = false
+  if refresh_timeout then refresh_timeout:cancel(); refresh_timeout = nil end
+  local rows = snapshot(nil, true)
+  if was_refreshing and rows then sync_battery(rows, true, true) end
 end)
 snapshot()
 local subscription = island.on("island.devices", function()
@@ -605,7 +645,7 @@ end
 island.preferences { mount = forms.page { tabs = { {
   id = "devices", title = "显示与设备", children = {
     device_section,
-    prefs.settings_section { title = "电量显示", keys = { "show_battery", "show_numbers" } },
+    prefs.settings_section { title = "电量显示", keys = { "show_numbers" } },
     prefs.settings_section {
       title = "电量阈值与颜色",
       keys = { "warning", "critical", "battery_color", "warning_color", "critical_color" },
@@ -620,6 +660,7 @@ island.preferences { mount = forms.page { tabs = { {
 
 island.on("unload", function()
   battery_timer:cancel()
+  if refresh_timeout then refresh_timeout:cancel() end
   if watch then watch:cancel() end
   for _, timer in pairs(pending) do timer:cancel() end
   for id in pairs(low_alerts) do dismiss_low_alert(id) end

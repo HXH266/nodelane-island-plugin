@@ -1,13 +1,19 @@
-//! Windows 本机订阅读数。插件线程轮询 CLI 和按需启动的 Token 统计，卸载前回收。
+//! Windows 本机订阅读数。插件线程轮询 CLI、桌面端登录文件和按需启动的 Token 统计，卸载前回收。
 
 #[allow(dead_code, reason = "复用 Lua 5.1 绑定和宿主 ABI 校验")]
 #[path = "../../lua.rs"]
 mod lua;
 mod tokens;
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use aes::Aes128;
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use lua::{Function, Lua};
 use serde_json::Value;
+use sha2::{Digest, Sha512};
 use std::{
     env,
     ffi::{CStr, c_char, c_int, c_void},
@@ -34,14 +40,47 @@ const LIMIT: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
 const NO_WINDOW: u32 = 0x08000000;
 // app-server 使用按行分隔的 JSON，初始化成功后才发送读数请求。
-const INITIALIZE: &[u8] = br#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"island_quota","version":"0.3.4"}}}
-"#;
-const TRAE_INITIALIZE: &[u8] = br#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"island_quota","version":"0.3.4"},"capabilities":{"experimentalApi":true}}}
+const INITIALIZE: &[u8] = br#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"island_quota","version":"0.3.5"}}}
 "#;
 const READ_LIMITS: &[u8] = br#"{"method":"initialized"}
 {"id":2,"method":"account/rateLimits/read","params":null}
 "#;
 type Result<T> = std::result::Result<T, &'static str>;
+
+// Trae CN 桌面端的登录保存在用户数据目录的 globalStorage/storage.json。
+const TRAE_FOLDERS: [&str; 2] = ["Trae CN", "TRAE SOLO CN"];
+const TRAE_AUTH_KEY: &str = "iCubeAuthInfo://icube.cloudide";
+const TRAE_AUTH_PREFIX: &str = "iCubeAuthInfo://";
+const TRAE_AUTH_USERTAG: &str = "iCubeAuthInfo://usertag";
+const TRAE_DEVICE_PREFIX: &str = "iCubeAuthInfo://icube-dc:";
+// byteCrypto.js 的 AES-CBC 头、盐长度与 XOR 混淆表。
+const TRAE_AES_HEADER: [u8; 6] = [116, 99, 5, 16, 0, 0];
+const TRAE_AES_PRIVATE_HEADER: [u8; 6] = [18, 57, 32, 32, 2, 3];
+const TRAE_OPE: [u8; 64] = [
+    82, 9, 106, 213, 48, 54, 165, 56, 191, 64, 163, 158, 129, 243, 215, 251, 124, 227, 57, 130,
+    155, 47, 255, 135, 52, 142, 67, 68, 196, 222, 233, 203, 84, 123, 148, 50, 166, 194, 35, 61,
+    238, 76, 149, 11, 66, 250, 195, 78, 8, 46, 161, 102, 40, 217, 36, 178, 118, 91, 162, 73, 109,
+    139, 209, 37,
+];
+const TRAE_APE: [u8; 64] = [
+    31, 221, 168, 51, 136, 7, 199, 49, 177, 18, 16, 89, 39, 128, 236, 95, 96, 81, 127, 169, 25,
+    181, 74, 13, 45, 229, 122, 159, 147, 201, 156, 239, 160, 224, 59, 77, 174, 42, 245, 176, 200,
+    235, 187, 60, 131, 83, 153, 97, 23, 43, 4, 126, 186, 119, 214, 38, 225, 105, 20, 99, 85, 33,
+    12, 125,
+];
+const TRAE_RPE: [u8; 64] = [
+    191, 192, 216, 250, 122, 246, 220, 97, 31, 254, 98, 27, 8, 72, 71, 176, 135, 99, 96, 18, 127,
+    101, 203, 104, 211, 102, 191, 125, 37, 72, 150, 156, 51, 229, 121, 35, 17, 153, 141, 177, 110,
+    131, 150, 128, 172, 255, 254, 6, 18, 140, 55, 62, 236, 249, 135, 64, 135, 12, 117, 4, 89, 149,
+    168, 209,
+];
+const TRAE_NPE: [u8; 64] = [
+    246, 204, 26, 232, 232, 70, 129, 109, 223, 146, 169, 242, 23, 241, 105, 145, 50, 196, 165, 42,
+    254, 120, 3, 54, 244, 207, 209, 85, 53, 6, 138, 106, 175, 148, 31, 204, 186, 186, 165, 182, 87,
+    142, 49, 10, 39, 110, 26, 154, 86, 56, 173, 125, 18, 64, 198, 225, 99, 99, 83, 82, 191, 134,
+    76, 170,
+];
+type TraeCbcDecryptor = cbc::Decryptor<Aes128>;
 
 fn directory(key: &str) -> Option<PathBuf> {
     env::var_os(key)
@@ -199,6 +238,164 @@ extern "C-unwind" fn dsh_token(lua: Lua) -> c_int {
     lua.push_bytes(grant.as_bytes());
     lua.push_bytes(key.as_bytes());
     2
+}
+
+fn trae_auth_values(root: &Value) -> Vec<&str> {
+    let mut values = Vec::new();
+    if let Some(value) = root
+        .get(TRAE_AUTH_KEY)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        values.push(value);
+    }
+    if let Some(properties) = root.as_object() {
+        for (key, value) in properties {
+            if key == TRAE_AUTH_KEY
+                || !key.starts_with(TRAE_AUTH_PREFIX)
+                || key.len() == TRAE_AUTH_PREFIX.len()
+                || key == TRAE_AUTH_USERTAG
+                || key.starts_with(TRAE_DEVICE_PREFIX)
+            {
+                continue;
+            }
+            if let Some(value) = value.as_str().filter(|s| !s.is_empty()) {
+                values.push(value);
+            }
+        }
+    }
+    values
+}
+
+// Revert byteCrypto.js: SHA-512(salt)||(left^right) derives the AES-128-CBC key/IV and the
+// plaintext carries SHA-512(payload) before the sign-in JSON.
+fn trae_decrypt_auth(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.starts_with('{') {
+        return Some(value.to_owned());
+    }
+    let raw = STANDARD.decode(value).ok()?;
+    let (left, right): (&[u8; 64], &[u8; 64]) = if raw.get(..6) == Some(TRAE_AES_HEADER.as_slice())
+    {
+        (&TRAE_OPE, &TRAE_APE)
+    } else if raw.get(..6) == Some(TRAE_AES_PRIVATE_HEADER.as_slice()) {
+        (&TRAE_RPE, &TRAE_NPE)
+    } else {
+        return None;
+    };
+    if raw.len() < 6 + 32 + 16 || (raw.len() - 38) % 16 != 0 {
+        return None;
+    }
+    let mut material = [0u8; 128];
+    material[..64].copy_from_slice(&Sha512::digest(&raw[6..38]));
+    for i in 0..64 {
+        material[64 + i] = left[i] ^ right[i];
+    }
+    let derived = Sha512::digest(material);
+    let mut buf = raw[38..].to_vec();
+    let plain = TraeCbcDecryptor::new_from_slices(&derived[..16], &derived[16..32])
+        .ok()?
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .ok()?;
+    if plain.len() < 64 {
+        return None;
+    }
+    let (digest, payload) = plain.split_at(64);
+    let expected = Sha512::digest(payload);
+    if digest
+        .iter()
+        .zip(expected.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        != 0
+    {
+        return None;
+    }
+    String::from_utf8(payload.to_vec()).ok()
+}
+
+fn trae_sign_in(json: &str) -> Result<String> {
+    let root: Value = serde_json::from_str(json).map_err(|_| "invalid")?;
+    if !root.is_object() {
+        return Err("invalid");
+    }
+    let token = header_value(&root["token"]).map_err(|_| "invalid")?;
+    if root["account"]["scope"]
+        .as_str()
+        .is_some_and(|scope| scope.eq_ignore_ascii_case("saas"))
+    {
+        return Err("unsupported");
+    }
+    Ok(token.to_owned())
+}
+
+fn trae_read_storage(path: &Path) -> Result<String> {
+    let bytes = read_file(path)?;
+    let root: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid")?;
+    if !root.is_object() {
+        return Err("invalid");
+    }
+    let values = trae_auth_values(&root);
+    if values.is_empty() {
+        return Err("missing");
+    }
+    let mut invalid = false;
+    for value in values {
+        let sign_in = trae_decrypt_auth(value)
+            .ok_or("invalid")
+            .and_then(|json| trae_sign_in(&json));
+        match sign_in {
+            Ok(token) => return Ok(token),
+            Err("unsupported") => return Err("unsupported"),
+            Err(_) => invalid = true,
+        }
+    }
+    Err(if invalid { "invalid" } else { "missing" })
+}
+
+fn trae_read(roaming: &Path) -> Result<String> {
+    let mut files = Vec::with_capacity(TRAE_FOLDERS.len());
+    for folder in TRAE_FOLDERS {
+        let file = roaming
+            .join(folder)
+            .join("User")
+            .join("globalStorage")
+            .join("storage.json");
+        let modified = fs::metadata(&file)
+            .and_then(|meta| meta.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        files.push((modified, file));
+    }
+    files.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    let (mut invalid, mut unavailable) = (false, false);
+    for (_, file) in files {
+        match trae_read_storage(&file) {
+            Ok(token) => return Ok(token),
+            Err("unsupported") => return Err("unsupported"),
+            Err("invalid") => invalid = true,
+            Err("unavailable") => unavailable = true,
+            _ => {}
+        }
+    }
+    Err(if invalid {
+        "invalid"
+    } else if unavailable {
+        "unavailable"
+    } else {
+        "missing"
+    })
+}
+
+extern "C-unwind" fn trae_token(lua: Lua) -> c_int {
+    let root = match home("APPDATA", "AppData/Roaming") {
+        Some(root) => root,
+        None => return lua.failure("missing"),
+    };
+    let token = match trae_read(&root) {
+        Ok(token) => token,
+        Err(e) => return lua.failure(e),
+    };
+    lua.push_bytes(token.as_bytes());
+    1
 }
 
 // Internet Settings 支持按协议分开配置。额度请求全为 HTTPS，优先使用对应项。
@@ -465,11 +662,6 @@ fn executable(dir: &Path, name: &str) -> Option<PathBuf> {
     if exe.is_file() {
         return Some(exe);
     }
-    // TRAE CLI 2.0 的 Windows 安装器用 traecli.cmd 转发给同目录的 traex.exe。
-    if name == "traecli.exe" && dir.join("traecli.cmd").is_file() {
-        let binary = dir.join("traex.exe");
-        return binary.is_file().then_some(binary);
-    }
     // npm 全局安装仅在 PATH 暴露脚本。直接调用对应的 x64 程序，取消时不会遗留 Node 子进程。
     if name != "codex.exe" || !dir.join("codex.cmd").is_file() {
         return None;
@@ -501,7 +693,6 @@ impl Request {
         let (name, default) = match kind {
             "codex" => ("codex.exe", "Programs/OpenAI/Codex/bin"),
             "agy" => ("agy.exe", "agy/bin"),
-            "trae" => ("traecli.exe", "Programs/TraeCLI/bin"),
             _ => return Err("invalid"),
         };
         // 不通过 shell 或当前工作目录解析可执行文件，兼容安装后尚未更新的 PATH。
@@ -517,8 +708,6 @@ impl Request {
         }
         if kind == "codex" {
             cmd.arg("app-server").stdin(Stdio::piped());
-        } else if kind == "trae" {
-            cmd.args(["app-server", "--stdio"]).stdin(Stdio::piped());
         } else {
             cmd.args(["usage", "--json"]).stdin(Stdio::null());
         }
@@ -541,10 +730,7 @@ impl Request {
             consumed: 0,
         };
         if let Some(input) = &mut job.child.stdin {
-            // TRAE 由 CLI 自行处理登录；只申请读取额度所需的实验接口。
-            input
-                .write_all(if codex { INITIALIZE } else { TRAE_INITIALIZE })
-                .map_err(|_| "unavailable")?;
+            input.write_all(INITIALIZE).map_err(|_| "unavailable")?;
         }
         Ok(job)
     }
@@ -728,6 +914,7 @@ extern "C-unwind" fn luaopen_island_quota(lua: Lua) -> c_int {
         (c"codex_token", codex_token),
         (c"claude_token", claude_token),
         (c"dsh_token", dsh_token),
+        (c"trae_token", trae_token),
         (c"open_url", open_url),
         (c"system_proxy", system_proxy_lua),
         (c"page", page),
@@ -807,11 +994,60 @@ mod tests {
         fs::write(&exe, []).unwrap();
         assert_eq!(executable(&dir, "codex.exe"), Some(exe));
         assert_eq!(executable(&dir, "agy.exe"), None);
-        let trae = dir.join("traex.exe");
-        fs::write(&trae, []).unwrap();
-        assert_eq!(executable(&dir, "traecli.exe"), None);
+        fs::write(dir.join("traex.exe"), []).unwrap();
         fs::write(dir.join("traecli.cmd"), "exit 1").unwrap();
-        assert_eq!(executable(&dir, "traecli.exe"), Some(trae));
+        assert_eq!(executable(&dir, "traecli.exe"), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn trae_cn_decrypts_desktop_login_and_rejects_invalid_or_enterprise_auth() {
+        const AUTH: &str = "dGMFEAAAAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyBXHuR73dJlBTz9iWhRJ+6I6zvPgGXnkcOcv2GBJwj0Eg5KpDh/dXDARg3EofCGXHR7hxyLRhJB9ifSxOvZY0EIHyzY+zN1ELUENyyEwd5orBivVSZtHOT/EC8+pbJukbURLGxCoMhQsd897Ay9UsarZx14OoXEuDYOIYBFeGVr1T3v82n4ZndQssEI34BUu5Un3zHUuMJ7Sfi1NfrzcZIWwrdAx39W+JArzjI3jPdQCdkRIny/P6utPam5rmgTamyC6PtwHaQRHuo8BRRjz1BaPd2j1ydUPsZovfvhM6uvjg==";
+        const PRIVATE: &str = "EjkgIAIDISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0DFFk4rqWrLvxLEszxoQ7wimmvlsedlaQJHWVR04jYo1vmTZ00TGTJNfwfv57qM3VventzKQGdI0UEl88EzEcdVgagd5RbnLT4QYMSr5D4qcXiqy2lqwsk4SMV9/oHHvehHEU250auIMAo2Rn9IlCNTvrhcWnqiG7w26dZnYvRWAJyXNm6jBexWcJn5iMJMwWDzZqyZrOAz/M9py+SZcOY+w4YxRUp3ewMifVrJVGLrwwVACEUZkzlp0gizidipm9jUwIanBMASK0ppCxFnFYp35sXoufcx0TNPI3SkjIzX7g==";
+        const SAAS: &str = "dGMFEAAAAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyDRKGRtoUGB5PIxhNf2nJJHvhHom29W8NOZE60HPmOUu1UjrFYlXSZTr/ncniv+o1Qdkb853on/hVHZvM/upgR8cQ6luPYIs0T90p1t/jIbUQXtmorrlLtjJGchR1ZxcrmOwXDlyOGw8vKKnphDFl3KnlwSQiNsX/4tlIECVMeYzTk7GyGlasGLWczGoUbedmyzGFYD/uVFQYxw886O9v1R00VgdZyWwDoo+yLFZ4NMuDRufEIX4eBIbKAJrK4O98qP5xRtAR3AY4a1teq4/2F8";
+        let json = r#"{"token":"jwt-cn-test","expiredAt":"2026-12-05T09:29:13Z","host":"https://api.trae.cn","userId":"u-cn","account":{"scope":"marscode","storeRegion":"CN"}}"#;
+        assert_eq!(trae_decrypt_auth(AUTH).as_deref(), Some(json));
+        assert_eq!(trae_decrypt_auth(PRIVATE).as_deref(), Some(json));
+        assert_eq!(trae_sign_in(json), Ok("jwt-cn-test".to_owned()));
+        assert_eq!(trae_decrypt_auth(json).as_deref(), Some(json));
+        let mut tampered = STANDARD.decode(AUTH).unwrap();
+        *tampered.last_mut().unwrap() ^= 0x55;
+        assert_eq!(trae_decrypt_auth(&STANDARD.encode(tampered)), None);
+        assert_eq!(trae_decrypt_auth("not-base64"), None);
+        let saas = trae_decrypt_auth(SAAS).unwrap();
+        assert_eq!(trae_sign_in(&saas), Err("unsupported"));
+
+        let storage = serde_json::json!({
+            "iCubeAuthInfo://usertag": AUTH,
+            "iCubeAuthInfo://icube-dc:device": AUTH,
+            "iCubeAuthInfo://another.provider": SAAS,
+            "iCubeAuthInfo://icube.cloudide": PRIVATE
+        });
+        let values = trae_auth_values(&storage);
+        assert_eq!(values, vec![PRIVATE, SAAS]);
+    }
+
+    #[test]
+    fn trae_cn_falls_back_to_valid_solo_profile_and_reports_invalid_files() {
+        let dir = env::temp_dir().join(format!("Island trae CN {}", std::process::id()));
+        let cn = dir.join("Trae CN/User/globalStorage");
+        let solo = dir.join("TRAE SOLO CN/User/globalStorage");
+        fs::create_dir_all(&cn).unwrap();
+        fs::create_dir_all(&solo).unwrap();
+        let auth = "dGMFEAAAAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyBXHuR73dJlBTz9iWhRJ+6I6zvPgGXnkcOcv2GBJwj0Eg5KpDh/dXDARg3EofCGXHR7hxyLRhJB9ifSxOvZY0EIHyzY+zN1ELUENyyEwd5orBivVSZtHOT/EC8+pbJukbURLGxCoMhQsd897Ay9UsarZx14OoXEuDYOIYBFeGVr1T3v82n4ZndQssEI34BUu5Un3zHUuMJ7Sfi1NfrzcZIWwrdAx39W+JArzjI3jPdQCdkRIny/P6utPam5rmgTamyC6PtwHaQRHuo8BRRjz1BaPd2j1ydUPsZovfvhM6uvjg==";
+        let cn_file = cn.join("storage.json");
+        let solo_file = solo.join("storage.json");
+        assert_eq!(trae_read(&dir), Err("missing"));
+        fs::write(&cn_file, "{}").unwrap();
+        fs::write(
+            &solo_file,
+            serde_json::json!({"iCubeAuthInfo://icube.cloudide": auth}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(trae_read(&dir), Ok("jwt-cn-test".to_owned()));
+        fs::write(&solo_file, "{}").unwrap();
+        fs::write(&cn_file, "{").unwrap();
+        assert_eq!(trae_read(&dir), Err("invalid"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -878,38 +1114,29 @@ mod tests {
         }
     }
 
-    fn app_server_fixture(trae: bool) {
+    fn app_server_fixture() {
         let mut lines = io::stdin().lines();
         for method in ["initialize", "initialized", "account/rateLimits/read"] {
             let msg: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
             assert_eq!(msg["method"], method);
             if method == "initialize" {
-                assert_eq!(
-                    msg["params"]["capabilities"]["experimentalApi"] == true,
-                    trae
-                );
+                assert!(msg["params"]["capabilities"].is_null());
                 println!("\n{}", serde_json::json!({"id":2,"result":{"early":true}}));
                 println!("\n{}", serde_json::json!({"id":1,"result":{}}));
             }
         }
         println!("{}", serde_json::json!({"id":2,"method":"account/updated"}));
-        let mut result = serde_json::json!({"rateLimits":{}});
-        if trae {
-            result["accountId"] = "fixture".into();
-        }
-        println!("{}", serde_json::json!({"id":2,"result":result}));
+        println!("{}", serde_json::json!({"id":2,"result":{"rateLimits":{}}}));
         // 模拟收到结果后仍在等待下一条命令的常驻服务。
         let _ = lines.next();
     }
 
     #[test]
     fn poll_filters_notifications_and_reaps_the_server() {
-        if let Ok(kind) = env::var("ISLAND_QUOTA_FIXTURE") {
-            return app_server_fixture(kind == "trae");
+        if env::var_os("ISLAND_QUOTA_FIXTURE").is_some() {
+            return app_server_fixture();
         }
-        for kind in ["codex", "trae"] {
-            check_app_server(kind);
-        }
+        check_app_server("codex");
     }
 
     fn check_app_server(kind: &str) {
