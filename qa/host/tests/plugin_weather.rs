@@ -64,9 +64,18 @@ const DAILY: &str = r#"7d {"code":200,"data":[
     {"fxDate":"2027-01-04","iconDay":"999"},{"fxDate":"2027-01-05","iconDay":"501"},
     {"fxDate":"2027-01-06","tempMin":"-6","tempMax":"9","iconDay":"400","precip":"0.1"}]}"#;
 
+const XIAOMI_GEO: &str = r#"xgeo [{"affiliation":"浙江, 中国","key":"weathercn:101210106","latitude":"30.2937","longitude":"120.1614","locationKey":"weathercn:101210106","name":"杭州","status":0}]"#;
+const XIAOMI_ALL: &str = r#"xall {"current":{"pubTime":"2026-12-31T08:30:00+08:00","temperature":{"unit":"℃","value":"12.6"},"feelsLike":{"unit":"℃","value":"10.4"},"humidity":{"unit":"%","value":"65"},"pressure":{"unit":"hPa","value":"1012"},"visibility":{"unit":"km","value":"12.5"},"uvIndex":"3","weather":"1","wind":{"speed":{"unit":"km/h","value":"14.4"},"direction":{"unit":"°","value":"90.0"}}},"forecastDaily":{"pubTime":"2026-12-31T00:00:00+08:00","temperature":{"value":[{"from":"19","to":"8"},{"from":"20","to":"9"},{"from":"21","to":"10"},{"from":"22","to":"11"},{"from":"18","to":"7"},{"from":"16","to":"5"},{"from":"17","to":"6"},{"from":"19","to":"8"},{"from":"20","to":"9"},{"from":"21","to":"10"},{"from":"22","to":"11"},{"from":"18","to":"7"},{"from":"16","to":"5"},{"from":"17","to":"6"}]},"weather":{"value":[{"from":"1","to":"2"},{"from":"0","to":"1"},{"from":"3","to":"4"},{"from":"2","to":"2"},{"from":"7","to":"8"},{"from":"14","to":"15"},{"from":"16","to":"17"},{"from":"1","to":"2"},{"from":"0","to":"1"},{"from":"3","to":"4"},{"from":"2","to":"2"},{"from":"7","to":"8"},{"from":"14","to":"15"},{"from":"16","to":"17"}]},"sunRiseSet":{"value":[{"from":"2026-12-31T07:00:00+08:00","to":"2026-12-31T17:00:00+08:00"},{"from":"2027-01-01T07:01:00+08:00","to":"2027-01-01T17:01:00+08:00"},{"from":"2027-01-02T07:01:00+08:00","to":"2027-01-02T17:02:00+08:00"},{"from":"2027-01-03T07:02:00+08:00","to":"2027-01-03T17:02:00+08:00"},{"from":"2027-01-04T07:02:00+08:00","to":"2027-01-04T17:03:00+08:00"},{"from":"2027-01-05T07:03:00+08:00","to":"2027-01-05T17:03:00+08:00"},{"from":"2027-01-06T07:03:00+08:00","to":"2027-01-06T17:04:00+08:00"}]},"precipitationProbability":{"value":["0","5","60","30","80","10","20","0","5","60","30","80","10","20"]}},"forecastHourly":{"temperature":{"pubTime":"2026-12-31T09:00:00+08:00","value":[13,14,15,16,15,14,13,12]},"weather":{"value":[1,1,2,3,4,1,0,0]}}}"#;
+const XIAOMI_HOURLY: &str = r#"xhourly {"desc":"多云转晴","temperature":{"pubTime":"2026-12-31T09:00:00+08:00","value":[13,14,15,16,15,14,13,12]},"weather":{"value":[1,1,2,3,4,1,0,0]},"precipitationProbability":{"value":[10,20,35,45,50,15,0,0]},"wind":{"value":[{"datetime":"2026-12-31T09:00:00.000+08:00","speed":"10.8","direction":"90"},{"datetime":"2026-12-31T10:00:00.000+08:00","speed":"11.0","direction":"100"},{"datetime":"2026-12-31T11:00:00.000+08:00","speed":"12.0","direction":"100"},{"datetime":"2026-12-31T12:00:00.000+08:00","speed":"12.0","direction":"100"},{"datetime":"2026-12-31T13:00:00.000+08:00","speed":"12.0","direction":"100"},{"datetime":"2026-12-31T14:00:00.000+08:00","speed":"12.0","direction":"100"}]}}"#;
+
 const HTTP: &str = r#"
 local pending, late, urls, now = {}, {}, {}, 1700000000
 local fail_start
+local stoeaves_on, xiaomi_on, meteo_on = true, false, true
+local function failing(id)
+    if fail_start == "all" or fail_start == id then return true end
+    return fail_start ~= nil and ("," .. fail_start .. ","):find("," .. id .. ",", 1, true) ~= nil
+end
 island.secrets.get = function() error("天气不再读取凭据") end
 local function schedule(id, fn)
     assert(not pending[id], id)
@@ -103,6 +112,10 @@ end
 island.on("step", function(input)
     local id, data = input:match("^(%S+)%s*(.*)$")
     if id == "idle" then assert(not next(pending) and not fix)
+    elseif input == "xiaomi on" then xiaomi_on = true
+    elseif input == "stoeaves off" then stoeaves_on = false
+    elseif input == "open_meteo off" then meteo_on = false
+    elseif id == "sync" then
     elseif id == "fail_start" then fail_start = data
     elseif id == "deny" then denied = true
     elseif id == "attempts" then assert(attempts == tonumber(data))
@@ -110,8 +123,8 @@ island.on("step", function(input)
         reply = data
         local tasks = id == "fix" and pending or late
         assert(tasks.fix)()
-    elseif id == "url" then assert(urls[#urls]:find(data, 1, true))
-    elseif id == "count" then assert(#urls == tonumber(data))
+    elseif id == "url" then assert(urls[#urls]:find(data, 1, true), urls[#urls])
+    elseif id == "count" then assert(#urls == tonumber(data), "urls=" .. #urls .. " want " .. data)
     else
         local tasks = id:sub(1,1) == "!" and late or pending
         id = id:gsub("^!", "")
@@ -126,22 +139,42 @@ end)
 return { request_async = function(opts, callback)
     assert(opts.timeout_ms <= 10000 and not opts.headers and not opts.body and not opts.follow_redirects)
     local url = opts.url
-    urls[#urls + 1] = url
     local id = url:match("^https://photon%.komoot%.io/api/%?") and "search"
         or url:match("^https://api%.open%-meteo%.com/v1/(forecast)%?")
         or url:match("^https://api%.bigdatacloud%.net/data/(reverse)%-geocode%-client%?latitude=%-?%d+%.%d&longitude=%-?%d+%.%d&localityLanguage=zh$")
+        or url:match("^https://api%.stoeaves%.com/weather/(%w+)%?lat=%-?%d+%.%d+&lon=%-?%d+%.%d+$")
+    local xiaomi
     if not id then
-        id = url:match("^https://api%.stoeaves%.com/weather/(%w+)%?lat=%-?%d+%.%d+&lon=%-?%d+%.%d+$")
-        assert(id == "realtime" or id == "24h" or id == "7d")
+        local root = "^https://weatherapi%.market%.xiaomi%.com/wtr%-v3/"
+        if url:match(root .. "location/city/geo%?latitude=%-?%d+%.%d+&longitude=%-?%d+%.%d+&locale=zh_cn$") then
+            xiaomi = "xgeo"
+        elseif url:match(root .. "weather/all%?latitude=%-?%d+%.%d+&longitude=%-?%d+%.%d+&locationKey=weathercn:%d+&days=15&appKey=weather20151024&sign=zUFJoAR2ZVrDy1vF3D07&isGlobal=false&locale=zh_cn$") then
+            xiaomi = "xall"
+        elseif url:match(root .. "weather/forecast/hourly%?latitude=%-?%d+%.%d+&longitude=%-?%d+%.%d+&locationKey=weathercn:%d+&appKey=weather20151024&sign=zUFJoAR2ZVrDy1vF3D07&isGlobal=false&locale=zh_cn$") then
+            xiaomi = "xhourly"
+        end
+        assert(xiaomi, url)
+        if not xiaomi_on then return nil, "xiaomi off" end
+        id = xiaomi
+    elseif (id == "realtime" or id == "24h" or id == "7d") and not stoeaves_on then
+        return nil, "stoeaves off"
+    elseif id == "forecast" and not meteo_on then
+        return nil, "open_meteo off"
     end
+    assert(xiaomi or id == "search" or id == "reverse" or id == "forecast" or id == "realtime" or id == "24h" or id == "7d")
+    urls[#urls + 1] = url
     if id == "reverse" then assert(opts.timeout_ms == 3000) end
-    if fail_start == id or fail_start == "all" then return nil, "private detail" end
+    if failing(id) then return nil, "private detail" end
     if id == "forecast" then
         assert(url:find("forecast_hours=7", 1, true) and url:find("wind_speed_unit=ms", 1, true))
         assert(url:find("hourly=temperature_2m,weather_code,is_day", 1, true) and url:find("timezone=auto", 1, true))
         assert(url:find("uv_index", 1, true) and url:find("daily=temperature_2m_max,temperature_2m_min", 1, true))
         assert(url:find("forecast_days=7", 1, true) and url:match("daily=[^&]*weather_code,precipitation_probability_max"))
         assert(not url:find("name=", 1, true))
+    elseif xiaomi == "xgeo" then
+        assert(url:match("latitude=%-?%d+%.%d%d%d%d&longitude=%-?%d+%.%d%d%d%d"))
+    elseif xiaomi then
+        assert(url:find("locationKey=weathercn:101210106", 1, true))
     end
     return schedule(id, callback)
 end }
@@ -176,6 +209,12 @@ fn text_rect(view: &Layout, value: &str) -> Option<Rect> {
 
 fn has(view: &Layout, value: &str) -> bool {
     text_rect(view, value).is_some()
+}
+
+fn refreshing(view: &Layout) -> bool {
+    view.primitives
+        .iter()
+        .any(|p| matches!(&p.paint, Paint::Button(b) if b.accessible_name.as_deref() == Some("刷新天气") && b.loading))
 }
 
 fn forecast_icons(view: &Layout) -> usize {
@@ -224,6 +263,12 @@ fn live_stoeaves_forecast_and_unload_during_refresh() {
     live_forecast(CITIES, "降水 mm");
 }
 
+#[test]
+#[ignore = "使用公开的杭州中心坐标验证小米天气实际异步接口"]
+fn live_xiaomi_forecast_and_unload_during_refresh() {
+    live_forecast(&format!("{CITIES}provider = 'xiaomi'\n"), "降水概率");
+}
+
 fn live_forecast(config: &str, daily_metric: &str) {
     let f = files(config, true);
     let mut host = f.start();
@@ -270,6 +315,7 @@ fn live_forecast(config: &str, daily_metric: &str) {
 fn stoeaves_is_the_default_and_combines_out_of_order_replies_with_units_and_gaps() {
     let f = files(CITIES, false);
     let mut host = f.start();
+    step(&host, "open_meteo off");
     // 先等 VM 完成冷启动，预览的 300 ms 预算只覆盖实际请求。
     step(&host, "idle");
     preview::check(&host, "weather", "forecast", "杭州");
@@ -394,11 +440,11 @@ fn stoeaves_recovers_from_start_failures() {
     let mut host = f.start();
     step(&host, "fail_start all");
     present(&host, Some(Presentation::Expanded));
-    let failed = view_after(&host, "count 3");
+    let failed = view_after(&host, "sync");
     readings(&failed, &["暂时无法获取天气，请重试"]);
     step(&host, "fail_start 24h");
     click(&host, &failed, "刷新天气");
-    step(&host, "count 6");
+    step(&host, "sync");
     present(&host, None);
     step(&host, "idle");
     assert!(step(&host, &format!("!{DAILY}")).is_none());
@@ -410,7 +456,118 @@ fn stoeaves_recovers_from_start_failures() {
     readings(&partial, &["逐时预报暂不可用，请刷新", "-1°"]);
     assert!(marker(&partial).is_none());
     click(&host, &partial, "查看未来6天预报");
-    readings(&view_after(&host, "count 9"), &["12/31", "01/01", "12.3"]);
+    readings(&view_after(&host, "sync"), &["12/31", "01/01", "12.3"]);
+    assert_eq!(host.unload("weather"), UnloadResult::Exited);
+}
+
+#[test]
+fn xiaomi_source_parses_china_lookup_hourly_daily_and_bundled_fallback() {
+    let f = files(&format!("{CITIES}provider = 'xiaomi'\n"), false);
+    let mut host = f.start();
+    step(&host, "xiaomi on");
+    present(&host, Some(Presentation::Expanded));
+    let loading = view_after(&host, "url /location/city/geo?latitude=30.293");
+    assert!(has(&loading, "杭州") && has(&loading, "正在获取天气…"));
+    step(&host, XIAOMI_GEO);
+    assert!(step(&host, "url /weather/forecast/hourly?latitude=30.293").is_none());
+    assert!(step(&host, XIAOMI_ALL).is_none());
+    let hours = view_after(&host, XIAOMI_HOURLY);
+    readings(
+        &hours,
+        &[
+            "杭州",
+            "13°",
+            "多云",
+            "体感 10°",
+            "09:00",
+            "14:00",
+            "10%",
+            "35%",
+        ],
+    );
+    assert!(has(&hours, "当地时间") && has(&hours, "气温") && has(&hours, "降水概率"));
+    assert!(marker(&hours).is_some());
+    assert_eq!(forecast_icons(&hours), 6);
+    assert!(!has(&hours, "降水 mm") && !has(&hours, "雨量 mm"));
+
+    // 逐时接口失败时改用 weather/all 自带的逐小时温度，不换源。
+    step(&host, "fail_start xhourly");
+    click(&host, &hours, "刷新天气");
+    let loading = view_after(&host, "url /location/city/geo?latitude=30.293");
+    assert!(refreshing(&loading));
+    step(&host, XIAOMI_GEO);
+    let bundled = view_after(&host, XIAOMI_ALL);
+    readings(&bundled, &["13°", "09:00", "14:00", "—"]);
+    assert_eq!(forecast_icons(&bundled), 6);
+
+    click(&host, &bundled, "查看未来6天预报");
+    let days = view_after(&host, "sync");
+    readings(
+        &days,
+        &[
+            "01/01",
+            "20°",
+            "9°",
+            "5%",
+            "01/06",
+            "17°",
+            "6°",
+            "20%",
+            "降水概率",
+        ],
+    );
+    assert_eq!(forecast_icons(&days), 6);
+    assert!(!has(&days, "降水 mm"));
+    click(&host, &days, "查看天气详情");
+    let detail = view_after(&host, "sync");
+    readings(
+        &detail,
+        &[
+            "东风",
+            "4.0 m/s",
+            "65%",
+            "1012 hPa",
+            "12.5 km",
+            "今日紫外线",
+            "3.0",
+            "07:00",
+            "17:00",
+        ],
+    );
+    button(&detail, "打开天气数据来源 小米天气");
+    assert_eq!(host.unload("weather"), UnloadResult::Exited);
+}
+
+#[test]
+fn failed_primary_source_switches_to_xiaomi_then_open_meteo() {
+    let f = files(CITIES, false);
+    let mut host = f.start();
+    step(&host, "xiaomi on");
+    step(&host, "fail_start realtime,24h,7d");
+    present(&host, Some(Presentation::Expanded));
+    let loading = view_after(&host, "url /location/city/geo?latitude=30.293");
+    assert!(has(&loading, "杭州") && has(&loading, "正在获取天气…"));
+    step(&host, XIAOMI_GEO);
+    assert!(step(&host, "url /weather/forecast/hourly?latitude=30.293").is_none());
+    assert!(step(&host, XIAOMI_ALL).is_none());
+    let xiaomi = view_after(&host, XIAOMI_HOURLY);
+    readings(&xiaomi, &["13°", "多云", "10%", "09:00"]);
+    click(&host, &xiaomi, "查看天气详情");
+    let detail = view_after(&host, "sync");
+    button(&detail, "打开天气数据来源 小米天气");
+    readings(&detail, &["东风", "4.0 m/s", "1012 hPa"]);
+
+    // 小米地点查询也失败时继续切换到最后可用的 Open-Meteo。
+    step(&host, "fail_start realtime,24h,7d,xgeo");
+    click(&host, &detail, "刷新天气");
+    let loading = view_after(
+        &host,
+        "url https://api.open-meteo.com/v1/forecast?latitude=30.29365",
+    );
+    assert!(refreshing(&loading));
+    let meteo = view_after(&host, REPORT);
+    readings(&meteo, &["阵雨", "体感 15°", "18°"]);
+    button(&meteo, "打开天气数据来源 Open-Meteo");
     assert_eq!(host.unload("weather"), UnloadResult::Exited);
 }
 
@@ -418,6 +575,7 @@ fn stoeaves_recovers_from_start_failures() {
 fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failure() {
     let f = files(&format!("{CITIES}{METEO}"), false);
     let mut host = f.start();
+    step(&host, "stoeaves off");
     present(&host, Some(Presentation::Compact));
     let loading = view_after(&host, "url latitude=30.29365&longitude=120.16142");
     assert!(has(&loading, "正在获取天气…") && movement(&loading).is_some());
@@ -536,6 +694,7 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
 fn daily_forecast_reuses_the_chart_and_returns_from_details_without_fetching() {
     let f = files(&format!("{CITIES}{METEO}"), false);
     let host = f.start();
+    step(&host, "stoeaves off");
     present(&host, Some(Presentation::Expanded));
     let hours = view_after(&host, REPORT);
     click(&host, &hours, "查看未来6天预报");
@@ -627,6 +786,7 @@ fn city_pages_cover_all_groups_without_fetching_until_selection() {
 fn switching_cities_keeps_each_cache_and_restores_the_default_on_restart() {
     let f = files(&format!("{CITIES}{METEO}"), false);
     let mut host = f.start();
+    step(&host, "stoeaves off");
     present(&host, Some(Presentation::Expanded));
     let first = view_after(&host, REPORT);
     assert!(has(&first, "杭州") && !has(&first, "哈尔滨"));

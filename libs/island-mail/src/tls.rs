@@ -90,15 +90,27 @@ impl<'a> Socket<'a> {
         budget: &'a Budget<'a>,
     ) -> Result<TlsStream<Self>, &'static str> {
         // WinRT 内置 TLS 有时读不到紧跟握手的 QQ 邮箱问候。保留可取消的 TCP，
-        // 由 Schannel 保管握手后多读的密文；证书和主机名验证成功后才交给 IMAP。
-        let socket = Self::tcp(host, port, budget).map_err(|_| "network")?;
+        // 由 Schannel 保管握手后多读的密文；证书和主机名验证成功后才交给协议层。
+        let socket = Self::connect_plain(host, port, budget)?;
+        socket.start_tls(host)
+    }
+
+    pub fn connect_plain(
+        host: &str,
+        port: u16,
+        budget: &'a Budget<'a>,
+    ) -> Result<Self, &'static str> {
+        Self::tcp(host, port, budget).map_err(|_| "network")
+    }
+
+    pub fn start_tls(self, host: &str) -> Result<TlsStream<Self>, &'static str> {
         let cred = SchannelCred::builder()
             .enabled_protocols(&[Protocol::Tls12, Protocol::Tls13])
             .acquire(Direction::Outbound)
             .map_err(|_| "tls")?;
         Builder::new()
             .domain(host)
-            .connect(cred, socket)
+            .connect(cred, self)
             .map_err(|_| "tls")
     }
 

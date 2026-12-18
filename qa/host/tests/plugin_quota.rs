@@ -21,7 +21,7 @@ use island_core::{
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint},
     prefs::{PrefsNode, SettingValue},
     stage::{Gesture, Input, NavigationKey},
-    view::{Rect, ViewKind},
+    view::{Rect, Size, ViewKind},
 };
 use island_script::{PluginHost, UnloadResult};
 use prefs::page;
@@ -35,13 +35,14 @@ use support::{Fixture, next};
 
 const HTTP: &str = r#"
 local native = require "island.quota"
-assert(native.start("unknown") == nil)
+assert(native.start("unknown") == nil and native.start("trae") == nil)
 assert(native.tokens("unknown") == nil)
 local jobs, polls, pending, timer, tick = {}, {}, {}
 local time, now = os.time, 1800000000 - 3601
 os.time = function(t) if t then return time(t) end return now end
 native.codex_token = function() return nil, "missing" end
 native.claude_token = function() return "login", "Max 5x" end
+native.trae_token = function() return nil, "missing" end
 -- 只回放授权和代理，不读取真实登录、凭据或代理设置，也不打开浏览器。
 assert(native.open_url("https://example.invalid/") == nil)
 local proxy, wb_timer, opened, fail_write = "", nil, false, false
@@ -58,12 +59,7 @@ local function job(id, body)
     return { poll = function() jobs[id] = nil; return body end, cancel = function() jobs[id] = nil end }
 end
 native.start = function(id)
-    if id == "trae" then
-        local limits = [[{"planType":"pro","primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1800000000000},
-            "secondary":{"usedPercent":7,"windowDurationMins":10080},"credits":{"hasCredits":true,"balance":"1234.56"}}]]
-        return job(id, ([[{"personalPlan":{"type":"active","remainingPercent":42.5,"endsAt":1800000000},
-            "rateLimits":%s,"rateLimitsByLimitId":{"trae_personal":%s}}]]):format(limits, limits))
-    end
+    if id == "trae" then return nil, "invalid" end
     if not island.settings.codex then
         -- 只剩其他模型的额度时，旧 Gemini 卡不能继续占位。
         local gemini = now < 1800000000 and [[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.7,"reset_time":"2027-01-15T08:00:00Z"},]] or ""
@@ -145,10 +141,16 @@ local expected = {
 island.on("step", function(mode)
     if mode == "idle" then
         assert(not next(jobs) and not next(polls) and not next(pending) and not timer and not tick and not wb_timer)
+    elseif mode == "trae_token" then
+        native.trae_token = function() return "trae-token" end
     elseif mode == "trae" then
-        assert(jobs.trae)
-        for fn in pairs(polls) do fn() end
-        assert(not next(jobs) and not next(pending))
+        assert(not next(jobs) and pending.trae)
+        pending.trae({status=200,body=[[{"is_credits_billing":true,"user_entitlement_pack_list":[
+            {"product_type":4,"entitlement_base_info":{"product_type":4,"quota":{"credits_limit":100}},
+             "usage":{"credits_amount":25}}
+        ],"credit_category_summaries":[{"earliest_expire_time_ms":1800000000000}],
+        "total_balance":75,"total_quota":100}]]})
+        assert(not next(pending))
     elseif mode == "regions" or mode == "regional_cache" then
         assert(not next(jobs))
         if mode == "regions" then
@@ -240,6 +242,12 @@ island.on("step", function(mode)
             {"provider":"workbuddy","pin":"second","windows":[{"name":"Credits","remaining":30}]},
             {"provider":"gemini","pin":"tail","windows":[{"name":"Credits","remaining":25}]}
         ]}]]})
+        if pending.trae then
+            pending.trae({status=200,body=[[{"is_credits_billing":true,"user_entitlement_pack_list":[
+                {"product_type":4,"entitlement_base_info":{"product_type":4,"quota":{"credits_limit":100}}}
+            ],"credit_category_summaries":[{"earliest_expire_time_ms":1800000000000}],
+            "total_balance":75,"total_quota":100}]]})
+        end
         assert(not next(jobs) and not next(pending))
     elseif mode == "cache" then
         assert(not next(jobs))
@@ -308,11 +316,15 @@ return { request_async = function(opts, callback)
     end
     local id = expected[opts.url]
     if opts.url:match("^https://platform%.deepseek%.com/api/v0/usage/cost%?month=%d+&year=%d+$") then id = "today" end
+    if id == "traecn" and opts.headers.Authorization == "Cloud-IDE-JWT trae-token" then id = "trae" end
     assert(id and not opts.follow_redirects)
     local auth = opts.headers.Authorization
-    if id == "traecn" or id == "traeintl" then
-        assert(auth == "Cloud-IDE-JWT " .. id and opts.method == "POST")
-        assert(opts.headers["X-User-Region"] == (id == "traecn" and "CN" or nil))
+    if id == "trae" or id == "traecn" or id == "traeintl" then
+        local expected_auth = id == "trae" and "trae-token" or id
+        assert(auth == "Cloud-IDE-JWT " .. expected_auth and opts.method == "POST")
+        assert(opts.headers["Content-Type"] == "application/json")
+        assert(opts.headers["X-User-Region"] == (id ~= "traeintl" and "CN" or nil))
+        assert(opts.body == (id == "traeintl" and '{"require_usage":true}' or '{"require_usage":true,"req_source":1}'))
     elseif id == "summary" or id == "today" then
         assert(not auth and opts.headers["x-dsh-auth-token"] == "grant")
         if id == "summary" and opts.proxy == proxy then id = "proxy"
@@ -653,6 +665,7 @@ fn detail_returns_to_the_account_across_refreshes_and_groups() {
     let (_guard, f) = fixture(
         r#"
 environment=false
+trae=false
 wallets=[{id="d", platform="deepseek", key="deepseek"}]
 magpie=true
 linked=[
@@ -666,6 +679,7 @@ linked=[
         return;
     }
     let mut host = f.start();
+    step(&host, "trae_token");
     present(&host, Some(Presentation::Compact));
     let mut island = Island::new(&host, step(&host, "cards").unwrap());
     // 余额文字与图标都能直达订阅，而不是默认页或记忆的钱包。
@@ -779,6 +793,7 @@ linked=[
         return;
     }
     let mut host = f.start();
+    step(&host, "trae_token");
     present(&host, Some(Presentation::Compact));
     let mut island = Island::new(&host, step(&host, "cards").unwrap());
     island.click(&host, "compact:agy", "sync");
@@ -788,6 +803,7 @@ linked=[
     island.wheel(&host, 120);
     assert_eq!(host.unload("quota"), UnloadResult::Exited);
     let mut host = f.start();
+    step(&host, "trae_token");
     present(&host, Some(Presentation::Compact));
     let mut island = Island::new(&host, step(&host, "cards").unwrap());
     island.stage.handle(Input::BeginNavigation, island.now);
@@ -811,25 +827,27 @@ linked=[
 }
 
 #[test]
-fn trae_local_login_obeys_cli_switch_and_explicit_regions_take_precedence() {
+fn trae_cn_desktop_login_ignores_cli_switch_and_explicit_token_takes_precedence() {
     let (_guard, f) = fixture(
         "codex=false\nclaude=false\nagy=false\nenvironment=false\ntrae=true\nbackground_cli=false",
     );
     let mut host = f.start();
     present(&host, Some(Presentation::Expanded));
     let initial = view_after(&host, "sync");
+    step(&host, "trae_token");
     click(&host, &initial, "刷新额度与余额");
-    let cli = view_after(&host, "trae");
-    for label in ["TRAE CLI", "Pro", "1234.56 积分", "43%", "88%"] {
-        assert!(has(&cli, label), "缺少 {label}");
+    let local = view_after(&host, "trae");
+    for label in ["TRAE CN", "Pro+", "75 / 100 积分", "到期", "75%"] {
+        assert!(has(&local, label), "缺少 {label}");
     }
-    assert_eq!(rings(&cli, None), 2);
-    click(&host, &cli, "查看 TRAE CLI 详情");
+    assert_eq!(rings(&local, None), 1);
+    click(&host, &local, "查看 TRAE CN 详情");
     let detail = view_after(&host, "sync");
-    assert!(has(&detail, "93%") && !has(&detail, "查看更多周期") && !has(&detail, "Token"));
+    assert!(
+        has(&detail, "TRAE CN 客户端") && !has(&detail, "查看更多周期") && !has(&detail, "Token")
+    );
     click(&host, &detail, "返回订阅");
     change(&mut host, "automatic=false".parse().unwrap());
-    assert!(has(&view_after(&host, "reset"), "等待重置"));
     step(&host, "idle");
     change(
         &mut host,
@@ -845,8 +863,9 @@ wallets=[
         .unwrap(),
     );
     let v = view_after(&host, "regions");
+    let all: Vec<String> = labels(&v).map(|(_, text)| text.to_string()).collect();
     for label in [
-        "TRAE CN",
+        "TRAE CN 令牌",
         "Pro+",
         "75 / 100 积分",
         "到期",
@@ -854,9 +873,9 @@ wallets=[
         "$10.00 / $20.00",
         "50%",
     ] {
-        assert!(has(&v, label), "缺少 {label}");
+        assert!(has(&v, label), "缺少 {label}: {all:?}");
     }
-    assert!(!has(&v, "TRAE CLI"));
+    assert!(!has(&v, "TRAE CN 客户端"));
     // 国区改用缓存后依然查询国际版。七张卡分两组，最后一张可独立打开。
     let accounts = (1..=6)
         .map(|i| {
@@ -898,6 +917,46 @@ fn harness_retries_direct_and_keeps_the_balance_when_cost_fails() {
     click(&host, &v, "查看 DeepSeek Harness 详情");
     let detail = view_after(&host, "sync");
     assert!(has(&detail, "现金") && !has(&detail, "Token"));
+    assert_eq!(host.unload("quota"), UnloadResult::Exited);
+}
+
+#[test]
+fn side_vertical_balance_source_shows_only_its_centered_icon() {
+    let (_guard, f) = fixture(
+        "codex=false\nclaude=false\nagy=false\ntrae=false\nworkbuddy=false\nenvironment=false\ndsh=true",
+    );
+    let mut host = f.start();
+    step(&host, "proxy");
+    present(&host, Some(Presentation::Expanded));
+    let snapshot = step(&host, "harness").unwrap();
+    let vertical = snapshot
+        .views
+        .compact_vertical
+        .as_ref()
+        .expect("side vertical view");
+    let ViewKind::VStack(column) = &vertical.kind else {
+        panic!("vertical compact must be a VStack");
+    };
+    assert_eq!(column.spacing, 5.);
+    assert_eq!(column.children.len(), 1);
+    let child = &column.children[0];
+    assert_eq!(child.common.key, Some("compact:dsh:logo".into()));
+    assert!(
+        matches!(&child.kind, ViewKind::Image(image) if image.size == Some(Size::new(18., 18.))),
+        "{child:?}"
+    );
+    // 横排胶囊仍保留余额金额，不能因竖排修复被删掉。
+    let compact = layout::compact(
+        &snapshot.views,
+        1280.,
+        CompactKind::Single,
+        None,
+        &Monospace,
+    );
+    assert!(compact.primitives.iter().any(|p| matches!(
+        &p.paint,
+        Paint::Text(t) if t.text.content.contains("¥8.25")
+    )));
     assert_eq!(host.unload("quota"), UnloadResult::Exited);
 }
 

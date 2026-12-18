@@ -14,7 +14,7 @@ function request:cancel() end
 local quota = {}
 
 ---启动本机订阅查询，最长 15 秒，输出上限 1 MiB。
----@param provider "codex"|"agy"|"trae"
+---@param provider "codex"|"agy"
 ---@return IslandQuotaRequest? request, "missing"|"invalid"|"unavailable"|nil err
 function quota.start(provider) end
 
@@ -30,6 +30,10 @@ function quota.codex_token() end
 ---只读 Claude Code 当前登录。成功返回访问令牌和可选套餐名，失败返回 nil 和错误码。
 ---@return string? token, string? plan_or_error
 function quota.claude_token() end
+
+---只读 Trae CN 桌面端（含 TRAE SOLO CN）的加密登录文件，返回授权令牌；企业账号返回 unsupported。
+---@return string? token, "missing"|"invalid"|"unavailable"|"unsupported"|nil err
+function quota.trae_token() end
 
 ---只读 DeepSeek Harness 的账户授权与 Models 页保存的 API Key；两者都可能为空串。
 ---授权只在签发来源为公开平台时返回，令牌仅用于该平台固定地址。

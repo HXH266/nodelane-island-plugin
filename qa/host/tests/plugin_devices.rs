@@ -20,7 +20,7 @@ use island_core::{
     arbiter::{Arbiter, ChannelOverride, Owner},
     layout::{self, CompactKind, Layout, Monospace, Paint, Primitive, Slot},
     prefs::SettingValue,
-    view::{Color, Rect, Size, SymbolId, TextStyle},
+    view::{Align, Color, Rect, Size, SymbolId, TextStyle, ViewKind},
 };
 use island_script::{PluginEvent, PluginHost, SettingsUpdate, UnloadResult, discover};
 use std::{
@@ -720,6 +720,49 @@ fn battery_activity_lists_connected_devices_by_charge_and_ends_when_none_remain(
         .expect("battery activity snapshot");
     assert!(snapshot.views.compact_leading.is_some());
     assert!(snapshot.views.minimal.is_some());
+    // 侧边竖排宽 22 DIP：两台设备都要显示，各自保留圆环、设备图标和百分比。
+    let vertical = snapshot
+        .views
+        .compact_vertical
+        .as_ref()
+        .expect("side vertical view");
+    let ViewKind::VStack(column) = &vertical.kind else {
+        panic!("vertical compact must be a VStack");
+    };
+    assert_eq!((column.spacing, column.align), (4., Align::Center));
+    assert_eq!(column.children.len(), 4);
+    for (i, (percent, value, id, kind)) in [
+        (
+            "64%",
+            0.64,
+            "endpoint/mouse",
+            "vertical:ring:endpoint/mouse",
+        ),
+        (
+            "80%",
+            0.80,
+            "endpoint/headphones",
+            "vertical:ring:endpoint/headphones",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ViewKind::Ring(ring) = &column.children[i * 2].kind else {
+            panic!("missing device ring {i}: {vertical:?}");
+        };
+        assert_eq!(column.children[i * 2].common.key, Some(kind.into()));
+        assert!((ring.ring.value - value).abs() < 1e-6);
+        let center = ring.center.as_ref().expect("device icon");
+        assert_eq!(
+            center.common.key.as_ref().map(|key| key.0.as_ref()),
+            Some(format!("vertical:icon:{id}").as_str())
+        );
+        let ViewKind::Text(text) = &column.children[i * 2 + 1].kind else {
+            panic!("missing device percent {i}: {vertical:?}");
+        };
+        assert_eq!(&*text.content, percent);
+    }
     let expanded = layout::expanded(
         &snapshot.views,
         snapshot.views.expanded.size,
@@ -733,9 +776,29 @@ fn battery_activity_lists_connected_devices_by_charge_and_ends_when_none_remain(
         }
     }
     let joined = texts.join("|");
+    assert_eq!(expanded.buttons().count(), 2);
     assert!(joined.contains("设备电量"), "{joined}");
     assert!(joined.contains("共 2 台设备已连接"), "{joined}");
     assert!(joined.contains("64%") && joined.contains("80%"), "{joined}");
+    // 表头不重复最低设备的读数，每个设备只出现一个圆环和一次百分比。
+    assert_eq!(
+        texts.iter().filter(|t| t.as_str() == "64%").count(),
+        1,
+        "{joined}"
+    );
+    assert_eq!(
+        texts.iter().filter(|t| t.as_str() == "80%").count(),
+        1,
+        "{joined}"
+    );
+    assert_eq!(
+        expanded
+            .primitives
+            .iter()
+            .filter(|p| matches!(p.paint, Paint::Ring(_)))
+            .count(),
+        2
+    );
     let mouse = joined.find("bluetooth wireless peripheral").expect(&joined);
     let headphones = joined
         .find("headphones wireless peripheral")
@@ -748,6 +811,60 @@ fn battery_activity_lists_connected_devices_by_charge_and_ends_when_none_remain(
     devices.changed("s.rows = {row('speaker', true)}; s.events = {row('mouse', false)}");
     let commands = devices.settled();
     assert!(commands.contains(&HostCommand::End(ActivityId::new("devices", "battery"))));
+}
+
+#[test]
+fn side_vertical_keeps_every_device_icon_when_percentages_do_not_fit() {
+    let mut devices = Devices::new(Startup::Ready);
+    devices.changed(
+        "s.rows = {row('a', true, 'headphones'), row('b', true, 'mouse'),
+                   row('c', true, 'keyboard'), row('d', true, 'speaker')};
+         s.rows[1].battery = 40; s.rows[2].battery = 30;
+         s.rows[3].battery = 20; s.rows[4].battery = 10;
+         s.events = {s.rows[4]}",
+    );
+    let commands = devices.settled();
+    let snapshot = commands
+        .iter()
+        .find_map(|command| match command {
+            HostCommand::Upsert(snapshot)
+                if snapshot.id == ActivityId::new("devices", "battery") =>
+            {
+                Some(snapshot.as_ref())
+            }
+            _ => None,
+        })
+        .expect("battery activity snapshot");
+    let vertical = snapshot
+        .views
+        .compact_vertical
+        .as_ref()
+        .expect("side vertical view");
+    let ViewKind::VStack(column) = &vertical.kind else {
+        panic!("vertical compact must be a VStack");
+    };
+    // 四台设备时百分比放不进 128 DIP，仍保留全部四个圆环和设备图标。
+    assert_eq!(column.children.len(), 4);
+    for (i, (value, id)) in [
+        (0.10, "endpoint/d"),
+        (0.20, "endpoint/c"),
+        (0.30, "endpoint/b"),
+        (0.40, "endpoint/a"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ViewKind::Ring(ring) = &column.children[i].kind else {
+            panic!("missing device ring {i}: {vertical:?}");
+        };
+        assert!((ring.ring.value - value).abs() < 1e-6);
+        let center = ring.center.as_ref().expect("device icon");
+        assert_eq!(
+            center.common.key.as_ref().map(|key| key.0.as_ref()),
+            Some(format!("vertical:icon:{id}").as_str())
+        );
+    }
+    assert_eq!(devices.host.unload("devices"), UnloadResult::Exited);
 }
 
 #[test]
@@ -849,6 +966,7 @@ fn battery_receipts_refresh_open_settings_and_alert_only_on_downward_crossings()
         .unwrap();
     let empty = prefs::page(&session);
     assert!(format!("{empty:?}").contains("尚未发现"));
+    assert!(!format!("{empty:?}").contains("显示设备电量"));
     let charge = |level| {
         devices.data(&format!(
             "s.rows = {{row('mouse', true)}}; s.rows[1].battery = {level}"

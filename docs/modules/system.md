@@ -17,7 +17,7 @@ island.on("unload", function() watch:cancel() end)
 
 **`island.devices`**：随包文件 `island/devices.dll`。`list()` 返回设备数组或 `nil, err`。初始枚举不投递连接事件。之后的连接和断开事件入队时唤醒，`poll()` 一次取走当前队列，空队列返回空数组。每项含设备字段及 `action`（`connected` 或 `disconnected`）。
 
-`list(true)` 开启后台采集，立即返回当前快照（首次可能为空）。先监听 `island.devices.battery`，收到事件后调用 `list()` 读取缓存，不需要调用 `poll()`。短时间内的刷新请求会合并；`watch()` 失败或尚无快照时，后台也会补查设备列表。设备电量插件在启动、连接状态变化和每 30 秒请求一次。未开启后台采集的宿主调用者仍可用 `list()` 同步枚举。独立 LuaJIT 没有宿主事件队列，`list()` 会限时等待采集结果。
+`list(true)` 开启后台采集，立即返回当前快照（首次可能为空）。先监听 `island.devices.battery`，收到事件后调用 `list()` 读取缓存，不需要调用 `poll()`。短时间内的刷新请求会合并；`watch()` 失败或尚无快照时，后台也会补查设备列表。「显示与设备」插件在启动、连接状态变化和每 30 秒请求一次。未开启后台采集的宿主调用者仍可用 `list()` 同步枚举。独立 LuaJIT 没有宿主事件队列，`list()` 会限时等待采集结果。
 
 `battery` 为 0–100 的整数，未知时为 `nil`。蓝牙电量来自 Windows PnP 节点属性 `{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2`，优先按 `System.Devices.Aep.ContainerId` 等容器 ID 匹配，其次按蓝牙地址匹配，同设备多节点取最低值，缺失时回退到 AEP 属性。无线 HID 设备（`bluetooth = false`）按以下协议查询：
 - 标准 HID 电池用途页（`0x06/0x20`、`0x0D/0x3B`、`0x85/0x64/0x65/0x66`）：读取特征/输入报告并用逻辑范围换算百分比；蓝牙和电源设备集合跳过。

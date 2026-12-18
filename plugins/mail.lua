@@ -2,11 +2,11 @@
 ==IslandPlugin==
 @id          mail
 @name        邮箱
-@description 合并多个 IMAP 邮箱，阅读时同步已读，可只显示未读与验证码，点按即可复制
-@version     0.1.7
+@description 合并多个 IMAP 邮箱并通过 SMTP 发信、回复与转发，阅读时同步已读，可只显示未读与验证码，点按即可复制
+@version     0.1.13
 @author      NodeLane
 @api         1
-@min_host    0.4.2
+@min_host    0.4.7
 @icon        mail.store/icon.png
 ==/IslandPlugin==
 
@@ -26,20 +26,106 @@ feedback = { kind = "alert", label = "复制结果", level = "peek" }
 ]]
 -- 内置服务图标采用服务商官方图标；授权码与应用专用密码仅保存在 Windows 凭据库。
 local mail, clipboard = require "island.mail", require "island.clipboard"
-local ui, p, f = island.ui, require "island.presentation", require "island.forms"
+local ui, p = island.ui, require "island.presentation"
 local color, blue, mint = p.color, "#64B5FF", "#58E1C2"
-local choices, hosts = {}, {}
-for i, provider in ipairs {
-    { "qq", "QQ 邮箱", "imap.qq.com" },
-    { "163", "网易 163", "imap.163.com" },
-    { "126", "网易 126", "imap.126.com" },
-    { "exmail", "腾讯企业邮箱", "imap.exmail.qq.com" },
-    { "gmail", "Google · Gmail", "imap.gmail.com" },
-    { "icloud", "Apple · iCloud", "imap.mail.me.com" },
-    { "custom", "自定义 IMAP" },
-} do
-    choices[i] = { value = provider[1], label = provider[2] }
-    hosts[provider[1]] = provider[3]
+local providers = {
+    qq = {
+        name = "QQ 邮箱", imap = "imap.qq.com", smtp = "smtp.qq.com", smtp_port = 465, smtp_tls = "tls",
+        note = "qq.com · foxmail.com", secret = "授权码",
+        heading = "先在 QQ 邮箱网页版取得授权码",
+        steps = {
+            "在 QQ 邮箱网页版点击右上角的“设置”，再点击左侧的“账号与安全”。",
+            "在新打开的页面左侧点击“安全设置”。",
+            "在“POP3/IMAP/SMTP/Exchange/CardDAV 服务”下点击“开启服务”，按页面提示验证身份后生成授权码。",
+            "把 16 位授权码填在下面。",
+        },
+        code_page = "https://wx.mail.qq.com/account",
+    },
+    ["163"] = {
+        name = "网易 163", imap = "imap.163.com", smtp = "smtp.163.com", smtp_port = 465, smtp_tls = "tls",
+        note = "163.com", secret = "授权码",
+        heading = "先在网易邮箱网页版取得授权码",
+        steps = {
+            "在网易邮箱网页版点击页面上方的“设置”，选择“POP3/SMTP/IMAP”。",
+            "开启“IMAP/SMTP 服务”，完成短信验证后页面显示授权码；已经开启的，点“新增授权密码”。",
+            "授权码只显示一次，把它填在下面。",
+        },
+        code_page = "https://mail.163.com/",
+    },
+    ["126"] = {
+        name = "网易 126", imap = "imap.126.com", smtp = "smtp.126.com", smtp_port = 465, smtp_tls = "tls",
+        note = "126.com", secret = "授权码",
+        heading = "先在网易邮箱网页版取得授权码",
+        steps = {
+            "在网易邮箱网页版点击页面上方的“设置”，选择“POP3/SMTP/IMAP”。",
+            "开启“IMAP/SMTP 服务”，完成短信验证后页面显示授权码；已经开启的，点“新增授权密码”。",
+            "授权码只显示一次，把它填在下面。",
+        },
+        code_page = "https://mail.126.com/",
+    },
+    exmail = {
+        name = "腾讯企业邮箱", imap = "imap.exmail.qq.com", smtp = "smtp.exmail.qq.com",
+        smtp_port = 465, smtp_tls = "tls", note = "企业自己的域名", secret = "密码或客户端专用密码",
+        heading = "先在企业邮箱网页版开启 IMAP 服务",
+        steps = {
+            "在企业邮箱网页版进入“设置 › 收发信设置”，开启 IMAP 服务。",
+            "开启了“安全登录”的账号：在“设置 › 邮箱绑定”的“客户端专用密码”处点“生成新密码”，填这个密码。其他账号填邮箱密码。",
+        },
+        code_page = "https://exmail.qq.com/",
+    },
+    outlook = {
+        name = "Outlook", imap = "outlook.office365.com", smtp = "smtp-mail.outlook.com",
+        smtp_port = 587, smtp_tls = "starttls", note = "outlook.com · hotmail.com · Microsoft 365",
+        secret = "密码或应用专用密码",
+        heading = "先在 Outlook 网页版开启 IMAP",
+        steps = {
+            "在 Outlook 网页版右上角打开“设置”，进入“邮件 › 转发和 IMAP”，打开“让设备和应用使用 IMAP”。",
+            "个人账户需开启双重验证并创建应用专用密码；Microsoft 365 需管理员允许 IMAP 和 SMTP AUTH 后填写邮箱密码或应用专用密码。",
+            "把完整邮箱地址和应用专用密码填在下面；若服务器仍拒绝登录，该账户只接受 Microsoft OAuth，当前版本尚未支持。",
+        },
+        code_page = "https://outlook.live.com/mail/",
+    },
+    gmail = {
+        name = "Google · Gmail", imap = "imap.gmail.com", smtp = "smtp.gmail.com",
+        smtp_port = 465, smtp_tls = "tls", note = "gmail.com", secret = "应用专用密码",
+        heading = "先在 Google 账号网站创建应用专用密码",
+        steps = {
+            "Google 账号需要已开启两步验证。",
+            "打开“应用专用密码”页面，创建一个，得到 16 位密码。",
+            "把这个密码填在下面。工作或学校账号可能没有这一项。",
+        },
+        code_page = "https://myaccount.google.com/apppasswords",
+    },
+    icloud = {
+        name = "Apple · iCloud", imap = "imap.mail.me.com", smtp = "smtp.mail.me.com",
+        smtp_port = 587, smtp_tls = "starttls", note = "icloud.com · me.com", secret = "App 专用密码",
+        heading = "先在 Apple 账户网站生成 App 专用密码",
+        steps = {
+            "打开 account.apple.com 并登录。Apple 账户需要已开启双重认证。",
+            "在“登录和安全”中选择“App 专用密码”，生成一个。",
+            "把生成的密码填在下面。",
+        },
+        code_page = "https://account.apple.com/",
+    },
+    custom = {
+        name = "自定义 IMAP", note = "公司、学校或自建邮箱", secret = "密码或授权码",
+        heading = "填写自定义 IMAP 服务器",
+        steps = {
+            "确认服务器支持标准 IMAP 登录和直接 TLS（常见端口 993）。",
+            "在服务商后台取得域名或 IPv4、登录名和密码或授权码。",
+            "发信可选填 SMTP 服务器、端口和加密方式；发信与收信使用同一登录名和凭据。",
+        },
+    },
+}
+local choices, hosts, smtp_hosts, provider_names = {}, {}, {}, {}
+for i, id in ipairs { "qq", "163", "126", "exmail", "outlook", "gmail", "icloud", "custom" } do
+    local info = providers[id]
+    choices[i] = { value = id, label = info.name }
+    hosts[id] = info.imap
+    provider_names[id] = info.name
+    if info.smtp then
+        smtp_hosts[id] = { host = info.smtp, port = info.smtp_port, tls = info.smtp_tls }
+    end
 end
 
 -- 白底图标只用于插件列表。岛内按天气插件的 64×64 画布绘制透明信封。
@@ -63,6 +149,7 @@ local function logo(provider, size, unread, key)
     -- 只有内置服务能选取包内图片，网易两种域名共用官方图标。
     local name = hosts[provider] and provider or "envelope"
     if name == "163" or name == "126" then name = "netease" end
+    if name == "outlook" then name = "envelope" end
     local id = name .. ":" .. size
     if not images[id] then
         images[id] = name == "envelope" and envelope(size) or ui.image("mail.store/" .. name .. ".png", {
@@ -72,16 +159,35 @@ local function logo(provider, size, unread, key)
         unread and ui.progress(1, { color = color.destructive, frame = { w = 8, h = 8 } }) or nil }
 end
 
-local function options(a, password)
-    local custom = a.provider == "custom"
-    local host = custom and a.host or hosts[a.provider]
+local function login(a)
     local user = a.username
     if not user or user == "" then
         -- iCloud 默认用 @ 前的账号；别名和自定义域可另填真实登录名。
         user = a.provider == "icloud" and a.email:match("^[^@]+") or a.email
     end
-    if a.provider == "gmail" then password = password:gsub(" ", "") end
-    return { host = host, port = custom and a.port or 993, user = user, password = password, timeout_ms = 15000 }
+    return user
+end
+
+local function password_for(a, password)
+    if a.provider == "gmail" then return (password:gsub(" ", "")) end
+    return password
+end
+
+local function options(a, password)
+    local custom = a.provider == "custom"
+    local host = custom and a.host or hosts[a.provider]
+    return { host = host, port = custom and a.port or 993, user = login(a),
+        password = password_for(a, password), timeout_ms = 15000 }
+end
+
+local function smtp_options(a, password)
+    local preset = smtp_hosts[a.provider]
+    local host = preset and preset.host or (a.provider == "custom" and a.smtp_host)
+    if type(host) ~= "string" or host == "" then return nil, "请先在邮箱设置中填写 SMTP 服务器" end
+    local port = preset and preset.port or (a.provider == "custom" and a.smtp_port or 465)
+    local mode = preset and preset.tls or (a.smtp_tls == "starttls" and "starttls" or "tls")
+    return { host = host, port = port, tls = mode, user = login(a),
+        password = password_for(a, password), timeout_ms = 15000 }
 end
 
 -- 每个会话至多一轮待取结果，收信和连接测试共用这张表判断忙碌并取消兜底定时器。
@@ -120,67 +226,724 @@ local errors = {
 }
 local function problem(err) return errors[err] or "连接中断，请重试" end
 
--- 表单只接收布尔结果，失败文案仅用本地错误码映射，不回显服务端原文或凭据。
-local test_labels = { "测试连接", "连接成功" }
-local function test(a, secret, done)
-    local password = secret("password")
-    if not password then test_labels[3] = errors.secret; return false end
-    local session, err = mail.test(options(a, password))
-    if not session then test_labels[3] = problem(err); return false end
-    await(session, function(result, reason)
-        session:close()
-        if not result then test_labels[3] = problem(reason) end
-        done(result ~= nil)
-    end)
-    return function() close(session) end
+local function send_problem(err)
+    return ({
+        auth = "发信登录被拒，请检查 SMTP 授权码和 SMTP 开关",
+        sender = "发件地址被拒绝，请检查邮箱设置",
+        recipient = "收件人被服务器拒绝，请检查地址",
+        rejected = "邮件被服务器拒收，请稍后重试",
+        invalid = "请检查发件地址、收件人和邮件内容",
+        timeout = "发信超时，请稍后重试",
+        network = "网络连接失败，请稍后重试",
+        tls = "TLS 握手失败，请检查 SMTP 加密方式和端口",
+        protocol = "SMTP 响应异常，请检查服务器设置",
+        unavailable = "无法启动发信服务，请重载插件",
+    })[err] or "发信失败，请稍后重试"
 end
 
-local function fixed(a) return not not a.password end
-local custom = { provider = "custom" }
-local accounts = f.entities {
-    key = "accounts", title = "邮箱账号", add_label = "添加邮箱", toggleable = true,
-    item = function(a)
-        return { title = a.email or "请检查邮箱地址", icon = "Mail",
-            subtitle = hosts[a.provider] or a.host or "请检查服务器" }
-    end,
-    editor = f.form { title = "收信设置", test = test, test_labels = test_labels, fields = {
-        -- 已保存的凭据不能随表单改动发送到另一台服务器。
-        f.select("provider", "邮箱服务", { options = choices, disabled_when = fixed }),
-        f.text("email", "邮箱地址", { required = true, placeholder = "name@example.com", validate = function(v)
-            if not v:match("^[^@%s%c]+@[^@%s%c]+$") or #v > 320 then return "请填写完整邮箱地址" end
-        end }),
-        f.text("host", "IMAP 服务器", { visible_when = custom, disabled_when = fixed, required = true,
-            placeholder = "imap.example.com", validate = function(v)
-                if not v:match("^[%w.%-]+$") or v:find("%.%.") or v:match("^%.") or v:match("%.$") then
-                    return "只填写服务器域名或 IPv4 地址，端口在下方设置"
-                end
-            end }),
-        f.number("port", "TLS 端口", { visible_when = custom, disabled_when = fixed, default = 993, min = 1, max = 65535, step = 1 }),
-        f.text("username", "登录名（可选）", { placeholder = "按邮箱服务自动填写" }),
-        f.secret("password", "授权码或应用专用密码", { required = true }),
-    } },
+local function trim(value)
+    return type(value) == "string" and value:match("^%s*(.-)%s*$") or ""
+end
+
+local compose = {
+    account = "", to = "", cc = "", bcc = "", subject = "", body = "",
+    in_reply_to = "", references = "", pending = false, sending = false, error = nil, result = nil,
 }
-island.preferences { mount = f.page { tabs = {
-    { id = "mail", title = "收信", children = {
-        accounts, island.prefs.settings_section { keys = { "unread_only", "code_only", "interval" } },
-        island.prefs.section { title = "各邮箱操作步骤", collapsible = true, children = {
-            island.prefs.row { title = "QQ 邮箱（imap.qq.com）", description = "① 网页登录 mail.qq.com → 设置 → 账户；② 在「POP3/IMAP/SMTP/Exchange/CardDAV/CalDAV 服务」中开启 IMAP/SMTP；③ 按提示用手机发送短信验证，记下 16 位授权码；④ 回到插件点「添加邮箱」，服务选「QQ 邮箱」，邮箱填完整地址，密码填授权码（不是 QQ 密码）；⑤ 点「测试连接」，成功后保存。" },
-            island.prefs.row { title = "网易 163 邮箱（imap.163.com）", description = "① 网页登录 mail.163.com → 设置 → POP3/SMTP/IMAP；② 开启「IMAP/SMTP 服务」，按页面提示完成手机验证；③ 复制页面显示的授权密码；④ 插件服务选「网易 163」，密码填授权密码（不是邮箱登录密码），测试连接后保存。" },
-            island.prefs.row { title = "网易 126 邮箱（imap.126.com）", description = "① 网页登录 mail.126.com → 设置 → POP3/SMTP/IMAP；② 开启「IMAP/SMTP 服务」并完成手机验证；③ 复制授权密码；④ 插件服务选「网易 126」，密码填授权密码，测试连接后保存。" },
-            island.prefs.row { title = "腾讯企业邮箱（imap.exmail.qq.com）", description = "① 网页登录 exmail.qq.com → 设置 → 客户端设置，确认开启 IMAP/SMTP；② 如管理员限制第三方客户端，请先在管理后台允许，或在「安全设置」生成客户端专用密码；③ 插件服务选「腾讯企业邮箱」，邮箱填完整地址，密码填客户端专用密码或授权码；④ 测试连接后保存。" },
-            island.prefs.row { title = "Google · Gmail（imap.gmail.com）", description = "① 在 Google 账户「安全性」中开启两步验证；② 搜索「应用专用密码」并新建一个（如选「邮件」「其他」），复制 16 位密码；③ Gmail 网页版 → 设置 → 转发和 POP/IMAP，确认「IMAP 访问」为已启用；④ 插件服务选「Google · Gmail」，密码填应用专用密码（可保留分组空格），测试连接后保存。仅允许 OAuth 登录的组织账号不适用。" },
-            island.prefs.row { title = "Apple · iCloud（imap.mail.me.com）", description = "① 在 Apple 账户「登录与安全 → App 专用密码」生成专用密码（需开启双重认证）；② 确认 iCloud 设置中已开启「邮件」；③ 插件服务选「Apple · iCloud」，密码填 App 专用密码；④ 登录名默认取 @ 前部分，若使用别名或自定义域请填写完整登录名；⑤ 测试连接后保存。" },
-            island.prefs.row { title = "自定义 IMAP", description = "① 确认服务器支持标准 IMAP 登录和直接 TLS（常见端口 993）；② 在服务商后台取得域名或 IPv4、登录名和密码或授权码；③ 插件服务选「自定义 IMAP」，填写 IMAP 服务器、TLS 端口、登录名（可选）、邮箱和密码；④ 测试连接成功后保存，更换服务器请新增账号。" },
+
+local function stage_compose(fields)
+    if compose.sending then return end
+    compose.account = fields.account or compose.account or ""
+    compose.to, compose.cc, compose.bcc = fields.to or "", fields.cc or "", fields.bcc or ""
+    compose.subject, compose.body = fields.subject or "", fields.body or ""
+    compose.in_reply_to, compose.references = fields.in_reply_to or "", fields.references or ""
+    compose.error, compose.result, compose.pending = nil, nil, true
+    island.open_settings()
+end
+
+local function prefixed(subject, prefix)
+    subject = type(subject) == "string" and subject or ""
+    if prefix == "回复" then
+        if subject:match("^%s*回复%s*[:：]") then return subject end
+        local rest = subject:match("^%s*[Rr][Ee]%s*[:：]%s*(.*)$")
+        if rest then return "回复: " .. rest end
+    elseif prefix == "Fwd" and subject:match("^%s*[Ff][Ww][Dd]?%s*[:：]") then
+        return subject
+    end
+    return prefix .. ": " .. subject
+end
+
+local start_island_draft
+
+local function reply_draft(row)
+    local reply_to = type(row.reply_to) == "string" and row.reply_to or ""
+    local target = reply_to ~= "" and reply_to or row.address or ""
+    local message_id = type(row.message_id) == "string" and row.message_id or ""
+    local refs = type(row.references) == "string" and row.references or ""
+    if message_id ~= "" then
+        refs = refs ~= "" and (refs .. " " .. message_id) or message_id
+    end
+    if not start_island_draft then return end
+    start_island_draft {
+        kind = "reply", account = row.account and row.account.id or "",
+        to = target, subject = prefixed(row.subject, "回复"),
+        body = "",
+        in_reply_to = message_id, references = refs,
+    }
+end
+
+local function forward_draft(row)
+    local time = type(row.time) == "number" and row.time or 0
+    local date = time > 0 and os.date("%Y-%m-%d %H:%M", time) or "未知"
+    local sender = type(row.sender) == "string" and row.sender or ""
+    local address = type(row.address) == "string" and row.address or ""
+    if address ~= "" then sender = sender .. " <" .. address .. ">" end
+    local recipient = type(row.recipient) == "string" and row.recipient or ""
+    local header = "---------- 转发邮件 ----------\n发件人: " .. sender
+        .. "\n时间: " .. date .. "\n主题: " .. (row.subject or "")
+        .. "\n收件人: " .. (recipient ~= "" and recipient or row.account.email) .. "\n\n"
+    if not start_island_draft then return end
+    start_island_draft {
+        kind = "forward", account = row.account and row.account.id or "",
+        to = "", subject = prefixed(row.subject, "Fwd"),
+        body = "\n\n" .. header .. (row.body or ""),
+    }
+end
+
+local function compose_account(settings, id)
+    for _, a in ipairs(type(settings.accounts) == "table" and settings.accounts or {}) do
+        if type(a) == "table" and a.id == id and a.enabled ~= false and type(a.email) == "string" then
+            return a
+        end
+    end
+end
+
+local function send_compose(ctx)
+    if compose.sending then return end
+    local function fail(message)
+        compose.error, compose.result = message, nil
+        ctx.session:set {}
+    end
+    local a = compose_account(ctx.settings, compose.account)
+    if not a then return fail("请选择已启用的发件邮箱") end
+    if trim(compose.to) == "" then return fail("请填写收件人") end
+    if #compose.body > 256 * 1024 then return fail("正文过长，最多 256 KiB") end
+    local ok, password = pcall(island.secrets.get, a.password)
+    if not ok or not password then return fail("无法读取授权码，请重新填写") end
+    local options, why = smtp_options(a, password)
+    if not options then return fail(why) end
+    local job, err = mail.send(options, {
+        from = a.email, to = compose.to, cc = compose.cc, bcc = compose.bcc,
+        subject = compose.subject, body = compose.body,
+        in_reply_to = compose.in_reply_to or "", references = compose.references or "",
+    })
+    if not job then return fail(err == "invalid" and send_problem("invalid") or send_problem(err)) end
+    compose.sending, compose.error, compose.result = true, nil, nil
+    ctx.session:set {}
+    await(job, function(result, reason)
+        pcall(job.close, job)
+        compose.sending = false
+        if result then
+            compose.to, compose.cc, compose.bcc, compose.subject, compose.body = "", "", "", "", ""
+            compose.in_reply_to, compose.references = "", ""
+            compose.result, compose.error = "邮件已发送", nil
+        else
+            compose.error, compose.result = send_problem(reason or "network"), nil
+        end
+        if ctx.session and ctx.session:is_open() then ctx.session:set {} end
+    end)
+end
+
+local function payload_text(value)
+    if type(value) == "string" then return value end
+    if type(value) == "number" then return tostring(value) end
+    return ""
+end
+
+local function valid_email(value)
+    return type(value) == "string" and #value <= 320 and value:match("^[^@%s%c]+@[^@%s%c]+$") ~= nil
+end
+
+local function valid_host(value)
+    return type(value) == "string" and #value > 0 and #value <= 253
+        and value:match("^[%w.%-]+$") ~= nil and not value:find("%.%.")
+        and not value:match("^%.") and not value:match("%.$")
+end
+
+local prefs_ctx, editor, prefs_feedback, connect_gen = nil, nil, nil, 0
+
+local function prefs_update(session)
+    local s = session or (prefs_ctx and prefs_ctx.session)
+    if s and s:is_open() then s:set {} end
+end
+
+local function prefs_fail(message)
+    prefs_feedback = { title = message, tone = "warning" }
+    prefs_update()
+end
+
+local function slot_exists(slot)
+    if type(slot) ~= "string" or slot == "" then return false end
+    local ok, has = pcall(island.secrets.has, slot)
+    return ok and has == true
+end
+
+local function cancel_connect()
+    if editor and editor.attempt then
+        local attempt = editor.attempt
+        editor.attempt = nil
+        if attempt.cancel then pcall(attempt.cancel) end
+    end
+end
+
+local function editor_has_secret()
+    if not editor then return false end
+    if type(editor.secret) == "string" and trim(editor.secret) ~= "" then return true end
+    return not editor.cleared and editor.existing ~= nil and slot_exists(editor.existing.password)
+end
+
+local function open_provider(provider)
+    if not providers[provider] then return end
+    connect_gen = connect_gen + 1
+    editor = {
+        serial = connect_gen, provider = provider, email = "",
+        imap_host = "", imap_port = 993, username = "",
+        smtp_host = "", smtp_port = 465, smtp_tls = "tls",
+        secret = nil, cleared = false, busy = false, error = nil, notice = nil, tested = false, from_chooser = true,
+    }
+end
+
+local function open_existing(a)
+    cancel_connect()
+    connect_gen = connect_gen + 1
+    local preset = smtp_hosts[a.provider]
+    editor = {
+        serial = connect_gen, existing = a, provider = a.provider or "custom", email = a.email or "",
+        imap_host = a.host or "", imap_port = tonumber(a.port) or 993, username = a.username or "",
+        smtp_host = a.smtp_host or "", smtp_port = tonumber(a.smtp_port) or (preset and preset.port or 465),
+        smtp_tls = a.smtp_tls or (preset and preset.tls or "tls"),
+        secret = nil, cleared = false, busy = false, error = nil, notice = nil, tested = false, from_chooser = false,
+    }
+end
+
+local function open_chooser()
+    cancel_connect()
+    editor = { choosing = true }
+end
+
+local function copy_accounts(ctx)
+    local out = {}
+    for _, a in ipairs(type(ctx.settings.accounts) == "table" and ctx.settings.accounts or {}) do
+        if type(a) == "table" then out[#out + 1] = a end
+    end
+    if #out == 0 then setmetatable(out, { __island_array = true }) end
+    return out
+end
+
+local function copy_table(value)
+    local out = {}
+    for k, v in pairs(value) do out[k] = v end
+    return out
+end
+
+local function commit_accounts(ctx, accounts, extra)
+    if #accounts == 0 then setmetatable(accounts, { __island_array = true }) end
+    local draft = { settings = { accounts = accounts } }
+    if extra then
+        for k, v in pairs(extra) do draft[k] = v end
+    end
+    return pcall(ctx.config.commit, draft)
+end
+
+local actions = {}
+
+actions.add_account = function(_, session)
+    prefs_feedback = nil
+    open_chooser()
+    prefs_update(session)
+end
+
+actions.editor_back = function(_, session)
+    cancel_connect()
+    if editor then
+        if editor.choosing then
+            editor = nil
+        elseif editor.from_chooser then
+            editor = { choosing = true }
+        else
+            editor = nil
+        end
+    end
+    prefs_update(session)
+end
+
+actions.choose_provider = function(value, session)
+    if not editor or not editor.choosing then return end
+    open_provider(payload_text(value))
+    prefs_update(session)
+end
+
+local function edit_editor(key)
+    return function(value, session)
+        if not editor or editor.busy then return end
+        if key == "imap_port" or key == "smtp_port" then
+            editor[key] = tonumber(value) or editor[key]
+        else
+            editor[key] = payload_text(value)
+        end
+        editor.error, editor.notice, editor.tested = nil, nil, false
+        prefs_update(session)
+    end
+end
+for _, key in ipairs { "email", "imap_host", "imap_port", "username", "smtp_host", "smtp_port", "smtp_tls" } do
+    actions["edit_" .. key] = edit_editor(key)
+end
+
+actions.edit_secret = function(value, session)
+    if not editor or editor.busy then return end
+    editor.secret = payload_text(value)
+    editor.cleared = false
+    editor.error, editor.notice, editor.tested = nil, nil, false
+    prefs_update(session)
+end
+
+actions.clear_secret = function(_, session)
+    if not editor or editor.busy then return end
+    editor.secret = nil
+    editor.cleared = true
+    editor.error, editor.notice, editor.tested = nil, nil, false
+    prefs_update(session)
+end
+
+local function prepare_editor(ctx)
+    if not editor then return nil, "请选择邮箱服务。" end
+    local info = providers[editor.provider]
+    if not info then return nil, "请选择邮箱服务。" end
+    local email = editor.existing and editor.existing.email or trim(editor.email)
+    if not valid_email(email) then
+        return nil, "请填写完整的邮箱地址，例如 name@example.com。"
+    end
+    local custom = editor.provider == "custom"
+    local host, port = info.imap, 993
+    if custom then
+        host, port = trim(editor.imap_host), tonumber(editor.imap_port)
+        if not valid_host(host) then
+            return nil, "IMAP 服务器只填主机名，例如 imap.example.com。"
+        end
+        if not port or port < 1 or port > 65535 or port % 1 ~= 0 then
+            return nil, "请填写有效的 IMAP 端口。"
+        end
+        local smtp_host = trim(editor.smtp_host)
+        if smtp_host ~= "" and not valid_host(smtp_host) then
+            return nil, "SMTP 服务器只填主机名，例如 smtp.example.com。"
+        end
+        local smtp_port = tonumber(editor.smtp_port)
+        if smtp_port and (smtp_port < 1 or smtp_port > 65535 or smtp_port % 1 ~= 0) then
+            return nil, "请填写有效的 SMTP 端口。"
+        end
+    end
+    local password = type(editor.secret) == "string" and trim(editor.secret) or ""
+    local using_saved = false
+    if password == "" and not editor.cleared and editor.existing and slot_exists(editor.existing.password) then
+        local ok, saved = pcall(island.secrets.get, editor.existing.password)
+        if ok and type(saved) == "string" then
+            password, using_saved = saved, true
+        end
+    end
+    if password == "" then
+        return nil, "请填写" .. info.secret .. "。"
+    end
+    for _, a in ipairs(type(ctx.settings.accounts) == "table" and ctx.settings.accounts or {}) do
+        if type(a) == "table" and type(a.email) == "string"
+            and a.email:lower() == email:lower()
+            and (not editor.existing or a.id ~= editor.existing.id) then
+            return nil, "这个邮箱已经添加。"
+        end
+    end
+    local account = editor.existing and copy_table(editor.existing) or {}
+    account.id = account.id or ctx.new_id()
+    account.provider = editor.provider
+    account.email = email
+    if account.enabled == nil then account.enabled = true end
+    if type(account.password) ~= "string" or account.password == "" then
+        account.password = "forms." .. ctx.new_id()
+    end
+    if custom then
+        account.host, account.port = host, port
+        account.username = trim(editor.username)
+        local smtp_host = trim(editor.smtp_host)
+        account.smtp_host = smtp_host ~= "" and smtp_host or nil
+        account.smtp_port = tonumber(editor.smtp_port) or 465
+        account.smtp_tls = editor.smtp_tls == "starttls" and "starttls" or "tls"
+    end
+    return { account = account, password = password, using_saved = using_saved, email = email }
+end
+
+actions.test_connect = function(_, session)
+    if not editor or editor.busy or not prefs_ctx then return end
+    local ctx = prefs_ctx
+    local prepared, failure = prepare_editor(ctx)
+    if not prepared then
+        editor.error, editor.notice = failure, nil
+        prefs_update(session)
+        return
+    end
+    local probe, err = mail.test(options(prepared.account, prepared.password))
+    if not probe then
+        editor.error, editor.notice = problem(err), nil
+        prefs_update(session)
+        return
+    end
+    local current = editor
+    current.busy, current.error, current.notice, current.tested = "test", nil, nil, false
+    local attempt = { session = session, probe = probe, cancel = function() close(probe) end }
+    current.attempt = attempt
+    prefs_update(session)
+    await(probe, function(result, reason)
+        probe:close()
+        if not prefs_ctx or prefs_ctx ~= ctx or editor ~= current or current.attempt ~= attempt
+            or not ctx.session:is_open() then
+            return
+        end
+        current.attempt = nil
+        current.busy = false
+        if result then
+            current.tested, current.notice, current.error = true, "连接成功", nil
+        else
+            current.tested, current.notice, current.error = false, nil, problem(reason)
+        end
+        prefs_update(ctx.session)
+    end)
+end
+
+actions.save_account = function(_, session)
+    if not editor or editor.busy or not prefs_ctx then return end
+    local ctx = prefs_ctx
+    local prepared, failure = prepare_editor(ctx)
+    if not prepared then
+        editor.error, editor.notice = failure, nil
+        prefs_update(session)
+        return
+    end
+    local account = prepared.account
+    local accounts, replaced = {}, false
+    for _, a in ipairs(type(ctx.settings.accounts) == "table" and ctx.settings.accounts or {}) do
+        if type(a) == "table" and a.id == account.id then
+            accounts[#accounts + 1], replaced = account, true
+        elseif type(a) == "table" then
+            accounts[#accounts + 1] = a
+        end
+    end
+    if not replaced then accounts[#accounts + 1] = account end
+    local secrets = {}
+    if not editor.existing or not prepared.using_saved then secrets[account.password] = prepared.password end
+    if not commit_accounts(ctx, accounts, next(secrets) and { secrets = secrets } or nil) then
+        editor.error, editor.notice = "保存失败，请重试。", nil
+        prefs_update(session)
+        return
+    end
+    prefs_feedback = { title = "已保存 " .. prepared.email, tone = "positive" }
+    editor = nil
+    prefs_update(ctx.session)
+end
+
+local function toggle_account(id, enabled, session)
+    local ctx = prefs_ctx
+    if not ctx then return end
+    local list, found = copy_accounts(ctx), false
+    for i, a in ipairs(list) do
+        if a.id == id then
+            local copy = copy_table(a)
+            copy.enabled = enabled
+            list[i], found = copy, true
+            break
+        end
+    end
+    if not found then return end
+    if commit_accounts(ctx, list) then prefs_feedback = nil else prefs_fail("保存失败，请重试。") end
+    prefs_update(session)
+end
+
+local function remove_account(id, session)
+    local ctx = prefs_ctx
+    if not ctx then return end
+    local list, removed, slots = {}, nil, {}
+    for _, a in ipairs(type(ctx.settings.accounts) == "table" and ctx.settings.accounts or {}) do
+        if type(a) == "table" and a.id == id then
+            removed = a
+            if type(a.password) == "string" then slots[#slots + 1] = a.password end
+        elseif type(a) == "table" then
+            list[#list + 1] = a
+        end
+    end
+    if not removed then return end
+    if not commit_accounts(ctx, list, { remove = { title = removed.email or "邮箱账号", slots = slots } }) then
+        return prefs_fail("删除失败，请重试。")
+    end
+    if editor and editor.existing and editor.existing.id == id then
+        cancel_connect()
+        editor = nil
+    end
+    prefs_feedback = nil
+    prefs_update(session)
+end
+
+local function compose_edit(key)
+    return function(value, session)
+        if compose.sending then return end
+        compose[key] = payload_text(value)
+        compose.error, compose.result = nil, nil
+        prefs_update(session)
+    end
+end
+for _, key in ipairs { "account", "to", "cc", "bcc", "subject", "body" } do
+    actions["compose_" .. key] = compose_edit(key)
+end
+actions.compose_send = function(_, session)
+    if prefs_ctx then send_compose(prefs_ctx) end
+    prefs_update(session)
+end
+
+local function compose_tab()
+    local list = {}
+    for _, a in ipairs(type(prefs_ctx.settings.accounts) == "table" and prefs_ctx.settings.accounts or {}) do
+        if type(a) == "table" and a.enabled ~= false and type(a.id) == "string" and type(a.email) == "string" then
+            list[#list + 1] = { value = a.id,
+                label = a.email .. " · " .. (provider_names[a.provider] or a.provider or "邮箱") }
+        end
+    end
+    local children = {}
+    if #list == 0 then
+        children[1] = island.prefs.callout { title = "请先在「收信」页添加并启用邮箱账号", tone = "warning" }
+    else
+        local known = false
+        for _, option in ipairs(list) do if option.value == compose.account then known = true end end
+        if not known then compose.account = list[1].value end
+        children[#children + 1] = island.prefs.select { id = "compose-account", label = "发件邮箱",
+            value = compose.account, options = list, disabled = compose.sending, on_change = "compose_account" }
+        children[#children + 1] = island.prefs.text { id = "compose-to", label = "收件人",
+            value = compose.to, placeholder = "多个地址用逗号分隔", disabled = compose.sending, on_change = "compose_to" }
+        children[#children + 1] = island.prefs.text { id = "compose-cc", label = "抄送（Cc）",
+            value = compose.cc, disabled = compose.sending, on_change = "compose_cc" }
+        children[#children + 1] = island.prefs.text { id = "compose-bcc", label = "密送（Bcc）",
+            value = compose.bcc, disabled = compose.sending, on_change = "compose_bcc" }
+        children[#children + 1] = island.prefs.text { id = "compose-subject", label = "主题",
+            value = compose.subject, disabled = compose.sending, on_change = "compose_subject" }
+        children[#children + 1] = island.prefs.textarea { id = "compose-body", label = "正文",
+            value = compose.body, placeholder = "写点什么…", disabled = compose.sending, on_change = "compose_body" }
+    end
+    if compose.result then
+        children[#children + 1] = island.prefs.callout { title = compose.result, tone = "positive" }
+    end
+    if compose.error then
+        children[#children + 1] = island.prefs.callout { title = compose.error, tone = "destructive" }
+    end
+    children[#children + 1] = island.prefs.action {
+        label = compose.sending and "正在发送…" or "发送邮件", style = "primary",
+        loading = compose.sending, disabled = compose.sending, on_click = "compose_send",
+    }
+    return { id = "compose", title = "写信", children = {
+        island.prefs.section {
+            title = "写邮件",
+            description = "通过已保存账号的 SMTP 发信；回复与转发会自动填入收件人和引用内容，密送地址不写入邮件头。",
+            children = children,
+        },
+    } }
+end
+
+local function mail_tab()
+    local items = {}
+    for _, a in ipairs(type(prefs_ctx.settings.accounts) == "table" and prefs_ctx.settings.accounts or {}) do
+        if type(a) == "table" and type(a.id) == "string" then
+            local account = a
+            local provider = provider_names[account.provider] or account.host or "请检查服务器"
+            items[#items + 1] = island.prefs.entity_item {
+                id = account.id, title = account.email or "请检查邮箱地址", icon = "Mail",
+                subtitle = provider .. (account.provider == "custom" and account.host and (" · " .. account.host) or ""),
+                enabled = account.enabled ~= false,
+                on_toggle = function(enabled, session) toggle_account(account.id, enabled, session) end,
+                on_edit = function(_, session) open_existing(account); prefs_update(session) end,
+                on_delete = function(_, session) remove_account(account.id, session) end,
+            }
+        end
+    end
+    local children = {}
+    if prefs_feedback then
+        children[#children + 1] = island.prefs.callout {
+            id = "mail-feedback", title = prefs_feedback.title, tone = prefs_feedback.tone or "neutral" }
+    end
+    children[#children + 1] = island.prefs.row {
+        id = "mail-intro",
+        title = "连接邮箱后，新邮件显示在通知页和岛上，邮件里的验证码可以直接复制。",
+        description = "邮件客户端或网页邮箱已经发出 Windows 通知的，不需要再连接。",
+    }
+    children[#children + 1] = island.prefs.section {
+        id = "mail-accounts", title = "邮箱账号",
+        description = "只读取收件箱里的新邮件，不改变已读状态。授权码或登录凭据加密保存在本机。",
+        actions = { island.prefs.action { id = "mail-add", label = "添加邮箱", icon = "Add",
+            style = "primary", on_click = "add_account" } },
+        children = { island.prefs.collection {
+            id = "mail-accounts-list", items = items,
+            empty = island.prefs.empty { icon = "Mail", title = "还没有连接邮箱",
+                description = "支持 QQ、网易、Gmail、iCloud 等邮箱，以及任何提供 IMAP 的公司或学校邮箱。" },
         } },
-        island.prefs.row { title = "阅读与提醒",
-            description = "每个账号预览最近 12 封。首次收信时已有的邮件不亮红点，不改动邮箱。默认只显示未读邮件：打开邮件或成功复制验证码后从本机列表隐藏，并将该封邮件同步为已读；关闭「只显示未读」后显示最近邮件（含已读）。开启「只显示验证码」后普通邮件不显示也不弹窗，仅保留带验证码的邮件。" },
-        island.prefs.row { title = "删除通知与账号",
-            description = "在收件箱列表或邮件详情点垃圾桶图标，会直接删除这条邮件通知并从本机列表隐藏，不会删除邮箱服务器里的邮件，也不会改动邮箱里的已读状态。在「邮箱账号」列表点账号右侧的删除按钮可删除邮箱账号，并一并清除已保存的授权码。" },
-    } },
-} } }
+    }
+    children[#children + 1] = island.prefs.settings_section { keys = { "unread_only", "code_only", "interval" } }
+    children[#children + 1] = island.prefs.section { title = "阅读与提醒", children = {
+        island.prefs.row { title = "每个账号预览最近 12 封", description = "首次收信时已有的邮件不亮红点，不改动邮箱。默认只显示未读邮件：打开邮件或成功复制验证码后从本机列表隐藏，并将该封邮件同步为已读。开启「只显示验证码」后普通邮件不显示也不弹窗，仅保留带验证码的邮件。" },
+        island.prefs.row { title = "删除通知与账号", description = "删除通知只在当前视图隐藏并标记本机已读，不会删除服务器邮件；删除邮箱账号会一并清除已保存的授权码。" },
+    } }
+    return { id = "mail", title = "收信", children = children }
+end
+
+local function provider_items()
+    local items = {}
+    for _, id in ipairs { "qq", "163", "126", "exmail", "outlook", "gmail", "icloud", "custom" } do
+        local info = providers[id]
+        items[#items + 1] = { id = id, title = info.name, description = info.note, icon = "Mail" }
+    end
+    return items
+end
+
+local function editor_view()
+    if not editor then return nil end
+    if editor.choosing then
+        return island.prefs.subview {
+            title = "添加邮箱", on_close = "editor_back",
+            children = { island.prefs.section {
+                title = "选择邮箱服务",
+                description = "选择要连接的邮箱服务，下一步会显示该服务获取授权码或专用密码的步骤。",
+                children = { island.prefs.template_picker {
+                    id = "mail-provider-picker", items = provider_items(), on_select = "choose_provider",
+                } },
+            } },
+        }
+    end
+    local info = providers[editor.provider] or providers.custom
+    local serial = tostring(editor.serial or 0)
+    local busy = editor.busy ~= false
+    local children = {}
+    if editor.existing then
+        children[#children + 1] = island.prefs.row {
+            id = "connect-identity", icon = "Mail", title = editor.existing.email or "请检查邮箱地址",
+            description = info.name .. (info.imap and (" · " .. info.imap) or ""),
+        }
+    end
+    local steps = {}
+    for i, step in ipairs(info.steps or {}) do
+        steps[#steps + 1] = island.prefs.row { id = "connect-step-" .. i, title = i .. ". " .. step }
+    end
+    if info.code_page then
+        local host = info.code_page:match("^https://([^/]+)") or ""
+        steps[#steps + 1] = island.prefs.link { id = "connect-open-page", label = "打开 " .. host .. " ↗", url = info.code_page }
+    end
+    children[#children + 1] = island.prefs.card { id = "connect-steps", title = info.heading, children = steps }
+    if not editor.existing then
+        children[#children + 1] = island.prefs.text {
+            id = "connect-email-" .. serial, label = "邮箱地址", value = editor.email or "",
+            placeholder = "name@example.com", disabled = busy, on_change = "edit_email",
+        }
+    end
+    if editor.provider == "custom" then
+        children[#children + 1] = island.prefs.text {
+            id = "connect-host-" .. serial, label = "IMAP 服务器", value = editor.imap_host or "",
+            placeholder = "imap.example.com", disabled = busy, on_change = "edit_imap_host",
+        }
+        children[#children + 1] = island.prefs.number {
+            id = "connect-port-" .. serial, label = "IMAP TLS 端口", value = tonumber(editor.imap_port) or 993,
+            min = 1, max = 65535, step = 1, disabled = busy, on_change = "edit_imap_port",
+        }
+        children[#children + 1] = island.prefs.text {
+            id = "connect-user-" .. serial, label = "登录名（可选）", value = editor.username or "",
+            placeholder = "按邮箱地址自动填写", disabled = busy, on_change = "edit_username",
+        }
+        children[#children + 1] = island.prefs.text {
+            id = "connect-smtp-host-" .. serial, label = "SMTP 服务器（发信，可选）",
+            value = editor.smtp_host or "", placeholder = "smtp.example.com", disabled = busy,
+            on_change = "edit_smtp_host",
+        }
+        children[#children + 1] = island.prefs.number {
+            id = "connect-smtp-port-" .. serial, label = "SMTP 端口", value = tonumber(editor.smtp_port) or 465,
+            min = 1, max = 65535, step = 1, disabled = busy, on_change = "edit_smtp_port",
+        }
+        children[#children + 1] = island.prefs.select {
+            id = "connect-smtp-tls-" .. serial, label = "SMTP 加密",
+            value = editor.smtp_tls == "starttls" and "starttls" or "tls",
+            options = { { value = "tls", label = "直接 TLS（常见 465）" }, { value = "starttls", label = "STARTTLS（常见 587）" } },
+            disabled = busy, on_change = "edit_smtp_tls",
+        }
+    end
+    local saved = editor_has_secret()
+    children[#children + 1] = island.prefs.secret {
+        id = "connect-secret-" .. serial, label = info.secret or "授权码", has_value = saved,
+        masked_hint = saved and "已保存在本机" or nil,
+        placeholder = editor.existing and ("留空沿用已保存的" .. (info.secret or "授权码"))
+            or ("粘贴" .. (info.secret or "授权码")),
+        disabled = busy, on_change = "edit_secret", on_clear = "clear_secret",
+    }
+    if editor.notice then
+        children[#children + 1] = island.prefs.callout { id = "connect-notice", title = editor.notice, tone = "positive" }
+    end
+    if editor.error then
+        children[#children + 1] = island.prefs.callout { id = "connect-error", title = editor.error, tone = "destructive" }
+    end
+    local servers = editor.provider == "custom" and "你填写的服务器"
+        or ((info.imap or "") .. (info.smtp and (" 和 " .. info.smtp) or ""))
+    children[#children + 1] = island.prefs.row {
+        id = "connect-privacy", icon = "Lock",
+        title = (info.secret or "授权码") .. "加密保存在本机，只发往 " .. servers .. "。",
+        description = "只读取新到的邮件，不改变已读状态。",
+    }
+    local ready = not busy
+    if ready then
+        local email = editor.existing and editor.existing.email or trim(editor.email)
+        if email == "" or not saved or (editor.provider == "custom" and trim(editor.imap_host) == "") then ready = false end
+    end
+    return island.prefs.subview {
+        title = (editor.existing and "重新连接 " or "连接 ") .. info.name,
+        on_close = "editor_back", children = children,
+        footer_actions = {
+            island.prefs.action {
+                id = "connect-test", label = editor.busy == "test" and "正在测试…" or "测试连接",
+                style = "secondary", loading = editor.busy == "test", disabled = not ready,
+                on_click = "test_connect",
+            },
+            island.prefs.action {
+                id = "connect-save", label = editor.busy == "save" and "正在保存…" or "保存",
+                style = "primary", loading = editor.busy == "save", disabled = not ready,
+                on_click = "save_account",
+            },
+        },
+    }
+end
+
+island.preferences { mount = function(ctx)
+    prefs_ctx = ctx
+    editor = nil
+    cancel_connect()
+    local first = compose.pending
+    compose.pending = false
+    return {
+        state = {},
+        actions = actions,
+        view = function()
+            local mail, write = mail_tab(), compose_tab()
+            return island.prefs.page {
+                tabs = first and { write, mail } or { mail, write },
+                subview = editor_view(),
+            }
+        end,
+        close = function()
+            cancel_connect()
+            editor = nil
+            prefs_ctx = nil
+        end,
+    }
+end }
 
 local boxes, scope, alerts = {}, 0, {}
 local act, timer, current, unread_only
+local island_draft, island_serial = nil, 0
+local draft_close, draft_send, start_new_mail
 local publish, refresh, start
 
 local function box_of(row)
@@ -373,7 +1136,129 @@ local function address(label, value, name)
     }
 end
 
+local draft_placeholders = {
+    to = "收件人邮箱，多个用逗号或分号分隔", cc = "抄送邮箱", bcc = "密送邮箱",
+    subject = "主题", body = "正文",
+}
+-- 低透明度浅底让字段更像邮箱表单的平面行，同时保留按钮反馈。
+local draft_field_surface = "#FFFFFF26"
+
+local function select_draft_field(field)
+    local d = island_draft
+    if not d or d.sending or d.field == field then return end
+    d.field = field
+    publish()
+end
+
+local function draft_link(d, field, label)
+    local value = d[field] or ""
+    local active = d.field == field
+    return ui.button(ui.text(label, {
+        style = "caption", color = active and blue or (value ~= "" and color.primary or color.secondary),
+    }), function() select_draft_field(field) end, {
+        key = "draft-field-" .. field, accent = active and blue or draft_field_surface,
+        disabled = d.sending == true, frame = { w = 34, h = 22 }, shrink = false,
+        accessible_name = label .. (value ~= "" and ("：" .. value) or ""),
+    })
+end
+
+local function draft_field_button(d, field, label)
+    local value = d[field] or ""
+    local active = d.field == field
+    return ui.button(ui.hstack { spacing = 5, frame = { w = "fill" }, align = "center",
+        padding = { left = 8, right = 4 },
+        ui.text(label, { style = "caption", color = active and blue or color.secondary, shrink = false }),
+        ui.text(value ~= "" and value or "未填写", {
+            style = "label", color = value ~= "" and color.primary or (active and blue or color.secondary),
+            truncate = "middle", layout_priority = 1,
+        }),
+    }, function() select_draft_field(field) end, {
+        key = "draft-field-" .. field, accent = active and blue or draft_field_surface,
+        disabled = d.sending == true, frame = { w = "fill", h = 22 },
+        accessible_name = label .. "：" .. (value ~= "" and value or "未填写"),
+    })
+end
+
+local function draft_view(d)
+    local a = compose_account(island.settings, d.account)
+    local provider = a and a.provider or nil
+    local icon = logo(provider, 22, nil, "mail")
+    local kind = d.kind == "reply" and "回复邮件" or d.kind == "forward" and "转发邮件" or "写邮件"
+    local field = d.field or "body"
+    local multiline = field == "body"
+    local status = d.error and (kind .. " · " .. d.error) or kind
+    local editor = ui.text_editor(d[field] or "", {
+        key = "mail-draft:" .. d.serial .. ":" .. field,
+        multiline = multiline,
+        max_length = multiline and 32767 or 4096,
+        enter_behavior = multiline and "newline" or "submit",
+        autofocus = true, readonly = d.sending == true,
+        placeholder = draft_placeholders[field] or "",
+        padding = { left = 76 },
+        on_change = function(text)
+            if island_draft ~= d then return end
+            if d[field] ~= text then
+                d[field] = text
+                if d.error then d.error = nil; publish() end
+            end
+        end,
+        on_commit = function(text)
+            if island_draft ~= d then return end
+            local changed = d[field] ~= text
+            d[field] = text
+            local had_error = d.error ~= nil
+            if had_error then d.error = nil end
+            if field ~= "body" and (changed or had_error) then publish() end
+            if field == "body" and had_error then publish() end
+        end,
+        on_submit = function(text)
+            if island_draft ~= d then return end
+            d[field] = text
+            if field == "body" then
+                draft_send()
+            else
+                d.error = nil
+                d.field = field == "to" and "subject" or "body"
+                publish()
+            end
+        end,
+    })
+    local leading = ui.hstack { spacing = 6, align = "center",
+        circle("draft-close", "Dismiss", "取消写信", function() draft_close() end),
+        icon,
+    }
+    local center = ui.vstack { frame = { w = "fill" }, align = "start", spacing = 2,
+        ui.hstack { spacing = 4, frame = { w = "fill" },
+            draft_field_button(d, "to", "收件人"),
+            draft_link(d, "cc", "抄送"),
+            draft_link(d, "bcc", "密送"),
+        },
+        ui.hstack { spacing = 4, frame = { w = "fill" },
+            draft_field_button(d, "subject", "主题"),
+            draft_link(d, "body", "正文"),
+        },
+        ui.text(status, { style = "caption", lines = 1,
+            color = d.error and color.warning or color.secondary }),
+    }
+    local trailing = ui.button(
+        ui.text(d.sending and "发送中…" or "发送"),
+        function() draft_send() end,
+        { key = "draft-send", accent = blue, loading = d.sending == true,
+            disabled = d.sending == true, frame = { w = 68, h = 36 }, shrink = false })
+    return {
+        active = true,
+        minimal = icon,
+        compact = { leading = icon, trailing = ui.text(d.kind == "reply" and "回复" or d.kind == "forward" and "转发" or "写信") },
+        expanded = {
+            size = "xl",
+            leading = leading, center = center, trailing = trailing,
+            bottom = editor,
+        },
+    }
+end
+
 local function view(s)
+    if island_draft then return draft_view(island_draft) end
     local icon = logo(s.provider, 22, s.unread, "mail")
     local expanded
     local row = s.current
@@ -386,7 +1271,7 @@ local function view(s)
                 circle("back", "ChevronLeft", "返回收件箱", function() current = nil; publish() end),
                 logo(row.account.provider, 22, nil, "mail"),
             },
-            -- 右栏最多 88 DIP，放时间和删除按钮；验证码在中栏优先保留宽度。
+            -- 中栏承载标题、地址、验证码和删除按钮；右栏最多 88 DIP，放时间和两个文字按钮。
             center = ui.hstack { frame = { w = "fill", h = 58 }, spacing = 6,
                 ui.vstack { frame = { w = "fill", h = 58 }, align = "start", spacing = 2,
                     ui.text(row.subject, { style = "title" }),
@@ -394,24 +1279,35 @@ local function view(s)
                     address("收件人", row.recipient ~= "" and row.recipient or row.account.email),
                 },
                 code_button(row),
-            },
-            trailing = ui.vstack { frame = header, align = "end", spacing = 4,
-                ui.text(stamp(row), { style = "caption", color = color.secondary, padding = { top = 4 } }),
                 delete_button(row),
+            },
+            trailing = ui.vstack { frame = header, align = "end", spacing = 2,
+                ui.text(stamp(row), { style = "caption", color = color.secondary, padding = { top = 4 } }),
+                ui.hstack { spacing = 2, align = "center",
+                    ui.button(ui.text("回复"), function() reply_draft(row) end,
+                        { key = "reply:" .. row.key, accessible_name = "回复邮件",
+                            frame = { w = 42, h = 30 }, shrink = false }),
+                    ui.button(ui.text("转发"), function() forward_draft(row) end,
+                        { key = "forward:" .. row.key, accessible_name = "转发邮件",
+                            frame = { w = 42, h = 30 }, shrink = false }),
+                },
             },
             bottom = ui.scroll_text(row.body, { key = "body:" .. row.key }),
         }
     else
         local bottom = list(s)
-        local center = p.titles(s.title, s.status)
+        local header = { frame = { w = "fill" }, spacing = 4, p.titles(s.title, s.status), ui.spacer() }
         if s.multiple then
-            -- 右栏最多 88 DIP，只容纳两个圆钮。切换放在中栏末尾，长邮箱名优先截断。
-            center = ui.hstack { frame = { w = "fill" }, spacing = 4, center, ui.spacer(),
-                circle("next", "ChevronRight", "切换邮箱", function()
-                    scope = (scope + 1) % (#boxes + 1)
-                    publish()
-                end) }
+            -- 右栏最多 88 DIP，只容纳两个圆钮。切换和写信放在中栏末尾，长邮箱名优先截断。
+            header[#header + 1] = circle("next", "ChevronRight", "切换邮箱", function()
+                scope = (scope + 1) % (#boxes + 1)
+                publish()
+            end)
         end
+        if not s.empty then
+            header[#header + 1] = circle("compose", "Edit", "写邮件", function() start_new_mail() end)
+        end
+        local center = ui.hstack(header)
         local actions = s.empty and ui.button(ui.text("添加邮箱"), island.open_settings,
             { key = "settings", frame = { w = 88, h = 36 } }) or ui.hstack { spacing = 12,
             circle("refresh", "Refresh", "立即收信", function() refresh(true) end, s.loading),
@@ -462,6 +1358,93 @@ function publish()
         act = island.activity { id = "inbox", channel = "inbox", accent = blue,
             state = { inbox = s }, view = function(state) return view(state.inbox) end }
     end
+end
+
+start_island_draft = function(fields)
+    if not fields then return end
+    island_serial = island_serial + 1
+    island_draft = {
+        serial = island_serial, kind = fields.kind or "new", account = fields.account or "",
+        in_reply_to = fields.in_reply_to or "", references = fields.references or "",
+        to = fields.to or "", cc = fields.cc or "", bcc = fields.bcc or "",
+        subject = fields.subject or "", body = fields.body or "",
+        field = "body", sending = false, error = nil,
+    }
+    publish()
+end
+
+start_new_mail = function()
+    local selected = boxes[scope] or (#boxes == 1 and boxes[1]) or boxes[1]
+    if not selected then island.open_settings(); return end
+    start_island_draft { kind = "new", account = selected.a.id }
+end
+
+draft_close = function()
+    if not island_draft or island_draft.sending then return end
+    island_draft = nil
+    publish()
+end
+
+draft_send = function()
+    local d = island_draft
+    if not d or d.sending then return end
+    local to, cc, bcc, subject = trim(d.to or ""), trim(d.cc or ""), trim(d.bcc or ""), trim(d.subject or "")
+    local body = (d.body or ""):gsub("^\n+", "")
+    if to == "" then
+        d.error = "请填写收件人"
+        d.field = "to"
+        publish()
+        return
+    end
+    if #body > 256 * 1024 then
+        d.error = "正文过长，最多 256 KiB"
+        d.field = "body"
+        publish()
+        return
+    end
+    local a = compose_account(island.settings, d.account)
+    if not a then
+        d.error = "请选择已启用的发件邮箱"
+        publish()
+        return
+    end
+    local ok, password = pcall(island.secrets.get, a.password)
+    if not ok or not password then
+        d.error = "无法读取授权码，请检查邮箱设置"
+        publish()
+        return
+    end
+    local options, why = smtp_options(a, password)
+    if not options then
+        d.error = why
+        publish()
+        return
+    end
+    local job, err = mail.send(options, {
+        from = a.email, to = to, cc = cc, bcc = bcc,
+        subject = subject, body = body,
+        in_reply_to = d.in_reply_to, references = d.references,
+    })
+    if not job then
+        d.error = send_problem(err)
+        publish()
+        return
+    end
+    d.sending, d.error = true, nil
+    publish()
+    await(job, function(result, reason)
+        pcall(job.close, job)
+        if island_draft ~= d then return end
+        d.sending = false
+        if result then
+            island_draft = nil
+            publish()
+            island.alert { id = "sent", channel = "feedback", view = p.feedback { kind = "success", title = "邮件已发送" } }
+        else
+            d.error = send_problem(reason or "network")
+            publish()
+        end
+    end)
 end
 
 local function merge(box, rows)
@@ -614,7 +1597,10 @@ island.preview(function(r)
     elseif r.channel == "feedback" then return { accent = mint, view = feedback(true) } end
 end)
 island.on("presentation", function(id, mode)
-    if id == "inbox" and mode ~= "expanded" and current then current = nil; publish() end
+    if id == "inbox" and mode ~= "expanded" then
+        if island_draft then return end
+        if current then current = nil; publish() end
+    end
 end)
 island.on("settings", configure)
 island.on("unload", function()

@@ -6,8 +6,8 @@
 | --- | --- | --- |
 | `battery` | `island/power.dll` | 接电、低电量、告急分别使用一个 Alert Channel。「知道了」只关闭提醒 |
 | `bilibili` | `island/bilibili.dll` | 宿主 0.4.4 起。扫码登录、分类提醒、消息详情和主站每日签到 |
-| [`devices`](../modules/system.md) | `island/devices.dll` | 宿主 0.4.2 起。对同一设备消抖，只报告真实变化；常驻显示蓝牙与 2.4G 无线鼠标、键盘、耳机等设备电量，支持每台设备的显示开关、预警与告警阈值、颜色和电量提示 |
-| [`mail`](../modules/mail.md) | `island/mail.dll`、`island/clipboard.dll`、`mail.store/` 下的服务商图标 | 宿主 0.4.2 起。合并多个 IMAP 收件箱，历史邮件不亮红点。默认只显示未读并同步已读，可在收件箱或详情删除通知（仅本机隐藏，不删服务器邮件），可开启「只显示验证码」或关闭「只显示未读」 |
+| [`devices`](../modules/system.md) | `island/devices.dll` | 宿主 0.4.2 起。对同一设备消抖，只报告真实变化；「显示与设备」常驻显示蓝牙与 2.4G 无线鼠标、键盘、耳机等设备电量，支持每台设备的显示开关、预警与告警阈值、颜色和电量提示 |
+| [`mail`](../modules/mail.md) | `island/mail.dll`、`island/clipboard.dll`、`mail.store/` 下的服务商图标 | 宿主 0.4.7 起。合并多个 IMAP 收件箱并通过 SMTP 发信、回复和转发，岛上可直接写信、回复和转发，历史邮件不亮红点。默认只显示未读并同步已读，可在收件箱或详情删除通知（仅本机隐藏，不删服务器邮件），可开启「只显示验证码」或关闭「只显示未读」 |
 | [`media`](#正在播放) | `island/media.dll`、`island/json.dll`、`media.store/coast.jpg`（预览封面）、`media.store/NOTICE.txt` | 宿主 0.4.7 起。播控、网易云收起态歌词与封面配色、整页同步歌词和系统主音量 |
 | `network` | `island/network.dll` | 宿主 0.4.2 起。上传和下载速度可左右或上下排列，展开查看外网信息和流量趋势 |
 | [`nodeseek`](nodeseek.md) | `island/json.dll`、`island/nodeseek.dll` | 在专属窗口登录后通过 libcurl 每日签到，查看鸡腿、等级、提及、回复、私信和系统通知，按板块和标题关键词监控新帖 |
@@ -15,11 +15,11 @@
 | `resources` | `island/resources.dll` | 宿主 0.4.2 起。CPU、GPU、内存和磁盘可独立开关，选中的圆环越少，Compact 越窄 |
 | `privacy` | 无 | 用 FFI 聚合传感器来源。隐藏应用名的设置也适用于预览 |
 | [`qq`](qq.md) | `qq.store/mail.png` | 默认接收好友、群、频道、新邮件和运营活动五类 QQ 系统通知。新邮件用邮箱图标；点带红点的企鹅可查看积压消息 |
-| [`quota`](quota.md) | `island/json.dll`、`island/quota.dll`、`quota.store/logos/` | 宿主 0.4.7 起。显示 Codex、Claude Code、Antigravity、TRAE、DeepSeek Harness 和 WorkBuddy 等订阅与余额。支持 Magpie 缓存、套餐直连和按账号控制同步 |
+| [`quota`](quota.md) | `island/json.dll`、`island/quota.dll`、`quota.store/logos/` | 宿主 0.4.7 起。显示 Codex、Claude Code、Antigravity、TRAE CN、DeepSeek Harness 和 WorkBuddy 等订阅与余额。支持 Magpie 缓存、套餐直连和按账号控制同步 |
 | [`stocks`](stocks.md) | `island/json.dll` | 宿主 0.4.2 起。A 股、港股、美股混合自选，点选切换常驻行情，展开看分时。按各市场当地时间检查到价和涨跌幅，支持今日静音及低调模式 |
 | `timer` | 无 | 宿主 0.4.2 起。用 FFI 计时。「倒计时」渠道默认为「始终」；设为「按需」后，计时中自动显示，暂停、复位或结束后恢复按需唤出。到期后可选「再来一次」或关闭 |
 | [`translate`](translate.md) | `island/clipboard.dll`、`island/json.dll`、`island/selection.dll`、`island/utf8.dll` | 选中文字后点「译」，网页表格中也可只选单词的一部分。支持免密钥的 Google 网页翻译或 DeepL 官方 API，长译文可滚动阅读并复制全文 |
-| [`weather`](weather.md) | `island/json.dll`、`island/location.dll` | 电脑定位或按区县、乡镇搜索选城；默认和风天气（StoneLeaves 匿名接口），可切换 Open-Meteo，查看实况、逐时和未来六天预报，背景随昼夜和天气变化 |
+| [`weather`](weather.md) | `island/json.dll`、`island/location.dll` | 电脑定位或按区县、乡镇搜索选城；默认和风天气（StoneLeaves 匿名接口），可切换小米天气（中国大陆）或 Open-Meteo，所选源获取失败时自动切换其他源，查看实况、逐时和未来六天预报，背景随昼夜和天气变化 |
 
 哔哩哔哩、正在播放、NodeSeek、AI 额度、股票、划词翻译和天气使用宿主 0.4.2 内置的 `island.http`。
 

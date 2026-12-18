@@ -3,7 +3,7 @@
 @id          quota
 @name        AI 额度
 @description 查看 Codex、Claude Code、Antigravity、TRAE、DeepSeek Harness 和 WorkBuddy 等平台的订阅、积分与余额，支持 Magpie 本机缓存和按账号控制同步
-@version     0.3.4
+@version     0.3.6
 @author      NodeLane
 @api         1
 @min_host    0.4.7
@@ -13,7 +13,7 @@
 ==Settings==
 sync = { type = "toggle", label = "启用额度同步", default = true }
 automatic = { type = "toggle", label = "可见时自动刷新", default = true }
-background_cli = { type = "toggle", label = "允许自动刷新启动 CLI（Antigravity、TRAE CLI、Codex 回退）", default = true }
+background_cli = { type = "toggle", label = "允许自动刷新启动 CLI（Antigravity、Codex 回退）", default = true }
 magpie = { type = "toggle", label = "同步 Magpie 额度", default = false }
 port = { type = "number", label = "127.0.0.1 端口", default = 3425, min = 1, max = 65535, step = 1 }
 linked = { type = "custom", label = "缓存账号", default = [] }
@@ -25,7 +25,7 @@ env_mimo = { type = "toggle", label = "小米 MiMo", default = true }
 codex = { type = "toggle", label = "Codex", default = true }
 claude = { type = "toggle", label = "Claude Code", default = true }
 agy = { type = "toggle", label = "Antigravity", default = true }
-trae = { type = "toggle", label = "TRAE CLI", default = false }
+trae = { type = "toggle", label = "TRAE CN", default = true }
 dsh = { type = "toggle", label = "DeepSeek Harness（读取本机授权或已保存的 API Key）", default = false }
 workbuddy = { type = "toggle", label = "WorkBuddy", default = true }
 environment = { type = "toggle", label = "自动识别环境变量中的平台密钥", default = true }
@@ -63,8 +63,9 @@ local sources = {
         url = "https://api.xiaomimimo.com/v1/platform/balance" },
     dsh = { name = "DeepSeek Harness", tint = "#507BFF",
         url = "https://platform.deepseek.com/api/v0/users/get_user_summary" },
-    trae = { name = "TRAE CLI", tint = "#8B5CF6" },
-    traecn = { name = "TRAE CN", tint = "#8B5CF6", direct = true, logo = "trae",
+    trae = { name = "TRAE CN", tint = "#8B5CF6", logo = "trae",
+        url = "https://api.trae.cn/trae/api/v2/pay/ide_user_ent_usage" },
+    traecn = { name = "TRAE CN 令牌", tint = "#8B5CF6", direct = true, logo = "trae",
         url = "https://api.trae.cn/trae/api/v2/pay/ide_user_ent_usage" },
     traeintl = { name = "TRAE 国际版", tint = "#8B5CF6", direct = true, logo = "trae",
         url = "https://api-sg-central.trae.ai/trae/api/v1/pay/ide_user_ent_usage" },
@@ -112,7 +113,7 @@ local function timestamp(value)
     if number(value) and value > 0 and value < 4102444800 then return math.floor(value) end
 end
 
--- 套餐接口和 TRAE CLI 可能返回毫秒时间戳。
+-- 套餐接口可能返回毫秒时间戳。
 local function epoch(v)
     local t = number(v)
     if t and t > 1e12 then t = t / 1000 end
@@ -146,29 +147,11 @@ local function subscription(id, data, plan)
         local current = main[i]
         if not current or (not model or current.model) and left < current.left then main[i] = w end
     end
-    if id == "codex" or id == "trae" then
+    if id == "codex" then
         -- 官方用量接口以秒描述窗口，app-server 用分钟；两者共用同一套周期和剩余量校验。
-        -- TRAE 的 trae_personal 通常是主读数的镜像，只在缺少主读数时使用。
         local by_id = object(data.rateLimitsByLimitId)
-        local limits = id == "trae" and object(data.rateLimits or by_id.trae_personal)
-            or object(by_id.codex or data.rateLimits or data.rate_limit)
+        local limits = object(by_id.codex or data.rateLimits or data.rate_limit)
         plan = limits.planType or object(data.rateLimits).planType or data.plan_type
-        if id == "trae" then
-            local personal, credits = object(data.personalPlan), object(limits.credits)
-            if personal.type == "active" or personal.type == "unlimited" then
-                until_at = epoch(personal.endsAt)
-                if personal.type == "active" then
-                    local left = number(personal.remainingPercent)
-                    add("个人套餐", left and left / 100, nil, nil, until_at)
-                else
-                    note = "个人套餐不限量"
-                end
-            end
-            if credits.unlimited == true then note = "不限量"
-            elseif number(credits.balance) then
-                note = (note and note .. " · " or "") .. credits.balance .. " 积分"
-            end
-        end
         for _, key in ipairs({ "primary", "secondary" }) do
             local w = object(limits[key] or limits[key .. "_window"])
             local minutes = number(w.windowDurationMins) or (number(w.limit_window_seconds) or 0) / 60
@@ -206,7 +189,7 @@ local function subscription(id, data, plan)
     end
     -- 成功查询后若 Gemini 窗口已消失，移除旧卡而非沿用上次的读数。
     if not low and not note then return nil, id == "agy" and "missing" or nil end
-    -- 胶囊和卡片最多画两环，TRAE 个人套餐与周期窗口在详情中分别保留。
+    -- 胶囊和卡片最多画两环。
     if #main > 2 then main[3] = nil end
     if main[2] and main[2].label == "5 小时" then main[1], main[2] = main[2], main[1] end
     return { windows = windows, main = main, low = low, plan = plan_name(plan), note = note,
@@ -279,7 +262,7 @@ end
 -- TRAE 国区按积分、国际版按美元计量；产品档位和最早过期的积分桶是独立信息。
 local function trae_usage(id, body)
     if body.code ~= nil and number(body.code) ~= 0 then return end
-    local credits = id == "traecn" or body.is_credits_billing == true
+    local credits = id == "trae" or id == "traecn" or body.is_credits_billing == true
     local total, left, products, fallback = 0, 0, {}
     for _, item in ipairs(object(body.user_entitlement_pack_list)) do
         local row = object(item)
@@ -321,7 +304,7 @@ local function trae_usage(id, body)
 end
 
 local function direct_plan(id, body)
-    if id == "traecn" or id == "traeintl" then return trae_usage(id, body) end
+    if id == "trae" or id == "traecn" or id == "traeintl" then return trae_usage(id, body) end
     local data = allowance()
     if id == "mimoplan" then
         local q, finish = object(body.quota), object(body.period).end_at
@@ -472,11 +455,11 @@ local function request(id, key, done, login)
     if id == "mimoplan" and not key:match("^tp%-") then return done(nil, "请使用 tp- 套餐密钥") end
     if id == "glm" then headers.Authorization = key end
     local method, body
-    if id == "traecn" or id == "traeintl" then
+    if id == "trae" or id == "traecn" or id == "traeintl" then
         headers.Authorization, headers["Content-Type"] = "Cloud-IDE-JWT " .. key, "application/json"
-        if id == "traecn" then headers["X-User-Region"] = "CN" end
+        if id ~= "traeintl" then headers["X-User-Region"] = "CN" end
         method = "POST"
-        body = id == "traecn" and '{"require_usage":true,"req_source":1}' or '{"require_usage":true}'
+        body = id == "traeintl" and '{"require_usage":true}' or '{"require_usage":true,"req_source":1}'
     end
     if id == "codex" then headers["ChatGPT-Account-Id"] = login.account end
     if id == "claude" then headers["anthropic-beta"] = "oauth-2025-04-20" end
@@ -486,7 +469,7 @@ local function request(id, key, done, login)
             if not login and (status == 401 or status == 403) then err = "密钥无效" end
             return done(nil, err, status)
         end
-        if sources[id].direct then return done(direct_plan(id, data)) end
+        if sources[id].direct or id == "trae" then return done(direct_plan(id, data)) end
         if not login then return done(balance(id, data)) end
         if id == "codex" then
             if data.account_id ~= login.account then return done(nil, "无法确认当前账号") end
@@ -778,7 +761,15 @@ local function query(id, account, done, allow_cli)
         local token, plan = quota.claude_token()
         if not token then return done(nil, plan == "missing" and "missing" or "请重新登录") end
         return request(id, token, done, { plan = plan })
-    elseif id == "agy" or id == "trae" then
+    elseif id == "trae" then
+        local token, failure = quota.trae_token()
+        if not token then
+            if failure == "missing" then return done(nil, "missing") end
+            if failure == "unsupported" then return done(nil, "企业账号暂不支持") end
+            return done(nil, "无法读取本机登录")
+        end
+        return request(id, token, done)
+    elseif id == "agy" then
         return cli(id, done)
     end
     -- 桌面端能读到 ChatGPT 登录时不依赖 CLI。凭据由系统托管或需要续期时交给 app-server。
@@ -870,8 +861,10 @@ local function selected(settings)
             if peer then blocked[peer] = "缓存优先" end
             if peer == "deepseek" then blocked.dsh = "缓存优先" end
             if icon == "trae" then
-                blocked.trae = "缓存优先"
-                if a.provider ~= "trae-global" then blocked.traecn = "缓存优先" end
+                if a.provider ~= "trae-global" then
+                    blocked.trae = "缓存优先"
+                    blocked.traecn = "缓存优先"
+                end
                 if a.provider ~= "trae-cn" then blocked.traeintl = "缓存优先" end
             end
             if settings.magpie and not muted(settings, a.provider) then table.insert(links, a) end
@@ -1019,9 +1012,9 @@ local function card(row, wide, now)
     end
     -- 并排卡没有到期日时，第二行放套餐或模型名，让两张卡的标题和圆环保持对齐。
     if not wide and not subtitle and data.main[1] then subtitle, plan = plan or data.main[1].model, nil end
-    local title = ui.hstack { spacing = 7, text(src.name, "title"),
-        plan and ui.text(plan, { style = "subtitle", color = color.secondary, frame = { w = "fill" } }) or ui.spacer(0),
-        ui.symbol("ChevronRight", { size = 13, color = color.secondary }) }
+    local title = ui.hstack { spacing = 7, text(src.name, "title"), ui.spacer(0),
+        plan and ui.text(plan, { style = "subtitle", color = color.secondary, shrink = false }) or nil,
+        ui.symbol("ChevronRight", { size = 13, color = color.secondary, shrink = false }) }
     local meta = ui.vstack { align = "start", spacing = 1, title,
         subtitle and text(subtitle, "caption", row.error and color.warning or color.secondary) }
     local rings, periods = {}, { align = "start", spacing = wide and 8 or 4, frame = { w = "fill" } }
@@ -1099,7 +1092,7 @@ local function detail(row, s)
     end
     if src.cache or src.direct or row.id == "workbuddy" or row.id == "trae" then
         local read = data.read and os.date("%m/%d %H:%M", data.read) or "时间未知"
-        local caption = src.cache and "Magpie 缓存 · " .. read or row.id == "trae" and "TRAE CLI"
+        local caption = src.cache and "Magpie 缓存 · " .. read or row.id == "trae" and "TRAE CN 客户端"
             or row.id == "workbuddy" and "WorkBuddy 官网" or "套餐直连"
         if data.balance then caption = caption .. " · " .. data.balance end
         if row.error then caption = caption .. " · " .. row.error end
@@ -1226,7 +1219,7 @@ local function view(s)
     for _, id in ipairs(wallets) do
         if s.rows[id] then cash[#cash + 1] = s.rows[id] end
     end
-    local open, icons, pages = {}, { spacing = 6, frame = { w = "fit" } }, {}
+    local open, icons, upright, pages = {}, { spacing = 6, frame = { w = "fit" } }, {}, {}
     local focus = s.rows[s.focus]
     local groups = summary.groups
     -- 固定页重启后也可能在其他组，或原来的左卡已移到右侧。
@@ -1246,11 +1239,16 @@ local function view(s)
         local low, tint = row.data.low, row.error and color.tertiary or sources[id].tint
         if low then
             icons[i] = ring(low, tint, 22, 2, key, logo(id, 13, key .. ":logo"))
+            upright[i] = icons[i]
+        elseif row.data.balance then
+            -- 余额类没有百分比环：横排胶囊显示图标和金额；侧边竖排只有 22 DIP 宽，必须只放居中的图标，不能把图标和金额一起塞进 HStack。
+            local mark = logo(id, 18, key .. ":logo")
+            icons[i] = ui.hstack { spacing = 4, frame = { w = "fit" },
+                mark, text(row.data.balance, "label", row.error and color.tertiary, key) }
+            upright[i] = mark
         else
-            -- 余额类没有百分比环：胶囊只显示图标和金额。
-            icons[i] = row.data.balance and ui.hstack { spacing = 4, frame = { w = "fit" },
-                logo(id, 18, key .. ":logo"),
-                text(row.data.balance, "label", row.error and color.tertiary, key) } or logo(id, 20, key)
+            icons[i] = logo(id, 20, key)
+            upright[i] = icons[i]
         end
         if not focus and i % 2 == 1 then
             local second = summary[j + 1]
@@ -1294,7 +1292,8 @@ local function view(s)
                 or summary.problem or not island.settings.automatic and "点击刷新读取额度" or "尚未检测到订阅", "title"),
             text("登录本机客户端，或在设置中添加平台 API Key", "subtitle", color.secondary) }
     end
-    local vertical = { spacing = 5, unpack(icons) }
+    local vertical = { spacing = 5 }
+    for i = 1, #icons do vertical[#vertical + 1] = upright[i] or icons[i] end
     for _, icon in ipairs(coins) do vertical[#vertical + 1] = icon end
     local stamp = s.loading and "刷新中…" or s.stamp and (s.stamp .. " 更新")
     if not leading and stamp then leading = text(stamp, "subtitle", color.secondary) end
@@ -1395,8 +1394,8 @@ local function targets(settings)
         local src = sources[object(a).platform]
         if src and (src.env or src.direct) then accounts[a.platform] = a end
     end
-    -- CLI 不提供可靠的区服标识，已有分区直连配置时不再启动它。
-    if accounts.traecn or accounts.traeintl then blocked.trae = blocked.trae or "分区直连优先" end
+    -- 已有国区直连令牌时不再读取桌面端登录。
+    if accounts.traecn then blocked.trae = blocked.trae or "分区直连优先" end
     for _, id in ipairs(native) do
         if settings[id] and not blocked[id] then active[id] = true end
     end
@@ -1444,7 +1443,7 @@ refresh = function(auto)
     end
     for id, target in pairs(active) do
         local account = type(target) == "table" and target or nil
-        if (id == "agy" or id == "trae") and not allow_cli then
+        if id == "agy" and not allow_cli then
             if rows[id] then save(id, rows[id].data, "上次手动读数") end
         else
             pending = pending + 1
