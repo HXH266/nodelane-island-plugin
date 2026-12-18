@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    Networking::{HostName, Sockets::StreamSocket},
+    Networking::{EndpointPair, HostName, Sockets::StreamSocket},
     Storage::Streams::{DataReader, DataWriter, InputStreamOptions},
     Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
     core::{HSTRING, Interface},
@@ -116,10 +116,23 @@ impl<'a> Socket<'a> {
 
     fn tcp(host: &str, port: u16, budget: &'a Budget<'a>) -> io::Result<Self> {
         let socket = StreamSocket::new()?;
-        let connect = socket.ConnectAsync(
-            &HostName::CreateHostName(&HSTRING::from(host))?,
-            &HSTRING::from(port.to_string()),
-        )?;
+        // WinRT 的 ConnectAsync(HostName, port) 在多网卡机器上按主机名列表顺序挑本地地址，
+        // 可能选到没有默认路由的网卡；显式用路由决定的源地址建立 EndpointPair。
+        let connect = match local_address(host, port) {
+            Ok(local) => {
+                let pair = EndpointPair::CreateEndpointPair(
+                    &HostName::CreateHostName(&HSTRING::from(local.to_string()))?,
+                    &HSTRING::from("0"),
+                    &HostName::CreateHostName(&HSTRING::from(host))?,
+                    &HSTRING::from(port.to_string()),
+                )?;
+                socket.ConnectWithEndpointPairAsync(&pair)?
+            }
+            Err(_) => socket.ConnectAsync(
+                &HostName::CreateHostName(&HSTRING::from(host))?,
+                &HSTRING::from(port.to_string()),
+            )?,
+        };
         budget.wait(&connect)?;
         connect.GetResults()?;
         let input = DataReader::CreateDataReader(&socket.InputStream()?)?;
@@ -132,6 +145,26 @@ impl<'a> Socket<'a> {
             budget,
         })
     }
+}
+
+/// 取系统路由表在连接 `host:port` 时会使用的本地地址（UDP connect 只做路由选择，不发包）。
+fn local_address(host: &str, port: u16) -> io::Result<std::net::IpAddr> {
+    use std::net::{ToSocketAddrs, UdpSocket};
+
+    let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
+    let remote = addrs
+        .iter()
+        .find(|addr| addr.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "host has no address"))?;
+    let probe = UdpSocket::bind(if remote.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    })?;
+    probe.connect(remote)?;
+    Ok(probe.local_addr()?.ip())
 }
 
 impl Read for Socket<'_> {
