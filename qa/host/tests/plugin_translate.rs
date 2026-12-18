@@ -126,6 +126,9 @@ fn google_reads_and_copies_only_on_explicit_actions() {
         panic!("缺少翻译服务选择")
     };
     assert_eq!(options[0].label, "Google · 免密钥");
+    assert_eq!(options[1].label, "微软翻译 · 免密钥");
+    assert_eq!(options[2].label, "DeepL API");
+    assert_eq!(options.len(), 3);
     assert!(provider.description.as_ref().unwrap().contains("非官方"));
     preview::check(&host, "translate", "default", "A blue kite rises.");
     let ViewKind::Text(mark) = &s.views.compact_leading.as_ref().unwrap().kind else {
@@ -155,6 +158,107 @@ fn google_reads_and_copies_only_on_explicit_actions() {
     step(&host, "copied 蓝色的风筝🚀");
     assert_eq!(host.unload("translate"), UnloadResult::Exited);
     assert_eq!(trace(&f), "read\nrequest\ncopy\ncopy\ncopy\nstop\n");
+}
+
+#[test]
+fn microsoft_translates_both_targets_without_accessing_secrets() {
+    for (target, language, translated, pair) in [
+        ("zh", "en", "蓝色的风筝🚀", "英语 → 简体中文"),
+        ("en", "zh-Hans", "Blue kite", "简体中文 → 英语"),
+    ] {
+        let (f, mut host) = open(&format!(
+            "provider='microsoft'\ntarget='{target}'\ndeepl_key='custom'"
+        ));
+        let pending = select(&host);
+        preview::check(&host, "translate", "default", "微软翻译");
+        assert!(!f.dir.join("plugins/events").exists());
+        check(&pending, "微软翻译");
+        assert!(host.route(StageEvent::TransientExpanded(pending.id)));
+        assert!(step(&host, "read").is_empty());
+        let response = format!(
+            r#"reply [{{"detectedLanguage":{{"language":"{language}"}},"translations":[{{"text":"{translated}"}}]}}]"#
+        );
+        let result = reply(&host, &response);
+        assert_eq!(body(&result), translated);
+        check(&result, pair);
+        assert_eq!(body(&click(&host, &result, "toggle")), "雪 +\n🚀&%?\"");
+        assert_eq!(host.unload("translate"), UnloadResult::Exited);
+        assert_eq!(trace(&f), "read\nrequest\nstop\n");
+    }
+}
+
+#[test]
+fn microsoft_rejects_malformed_translation() {
+    let (f, mut host) = open("provider='microsoft'");
+    request(&host);
+    check(
+        &reply(&host, r#"reply [{"translations":[false]}]"#),
+        "译文无效",
+    );
+    assert_eq!(host.unload("translate"), UnloadResult::Exited);
+    assert_eq!(trace(&f), "read\nrequest\nstop\n");
+}
+
+fn live_translation(provider: &str) {
+    let (f, mut host) = open(&format!("provider='{provider}'"));
+    step(&host, "live");
+    request(&host);
+    let result = updated(
+        host.recv_timeout(std::time::Duration::from_secs(12))
+            .unwrap(),
+    );
+    assert!(
+        result.views.expanded.bottom.is_some(),
+        "{provider} 未返回译文：{}",
+        trace(&f)
+    );
+    assert!(body(&result).contains("风筝"), "{provider} 译文不符");
+    assert_eq!(host.unload("translate"), UnloadResult::Exited);
+}
+
+#[test]
+#[ignore = "向微软翻译发送固定英文例句"]
+fn live_microsoft() {
+    live_translation("microsoft");
+}
+
+#[test]
+#[ignore = "向 Google 翻译发送固定英文例句"]
+fn live_google() {
+    live_translation("google");
+}
+
+#[test]
+fn changing_copy_permission_cancels_the_old_read_and_requires_another_click() {
+    let (f, mut host) = open("");
+    let mut active = expand(&host);
+    for enabled in [true, false] {
+        // SAFETY: 只热更新合成选区夹具；没有系统剪贴板或真实按键。
+        let result = unsafe {
+            host.update_settings(
+                "translate",
+                toml::toml! { provider = "google"
+                    target = "zh"
+                    deepl_key = ""
+                    copy_fallback = enabled
+                },
+                None,
+            )
+        };
+        assert_eq!(result.unwrap(), SettingsUpdate::Applied);
+        assert_eq!(next(&host), HostCommand::End(active.id));
+        assert!(step(&host, "late_read").is_empty());
+        active = select(&host);
+        assert!(!trace(&f).contains("request"));
+        assert!(host.route(StageEvent::TransientExpanded(active.id.clone())));
+    }
+    assert!(step(&host, "read").is_empty());
+    check(&reply(&host, GOOGLE), "蓝色的风筝🚀");
+    assert_eq!(host.unload("translate"), UnloadResult::Exited);
+    assert_eq!(
+        trace(&f),
+        "read\ncancel_read\nstop\ncompat\nread\ncancel_read\nstop\nread\nrequest\nstop\n"
+    );
 }
 
 #[test]
@@ -346,10 +450,7 @@ fn trailing_toggle_switches_documents_without_interrupting_the_next_request() {
     assert_eq!(body(&full), "蓝色风筝");
     let translated = click(&host, &full, "toggle");
     assert_eq!(body(&translated), "Blue kite");
-    for (s, label, name) in [
-        (&full, "译文", "显示译文"),
-        (&translated, "原文", "显示原文"),
-    ] {
+    for (s, label, name) in [(&full, "译", "显示译文"), (&translated, "原", "显示原文")] {
         let view = layout(s);
         let buttons: Vec<_> = view.buttons().collect();
         assert_eq!(buttons.len(), 2);
@@ -357,7 +458,17 @@ fn trailing_toggle_switches_documents_without_interrupting_the_next_request() {
         assert!(
             matches!(&buttons[0].paint, Paint::Button(b) if b.accessible_name.as_deref() == Some(name))
         );
-        check(s, label);
+        assert!(view.primitives.iter().any(|p| p.path.slot == Slot::Trailing
+            && matches!(&p.paint, Paint::Text(t) if t.text.content.as_ref() == label)));
+        let left = |slot| {
+            view.primitives
+                .iter()
+                .find(|p| p.path.slot == slot)
+                .unwrap()
+                .rect
+                .x
+        };
+        assert_eq!(left(Slot::Leading), left(Slot::Bottom));
     }
     assert_eq!(host.unload("translate"), UnloadResult::Exited);
     assert_eq!(trace(&f), "read\nrequest\nread\nrequest\nstop\n");

@@ -1,3 +1,4 @@
+use crate::copy;
 use windows::{
     Win32::{
         Foundation::HWND,
@@ -18,7 +19,9 @@ use windows::{
                 CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
                 IUIAutomationTextRange, TextPatternRangeEndpoint_End as END,
                 TextPatternRangeEndpoint_Start as START, TextUnit_Character,
-                UIA_IsPasswordPropertyId, UIA_TextPatternId,
+                UIA_IsGridPatternAvailablePropertyId, UIA_IsPasswordPropertyId,
+                UIA_IsSelectionPatternAvailablePropertyId, UIA_IsTextPatternAvailablePropertyId,
+                UIA_TextPatternId, UIA_WindowControlTypeId,
             },
             WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
         },
@@ -27,6 +30,7 @@ use windows::{
 };
 
 const CHUNK: usize = 4096;
+const READ_LIMIT: usize = CHUNK + 64;
 pub const UNAVAILABLE: &str = "unavailable";
 pub type Reply = std::result::Result<(String, Option<u64>), &'static str>;
 
@@ -51,8 +55,8 @@ pub fn automation() -> Result<IUIAutomation2> {
     // SAFETY: 本线程已初始化 COM。限制单次跨进程调用，避免目标窗口挂起时拖住卸载。
     unsafe {
         let uia: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
-        uia.SetConnectionTimeout(300)?;
-        uia.SetTransactionTimeout(300)?;
+        uia.SetConnectionTimeout(250)?;
+        uia.SetTransactionTimeout(250)?;
         Ok(uia)
     }
 }
@@ -63,15 +67,27 @@ fn cleartext(element: &IUIAutomationElement) -> bool {
     password.is_ok_and(|v| v.vt() == VT_BOOL && bool::try_from(&v) == Ok(false))
 }
 
-fn single_range(element: &IUIAutomationElement) -> Option<IUIAutomationTextRange> {
-    if !cleartext(element) {
-        return None;
-    }
+enum Source {
+    Text(IUIAutomationTextRange),
+    // 仅在开启兼容模式且刚发生文本手势时，才允许没有 UIA 端点的候选。
+    Copy,
+}
+
+enum Cursor {
+    Text(IUIAutomationTextRange),
+    Copy(copy::Position),
+}
+
+fn text_source(element: &IUIAutomationElement, allow_copy: bool) -> Option<Source> {
     // SAFETY: COM 代理均由当前 MTA 持有。先校验数组长度，再取唯一范围，检测时不读文本。
     unsafe {
-        let pattern: IUIAutomationTextPattern =
-            element.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
-        let ranges = pattern.GetSelection().ok()?;
+        let Ok(ranges) = element
+            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .and_then(|pattern| pattern.GetSelection())
+        else {
+            // 有的控件声明 TextPattern 但不实现 GetSelection。明确的空选区和多选区不能兜底。
+            return allow_copy.then_some(Source::Copy);
+        };
         if ranges.Length().ok()? != 1 {
             return None;
         }
@@ -81,20 +97,67 @@ fn single_range(element: &IUIAutomationElement) -> Option<IUIAutomationTextRange
         {
             return None;
         }
-        Some(range)
+        Some(Source::Text(range))
     }
+}
+
+fn source(
+    uia: &IUIAutomation2,
+    focus: &IUIAutomationElement,
+    window: HWND,
+    pid: u32,
+    allow_copy: bool,
+) -> Option<Source> {
+    let mut node = focus.clone();
+    // SAFETY: 网页焦点可能在按钮等子控件上，沿当前窗口的控件树查最近的文本源。
+    // 有独立选区的列表、表格不能越过；限制深度，避免异常提供程序形成循环。
+    unsafe {
+        let walker = uia.ControlViewWalker().ok()?;
+        for depth in 0..32 {
+            if node.CurrentProcessId().ok()? as u32 != pid {
+                return None;
+            }
+            let available =
+                |property| bool::try_from(&node.GetCurrentPropertyValue(property).ok()?).ok();
+            let text = available(UIA_IsTextPatternAvailablePropertyId)?;
+            // 焦点和实际文本源都必须显式声明非密码；中间容器不能穿过密码控件。
+            let protected = if depth == 0 || text {
+                !cleartext(&node)
+            } else {
+                node.CurrentIsPassword().ok()?.as_bool()
+            };
+            if protected {
+                return None;
+            }
+            if text {
+                return text_source(&node, allow_copy);
+            }
+            if available(UIA_IsSelectionPatternAvailablePropertyId)?
+                || available(UIA_IsGridPatternAvailablePropertyId)?
+            {
+                return None;
+            }
+            if node.CurrentNativeWindowHandle().ok()? == window
+                || node.CurrentControlType().ok()? == UIA_WindowControlTypeId
+            {
+                return allow_copy.then_some(Source::Copy);
+            }
+            node = walker.GetParentElement(&node).ok()?;
+        }
+    }
+    None
 }
 
 pub struct Selection {
     pub window: HWND,
     element: IUIAutomationElement,
-    range: IUIAutomationTextRange,
-    cursor: Option<(u64, IUIAutomationTextRange)>,
-    next: Option<(u64, IUIAutomationTextRange)>,
+    source: Source,
+    cursor: Option<(u64, Cursor)>,
+    next: Option<(u64, Cursor)>,
 }
 
 impl Selection {
-    pub fn detect(uia: &IUIAutomation2, window: HWND) -> Option<Self> {
+    pub fn detect(uia: &IUIAutomation2, window: HWND, allow_copy: bool) -> Option<Self> {
         let mut pid = 0;
         // SAFETY: 只查询前台窗口标识和焦点，不解引用 HWND。系统写入本地进程号。
         unsafe {
@@ -106,16 +169,17 @@ impl Selection {
                 return None;
             }
             let element = uia.GetFocusedElement().ok()?;
-            if element.CurrentProcessId().ok()? as u32 != pid
-                || !element.CurrentHasKeyboardFocus().ok()?.as_bool()
-            {
+            if !element.CurrentHasKeyboardFocus().ok()?.as_bool() {
                 return None;
             }
-            let range = single_range(&element)?;
+            let source = source(uia, &element, window, pid, allow_copy)?;
+            if matches!(source, Source::Copy) && !copy::allowed(window, &element) {
+                return None;
+            }
             (GetForegroundWindow() == window).then_some(Self {
                 window,
                 element,
-                range,
+                source,
                 cursor: None,
                 next: None,
             })
@@ -129,16 +193,26 @@ impl Selection {
                 && uia
                     .CompareElements(&self.element, &now.element)
                     .is_ok_and(|v| v.as_bool())
-                && self.range.CompareEndpoints(START, &now.range, START) == Ok(0)
-                && self.range.CompareEndpoints(END, &now.range, END) == Ok(0)
+                && match (&self.source, &now.source) {
+                    (Source::Text(a), Source::Text(b)) => {
+                        a.CompareEndpoints(START, b, START) == Ok(0)
+                            && a.CompareEndpoints(END, b, END) == Ok(0)
+                    }
+                    (Source::Copy, Source::Copy) => true,
+                    _ => false,
+                }
         }
     }
 
-    fn matches(&self, uia: &IUIAutomation2) -> Option<IUIAutomationTextRange> {
-        let now = Self::detect(uia, self.window)?;
+    pub fn recheck(&self, uia: &IUIAutomation2) -> Option<Self> {
+        Self::detect(uia, self.window, matches!(self.source, Source::Copy))
+    }
+
+    fn matches(&self, uia: &IUIAutomation2) -> Option<Source> {
+        let now = self.recheck(uia)?;
         // SAFETY: 跨进程比较期间也可能切走前台。
         (self.same(uia, &now) && unsafe { GetForegroundWindow() } == self.window)
-            .then_some(now.range)
+            .then_some(now.source)
     }
 
     pub fn read(
@@ -146,9 +220,10 @@ impl Selection {
         uia: &IUIAutomation2,
         id: u64,
         resume: Option<u64>,
+        copy_fallback: bool,
         authorized: impl Fn() -> bool,
     ) -> Reply {
-        let range = self.matches(uia).ok_or(UNAVAILABLE)?;
+        let source = self.matches(uia).ok_or(UNAVAILABLE)?;
         // 未领取或超时的结果不能推进游标，下一次请求携带的游标才代表已确认的位置。
         if self
             .next
@@ -162,17 +237,46 @@ impl Selection {
             (Some(key), Some((current, range))) if key == *current => Some(range),
             _ => return Err(UNAVAILABLE),
         };
-        let (text, cursor) = read_chunk(&range, previous, authorized).ok_or(UNAVAILABLE)?;
+        let part = match (&source, previous) {
+            (Source::Text(range), None) => read_chunk(range, None, &authorized),
+            (Source::Text(range), Some(Cursor::Text(prev))) => {
+                read_chunk(range, Some(prev), &authorized)
+            }
+            _ => None,
+        };
+        let (text, cursor) = part
+            .map(|(text, next)| (text, next.map(Cursor::Text)))
+            .or_else(|| {
+                if !copy_fallback || !authorized() {
+                    return None;
+                }
+                // 只有首段可以发起复制；已有 UIA 游标时不能拼接来自另一种取词方式的后文。
+                let position = match previous {
+                    None => {
+                        if matches!(source, Source::Text(_)) {
+                            self.matches(uia)?;
+                        }
+                        None
+                    }
+                    Some(Cursor::Copy(pos)) => Some(*pos),
+                    _ => return None,
+                };
+                let (text, next) = copy::read(self.window, &self.element, position, &authorized)?;
+                Some((text, next.map(Cursor::Copy)))
+            })
+            .ok_or(UNAVAILABLE)?;
         self.matches(uia).ok_or(UNAVAILABLE)?;
-        self.next = cursor.map(|range| (id, range));
+        self.next = cursor.map(|position| (id, position));
         Ok((text, self.next.as_ref().map(|(key, _)| *key)))
     }
 }
 
-fn boundary(data: &[u16]) -> Option<usize> {
+pub fn boundary(data: &[u16]) -> Option<usize> {
     if data.len() <= CHUNK {
         return Some(data.len());
     }
+    // 剪贴板可能容纳整篇长文。和 UIA 一样只向后看 64 个码元，避免 ICU 的 i32 长度溢出。
+    let data = &data[..data.len().min(READ_LIMIT)];
     // 优先选后半段的段落、句子和词边界，不为很短的开头单发一次请求。
     if let Some(end) = (CHUNK / 2..=CHUNK).rev().find(|&i| match data[i - 1] {
         0x0d => data[i] != 0x0a,
@@ -241,7 +345,7 @@ fn checked_text(range: &IUIAutomationTextRange, authorized: &impl Fn() -> bool) 
         if !cleartext(&range.GetEnclosingElement().ok()?) || !authorized() {
             return None;
         }
-        range.GetText((CHUNK + 64) as i32).ok()
+        range.GetText(READ_LIMIT as i32).ok()
     }
 }
 
@@ -350,7 +454,28 @@ mod tests {
                 };
                 let plain = edit((ES_MULTILINE | ES_AUTOHSCROLL | ES_AUTOVSCROLL) as u32);
                 let masked = edit(ES_PASSWORD as u32);
-                send.send((plain.0 as usize, masked.0 as usize)).unwrap();
+                // 模拟文档内的焦点按钮和拥有独立选区的列表，均在隐藏的 EDIT 下。
+                let child = |class: PCWSTR| {
+                    CreateWindowExW(
+                        Default::default(),
+                        class,
+                        None,
+                        WS_CHILD | WS_VISIBLE,
+                        0,
+                        0,
+                        40,
+                        20,
+                        Some(plain),
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap()
+                };
+                let button = child(w!("BUTTON"));
+                let list = child(w!("LISTBOX"));
+                send.send([plain, masked, button, list].map(|h| h.0 as usize))
+                    .unwrap();
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                     if msg.message == WM_CLOSE {
@@ -362,27 +487,40 @@ mod tests {
                 DestroyWindow(plain).unwrap();
             }
         });
-        let (plain, masked) = receive.recv().unwrap();
-        let plain = HWND(plain as _);
+        let [plain, masked, button, list] = receive.recv().unwrap().map(|h| HWND(h as _));
         let _apartment = Apartment::new().unwrap();
         let uia = automation().unwrap();
-        // SAFETY: 只向测试线程持有的两个隐藏窗口发消息，界面线程在测试结束后才释放它们。
+        // SAFETY: 只向测试线程持有的隐藏窗口发消息，界面线程在测试结束后才释放它们。
         unsafe {
             let field = uia.ElementFromHandle(plain).unwrap();
+            let single_range = |element| match text_source(element, false)? {
+                Source::Text(range) => Some(range),
+                Source::Copy => None,
+            };
             assert!(cleartext(&field));
-            assert!(!cleartext(
-                &uia.ElementFromHandle(HWND(masked as _)).unwrap()
-            ));
+            assert!(!cleartext(&uia.ElementFromHandle(masked).unwrap()));
+            let lookup = |start, allow| {
+                let node = uia.ElementFromHandle(start).unwrap();
+                source(&uia, &node, plain, GetCurrentProcessId(), allow)
+            };
+            assert!(lookup(masked, true).is_none());
             let select = |first, last| {
                 SendMessageW(plain, EM_SETSEL, Some(WPARAM(first)), Some(LPARAM(last)))
             };
             select(0, 0);
             assert!(single_range(&field).is_none());
+            assert!(lookup(plain, true).is_none());
             select(1, 4);
+            let Some(Source::Text(parent)) = lookup(button, false) else {
+                panic!("未找到外层文字选区");
+            };
+            assert_eq!(parent.GetText(-1).unwrap().to_string(), "eek");
+            assert!(lookup(list, true).is_none());
+            assert!(source(&uia, &field, plain, 0, true).is_none());
             let snapshot = || Selection {
                 window: plain,
                 element: field.clone(),
-                range: single_range(&field).unwrap(),
+                source: Source::Text(single_range(&field).unwrap()),
                 cursor: None,
                 next: None,
             };
@@ -433,7 +571,7 @@ mod tests {
                 select(2, (framed.len() - 3) as isize);
                 let whole = single_range(&field).unwrap();
                 assert!(read_chunk(&whole, None, || false).is_none());
-                let data = whole.GetText((CHUNK + 64) as i32).unwrap();
+                let data = whole.GetText(READ_LIMIT as i32).unwrap();
                 if data.len() > CHUNK && text != oversized {
                     let part = &data[..boundary(&data).unwrap()];
                     let prefix = locate_prefix(&whole, part, || true).unwrap();

@@ -3,7 +3,7 @@
 @id          translate
 @name        划词翻译
 @description 选中文字后点击光标旁的「译」，将选区发送给所选翻译服务
-@version     0.1.5
+@version     0.1.10
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -14,10 +14,14 @@
 [provider]
 type = "select"
 label = "翻译服务"
-description = "点击「译」才向所选服务发送选中文字，长文分段发送。Google 网页翻译无需密钥，非官方接口可能受限。"
+description = "点击「译」才向所选服务发送选中文字，长文分段发送。Google 和微软使用免密钥的非官方接口，可能受限。"
 default = "google"
 style = "dropdown"
-options = [{ value = "google", label = "Google · 免密钥" }, { value = "deepl", label = "DeepL API" }]
+options = [
+  { value = "google", label = "Google · 免密钥" },
+  { value = "microsoft", label = "微软翻译 · 免密钥" },
+  { value = "deepl", label = "DeepL API" },
+]
 
 [target]
 type = "select"
@@ -31,6 +35,12 @@ type = "secret_ref"
 label = "DeepL API 密钥"
 description = "仅 DeepL 需要，保存在本机 Windows 凭据库。"
 default = ""
+
+[copy_fallback]
+type = "toggle"
+label = "兼容取词（模拟复制）"
+description = "部分软件无法直接读取选区时，点击「译」会尝试 Ctrl+C。会替换剪贴板，原文可能进入剪贴板历史或云同步。"
+default = false
 ==/Settings==
 
 ==Channels==
@@ -50,13 +60,22 @@ local utf8 = require "island.utf8"
 local ui, cfg = island.ui, island.settings
 local active
 
+local function post_json(url, text, template, headers)
+  local quoted = json.quote(text)
+  if not quoted then return end
+  headers = headers or {}
+  headers["Content-Type"] = "application/json"
+  return { url = url, method = "POST", headers = headers, body = template:format(quoted) }
+end
+
 local providers = {
   google = {
     name = "Google",
     request = function(text, target)
       local encoded = text:gsub("[^A-Za-z0-9_.~-]", function(b) return string.format("%%%02X", b:byte()) end)
+      -- 使用表单 POST 对应的 at 参数；宿主发送同一表单时 gtx 返回 429。
       return {
-        url = "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&dj=1",
+        url = "https://translate.googleapis.com/translate_a/single?client=at&dt=t&dj=1",
         method = "POST",
         headers = { ["Content-Type"] = "application/x-www-form-urlencoded;charset=UTF-8" },
         body = "sl=auto&tl=" .. (target == "zh" and "zh-CN" or "en") .. "&q=" .. encoded,
@@ -80,18 +99,30 @@ local providers = {
       return table.concat(parts), data.src
     end,
   },
+  microsoft = {
+    name = "微软翻译",
+    request = function(text, target)
+      -- Edge 接收字符串数组，留空 from 由服务识别源语言。每次只发一个完整段落。
+      local to = target == "zh" and "zh-Hans" or "en"
+      return post_json("https://edge.microsoft.com/translate/translatetext?from=&to=" .. to
+        .. "&isEnterpriseClient=false", text, "[%s]")
+    end,
+    parse = function(data)
+      local item = data[1]
+      if type(item) ~= "table" or type(item.translations) ~= "table" then return end
+      local result = item.translations[1]
+      if type(result) == "table" then
+        return result.text, type(item.detectedLanguage) == "table" and item.detectedLanguage.language
+      end
+    end,
+  },
   deepl = {
     name = "DeepL", secret = "deepl_key",
     request = function(text, target, key)
       local host = key:sub(-3) == ":fx" and "api-free.deepl.com" or "api.deepl.com"
-      local quoted = json.quote(text)
-      if not quoted then return end
-      return {
-        url = "https://" .. host .. "/v2/translate",
-        method = "POST",
-        headers = { ["Content-Type"] = "application/json", Authorization = "DeepL-Auth-Key " .. key },
-        body = '{"text":[' .. quoted .. '],"target_lang":"' .. (target == "zh" and "ZH-HANS" or "EN-US") .. '"}',
-      }
+      return post_json("https://" .. host .. "/v2/translate", text,
+        '{"text":[%s],"target_lang":"' .. (target == "zh" and "ZH-HANS" or "EN-US") .. '"}',
+        { Authorization = "DeepL-Auth-Key " .. key })
     end,
     parse = function(data)
       local item = type(data.translations) == "table" and data.translations[1]
@@ -139,9 +170,9 @@ local function result(job)
     size = result_size(job)
     local source = job.show_source
     local text = source and job.original or job.translated
-    local next_view = source and "译文" or "原文"
+    local next_view = source and "译" or "原"
     local toggle = ui.button(ui.text(next_view, { style = "label", transition = "none" }),
-      job.toggle, { key = "toggle", accessible_name = "显示" .. next_view })
+      job.toggle, { key = "toggle", accessible_name = "显示" .. next_view .. "文" })
     action = ui.hstack { spacing = p.gap.controls, toggle, action }
     if not center then
       local status = job.feedback or (not job.done and "已译 " .. job.count .. " 段 · 继续中")
@@ -159,7 +190,8 @@ local function result(job)
   return {
     compact = { leading = mark }, minimal = mark,
     expanded = {
-      size = size or "s", leading = ui.text("译", { key = "mark", style = "kpi", color = p.color.accent }),
+      size = size or "s",
+      leading = ui.text("译", { key = "mark", style = "kpi", color = p.color.accent, frame = { w = "fill" } }),
       center = center, bottom = body, trailing = action,
     },
   }
@@ -187,7 +219,7 @@ local function finish(dismiss)
   if dismiss then job.handle:dismiss() end
 end
 
-local stop = selection.watch(function(token)
+local function on_selection(token)
   if active and active.token == token then return end
   finish(true)
   if not token then return end
@@ -300,11 +332,18 @@ local stop = selection.watch(function(token)
     on_expand = job.resume,
     on_end = function() if active == job then finish(false) end end,
   }
-end)
-if not stop then error("无法监听文字选区，请重载插件") end
+end
+
+local function listen()
+  return assert(selection.watch(on_selection, cfg.copy_fallback == true), "无法监听文字选区，请重载插件")
+end
+local stop = listen()
 island.on("settings", function(settings)
   finish(true)
+  local restart = (settings.copy_fallback == true) ~= (cfg.copy_fallback == true)
   cfg = settings
+  -- 兼容取词授权属于本次监听，切换时不能沿用旧手势或游标。
+  if restart then stop(); stop = listen() end
 end)
 island.on("unload", function()
   stop()

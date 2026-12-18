@@ -27,13 +27,14 @@ fn watch_cancels_and_restarts_before_unload() {
         local sink = function() end
         assert(not s.current("stale"))
         assert(not pcall(s.watch, 1) and not pcall(s.read, "stale", false))
+        assert(not pcall(s.watch, sink, "false"))
         assert(not s.read("stale", sink))
         local first = assert(s.watch(sink))
         assert(not s.current("stale") and not s.read("stale", sink, "old"))
         assert(not s.watch(sink))
         first()
         first()
-        assert(s.watch(sink))
+        assert(s.watch(sink, true))
         first()
         assert(not s.watch(sink))
         island.activity {id = "ready"}
@@ -66,7 +67,7 @@ fn no_read_before_click_or_after_selection_change() {
         local token, text, reads, stopped, dropped = "a", nil, 0, 0, 0
         local cursor, next_cursor, checking
         local s = (...)({
-          start = function() return {} end,
+          start = function(copy) assert(copy == false); return {} end,
           cancel = function() stopped = stopped + 1 end,
           abort = function() dropped = dropped + 1 end,
           current = function(_, id) if not checking then return id == token end end,

@@ -74,8 +74,8 @@ try {
         if ($id -eq 'quota') {
             Copy-Item -LiteralPath "plugins\quota.store\logos" -Destination "$dir\quota.store" -Recurse
         }
-        if ($id -eq 'wechat') {
-            Copy-Item -LiteralPath "plugins\wechat.store\NOTICE.txt" -Destination "$dir\wechat.store"
+        if ($id -in 'wechat', 'translate') {
+            Copy-Item -LiteralPath "plugins\$id.store\NOTICE.txt" -Destination "$dir\$id.store"
         }
         Copy-Item -LiteralPath "plugins\$id.store" -Destination "$dir.store" -Recurse
         foreach ($name in $modules[$id]) {

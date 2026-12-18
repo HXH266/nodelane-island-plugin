@@ -36,15 +36,16 @@ local function drain()
   end
 end
 
-function selection.watch(callback)
+function selection.watch(callback, copy_fallback)
   if type(callback) ~= "function" then error("expected a selection callback", 2) end
+  if copy_fallback ~= nil and type(copy_fallback) ~= "boolean" then error("expected a boolean", 2) end
   if not island or worker or closed then return nil, "unavailable" end
   if not listening then
     island.on(event, drain)
     island.on("unload", function() closed = true; cancel() end)
     listening = true
   end
-  local active, err = native.start()
+  local active, err = native.start(copy_fallback == true)
   if not active then return nil, err end
   worker, changed = active, callback
   return function()

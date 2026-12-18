@@ -1,4 +1,7 @@
-use crate::uia::{self, Reply, Selection};
+use crate::{
+    mouse,
+    uia::{self, Reply, Selection},
+};
 use std::{
     cell::OnceCell,
     sync::{
@@ -6,14 +9,14 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
-    thread::{self, JoinHandle},
+    thread::{self, JoinHandle, Thread},
 };
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
         System::Threading::GetCurrentThreadId,
         UI::{
-            Accessibility::{HWINEVENTHOOK, SetWinEventHook},
+            Accessibility::{HWINEVENTHOOK, IUIAutomation2, SetWinEventHook},
             Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
             WindowsAndMessaging::*,
         },
@@ -22,20 +25,26 @@ use windows::{
 };
 
 #[derive(Clone, Copy)]
-enum Change {
+pub enum Change {
     Clear,
     Focus,
     Select(usize),
+    Gesture(usize),
 }
 
 thread_local! {
-    // OUTOFCONTEXT 只回到安装线程。回调立即封住交付窗口，跨进程查询留给消息循环。
-    static SLOT: OnceCell<Arc<Mutex<State>>> = const { OnceCell::new() };
+    // 两种钩子只回到安装线程。回调立即封住交付窗口，跨进程查询留给 MTA。
+    static SLOT: OnceCell<(Arc<Mutex<State>>, Thread)> = const { OnceCell::new() };
 }
 
-fn wake(thread: u32) -> bool {
-    // SAFETY: 不传递指针或指令。只有本代共享槽可以授权取词。
-    unsafe { PostThreadMessageW(thread, WM_NULL, WPARAM(0), LPARAM(0)).is_ok() }
+pub fn queue(change: Change) {
+    SLOT.with(|slot| {
+        if let Some((state, reader)) = slot.get()
+            && state.lock().unwrap().changed(change)
+        {
+            reader.unpark();
+        }
+    });
 }
 
 unsafe extern "system" fn changed(
@@ -54,7 +63,10 @@ unsafe extern "system" fn changed(
             return;
         }
         match event {
-            EVENT_SYSTEM_FOREGROUND => Change::Clear,
+            EVENT_SYSTEM_FOREGROUND => {
+                mouse::foreground(window);
+                Change::Clear
+            }
             EVENT_OBJECT_FOCUS => Change::Focus,
             _ if GetAsyncKeyState(VK_LBUTTON.0.into()) < 0
                 || GetAsyncKeyState(VK_RBUTTON.0.into()) < 0 =>
@@ -64,13 +76,7 @@ unsafe extern "system" fn changed(
             _ => Change::Select(foreground.0 as usize),
         }
     };
-    if SLOT.with(|slot| {
-        slot.get()
-            .is_some_and(|s| s.lock().unwrap().changed(source))
-    }) {
-        // SAFETY: WINEVENT_OUTOFCONTEXT 始终在安装线程执行。
-        wake(unsafe { GetCurrentThreadId() });
-    }
+    queue(source);
 }
 
 fn hook(event: u32) -> Option<Owned<HWINEVENTHOOK>> {
@@ -133,7 +139,8 @@ impl State {
         if !same {
             self.replace(None);
         }
-        if matches!((change, next), (Change::Select(_), Change::Focus)) {
+        if matches!(change, Change::Select(_) | Change::Gesture(_)) && matches!(next, Change::Focus)
+        {
             self.change = Some(change);
         }
         true
@@ -189,26 +196,25 @@ impl State {
 
 pub struct Worker {
     thread: JoinHandle<()>,
-    id: u32,
     slot: Arc<Mutex<State>>,
 }
 
 impl Worker {
-    pub fn start(notify: impl Fn() + Send + 'static) -> Option<Self> {
+    pub fn start(copy_fallback: bool, notify: impl Fn() + Send + 'static) -> Option<Self> {
         let slot = Arc::new(Mutex::new(State::default()));
         let shared = slot.clone();
         let (ready, started) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("island.selection".into())
             .spawn(move || {
-                let _ = run(shared, ready, notify);
+                let _ = run(shared, ready, copy_fallback, notify);
             })
             .ok()?;
-        let Ok(id) = started.recv() else {
+        let Ok(()) = started.recv() else {
             let _ = thread.join();
             return None;
         };
-        Some(Self { thread, id, slot })
+        Some(Self { thread, slot })
     }
 
     pub fn request(&self, token: u64, cursor: Option<u64>) -> bool {
@@ -216,10 +222,7 @@ impl Worker {
         if !state.request(token, cursor) {
             return false;
         }
-        if !wake(self.id) {
-            state.abort();
-            return false;
-        }
+        self.thread.thread().unpark();
         true
     }
 
@@ -248,61 +251,105 @@ impl Worker {
 
     pub fn stop(self) {
         self.slot.lock().unwrap().closed = true;
-        wake(self.id);
+        self.thread.thread().unpark();
         let _ = self.thread.join();
     }
 }
 
-fn run(slot: Arc<Mutex<State>>, ready: mpsc::SyncSender<u32>, notify: impl Fn()) -> Option<()> {
-    let _apartment = uia::Apartment::new().ok()?;
-    let uia = uia::automation().ok()?;
-    SLOT.with(|s| s.set(slot.clone())).ok()?;
+fn listen(slot: Arc<Mutex<State>>, reader: Thread, ready: mpsc::SyncSender<u32>) -> Option<()> {
+    SLOT.with(|s| s.set((slot.clone(), reader))).ok()?;
     let _hooks = [
         hook(EVENT_SYSTEM_FOREGROUND)?,
         hook(EVENT_OBJECT_FOCUS)?,
         hook(EVENT_OBJECT_TEXTSELECTIONCHANGED)?,
         hook(EVENT_SYSTEM_CAPTUREEND)?,
     ];
+    // 鼠标钩子不可用时仍然可以通过 WinEvent 识别选区。
+    let _mouse = mouse::install();
     let mut msg = MSG::default();
     // SAFETY: 在发布线程号前保证 Win32 消息队列已经创建。
     unsafe {
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
         ready.send(GetCurrentThreadId()).ok()?;
     }
-    let mut current: Option<Selection> = None;
-    // SAFETY: 本线程独占消息循环，未注册任何跨线程直接回调。
+    // SAFETY: 本线程只接收钩子和松键后的一次性定时器。
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-        // SAFETY: 只分发本线程队列中的有效消息。
-        unsafe { DispatchMessageW(&msg) };
+        if slot.lock().unwrap().closed {
+            break;
+        }
+        if msg.message == WM_TIMER {
+            mouse::elapsed(msg.wParam.0);
+        }
+    }
+    mouse::reset();
+    Some(())
+}
+
+fn run(
+    slot: Arc<Mutex<State>>,
+    ready: mpsc::SyncSender<()>,
+    copy_fallback: bool,
+    notify: impl Fn(),
+) -> Option<()> {
+    let _apartment = uia::Apartment::new().ok()?;
+    let uia = uia::automation().ok()?;
+    // WH_MOUSE_LL 必须及时返回。即使目标应用的 UIA 或剪贴板阻塞，也不能拖住系统输入。
+    let (online, started) = mpsc::sync_channel(1);
+    let reader = thread::current();
+    let shared = slot.clone();
+    let hooks = thread::Builder::new()
+        .name("island.selection.hooks".into())
+        .spawn(move || {
+            let _ = listen(shared.clone(), reader.clone(), online);
+            shared.lock().unwrap().closed = true;
+            reader.unpark();
+        })
+        .ok()?;
+    if let Ok(id) = started.recv() {
+        if ready.send(()).is_ok() {
+            process(&slot, &uia, copy_fallback, notify);
+        }
+        // SAFETY: 安装线程已建立消息队列，退出后必须等它卸钩才能卸载 DLL。
+        unsafe {
+            let _ = PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+    let _ = hooks.join();
+    Some(())
+}
+
+fn process(slot: &Mutex<State>, uia: &IUIAutomation2, copy_fallback: bool, notify: impl Fn()) {
+    let mut current: Option<Selection> = None;
+    loop {
         let change = {
             let mut state = slot.lock().unwrap();
             if state.closed {
                 break;
+            }
+            if state.change.is_none() && state.pending.is_none() {
+                drop(state);
+                thread::park();
+                continue;
             }
             state.change.take()
         };
         if let Some(change) = change {
             let next = match change {
                 Change::Clear => None,
-                Change::Focus => current
-                    .as_ref()
-                    .and_then(|s| Selection::detect(&uia, s.window)),
-                Change::Select(window) => Selection::detect(&uia, HWND(window as _)),
+                Change::Focus => current.as_ref().and_then(|s| s.recheck(uia)),
+                Change::Select(window) => Selection::detect(uia, HWND(window as _), false),
+                Change::Gesture(window) => Selection::detect(uia, HWND(window as _), copy_fallback),
             };
             let same = current
                 .as_ref()
                 .zip(next.as_ref())
-                .is_some_and(|(a, b)| a.same(&uia, b));
-            // SAFETY: 先分发查询期间到达的 WinEvent，再决定是否允许领取结果。
-            unsafe {
-                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-            }
+                .is_some_and(|(a, b)| a.same(uia, b));
             let mut state = slot.lock().unwrap();
             if state.superseded(change, same) {
                 continue;
             }
             if !same || state.token.is_none() {
-                let publish = matches!(change, Change::Select(_));
+                let publish = matches!(change, Change::Select(_) | Change::Gesture(_));
                 state.replace(next.as_ref().filter(|_| publish).map(|s| s.window));
                 drop(state);
                 let was_active = current.is_some();
@@ -317,28 +364,29 @@ fn run(slot: Arc<Mutex<State>>, ready: mpsc::SyncSender<u32>, notify: impl Fn())
                 notify();
             }
         }
-        // 重复事件可能与取词共用一次唤醒，不能把待处理请求留到下一条消息。
+        // 复核过程中刚到的新事件优先于取词。
         let state = slot.lock().unwrap();
+        if state.checking {
+            continue;
+        }
         let pending = state.pending.map(|id| (id, state.cursor));
         drop(state);
         if let (Some((id, resume)), Some(selection)) = (pending, &mut current) {
-            let reply = selection.read(&uia, id, resume, || {
+            let reply = selection.read(uia, id, resume, copy_fallback, || {
                 let state = slot.lock().unwrap();
                 !state.closed && state.pending == Some(id) && !state.checking
             });
-            // SAFETY: 先分发查询期间到达的 WinEvent，再决定是否允许领取结果。
-            unsafe {
-                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-            }
-            // 读取本身也可能引出重复通知。先暂存成功结果，复核后交付，避免反复取词直到超时。
+            // 读取本身也可能引出重复通知。兼容模式复核后连失败一起交付，不自动重发 Ctrl+C。
             let mut state = slot.lock().unwrap();
-            if (reply.is_ok() || !state.checking) && state.complete(id, reply) && !state.checking {
+            if (copy_fallback || reply.is_ok() || !state.checking)
+                && state.complete(id, reply)
+                && !state.checking
+            {
                 drop(state);
                 notify();
             }
         }
     }
-    Some(())
 }
 
 #[cfg(test)]
