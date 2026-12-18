@@ -1115,3 +1115,224 @@ fn a_cold_list_failure_discards_guesses_and_rebuilds_the_baseline_around_pending
     alert(&commands, "camera", Disconnected);
     alert(&commands, "speaker", Connected);
 }
+
+#[test]
+fn charging_approximate_parts_and_gamepad_render_and_suppress_low_battery_alerts() {
+    let devices = Devices::new(Startup::WatchError);
+    devices.settled();
+    let session = devices
+        .host
+        .router()
+        .open_preferences("devices")
+        .unwrap()
+        .unwrap();
+
+    // 1. Gamepad discharging at 10% (approximate) triggers critical low-battery alert and shows ≈10%.
+    devices.data(
+        "s.rows = {{
+            id = 'xbox:controller-1', name = 'Xbox 无线手柄', kind = 'gamepad',
+            bluetooth = false, connected = true, battery = 20, charging = false, approximate = true,
+        }}",
+    );
+    devices.post("island.devices.battery", None);
+    let initial = devices.settled();
+    assert!(initial.iter().any(battery_command));
+    assert_eq!(alerts_only(initial), []);
+
+    devices.data("s.rows[1].battery = 10");
+    devices.post("island.devices.battery", None);
+    let low_cmds = devices.settled();
+    assert!(matches!(
+        &alerts_only(low_cmds)[..],
+        [HostCommand::Alert(a)] if a.channel.as_ref() == "battery_low"
+    ));
+
+    // 2. Plugging in charger at 10% dismisses the active low-battery alert and shows "充电中" + "≈10%".
+    devices.data("s.rows[1].charging = true");
+    devices.post("island.devices.battery", None);
+    let charging_cmds = devices.settled();
+    let snapshot = charging_cmds
+        .iter()
+        .find_map(|c| match c {
+            HostCommand::Upsert(s) if s.id == ActivityId::new("devices", "battery") => {
+                Some(s.as_ref())
+            }
+            _ => None,
+        })
+        .expect("updated battery activity while charging");
+    assert!(matches!(
+        &alerts_only(charging_cmds.clone())[..],
+        [HostCommand::Dismiss(_)]
+    ));
+
+    // Gamepad glyph U+E7FC appears in compact/expanded, expanded shows "无线手柄 · 充电中" & "≈10%".
+    let compact = layout::compact(&snapshot.views, 320., CompactKind::Single, None, &Monospace);
+    assert_eq!(
+        symbol(&compact, Slot::CompactLeading, "\u{E7FC}"),
+        Some(Color::ACCENT_DEFAULT)
+    );
+    check_text(
+        &compact,
+        Slot::CompactLeading,
+        "10%",
+        TextStyle::Label,
+        Color::SEMANTIC_DESTRUCTIVE,
+    );
+    let expanded = layout::expanded(
+        &snapshot.views,
+        snapshot.views.expanded.size,
+        1920.,
+        &Monospace,
+    );
+    let texts: Vec<String> = expanded
+        .primitives
+        .iter()
+        .filter_map(|p| match &p.paint {
+            Paint::Text(run) => Some(run.text.content.to_string()),
+            _ => None,
+        })
+        .collect();
+    let joined = texts.join("|");
+    assert!(joined.contains("无线手柄 · 充电中"), "{joined}");
+    assert!(joined.contains("≈10%"), "{joined}");
+
+    // 3. Unplugging charger while still at 10% re-triggers critical low-battery alert.
+    devices.data("s.rows[1].charging = false");
+    devices.post("island.devices.battery", None);
+    assert!(matches!(
+        &alerts_only(devices.settled())[..],
+        [HostCommand::Alert(a)] if a.channel.as_ref() == "battery_low"
+    ));
+
+    // 4. AirPods / TWS `parts` render Left / Right / Case details in expanded & preferences views,
+    //    and update when only the case battery changes.
+    devices.data(
+        "s.rows = {{
+            id = 'airpods-pro', name = 'AirPods Pro', kind = 'headphones',
+            bluetooth = true, connected = true, battery = 70, charging = false, approximate = true,
+            parts = {
+                left = { battery = 80, charging = false },
+                right = { battery = 70, charging = true },
+                case = { battery = 90, charging = true },
+            },
+        }}",
+    );
+    devices.post("island.devices.battery", None);
+    let pods_cmds = devices.settled();
+    let pods_snap = pods_cmds
+        .iter()
+        .find_map(|c| match c {
+            HostCommand::Upsert(s) if s.id == ActivityId::new("devices", "battery") => {
+                Some(s.as_ref())
+            }
+            _ => None,
+        })
+        .expect("AirPods battery activity");
+    let pods_exp = layout::expanded(
+        &pods_snap.views,
+        pods_snap.views.expanded.size,
+        1920.,
+        &Monospace,
+    );
+    let pods_texts: Vec<String> = pods_exp
+        .primitives
+        .iter()
+        .filter_map(|p| match &p.paint {
+            Paint::Text(run) => Some(run.text.content.to_string()),
+            _ => None,
+        })
+        .collect();
+    let pods_joined = pods_texts.join("|");
+    assert!(
+        pods_joined.contains("左 80% · 右 70% 充电 · 盒 90% 充电"),
+        "{pods_joined}"
+    );
+    assert!(pods_joined.contains("≈70%"), "{pods_joined}");
+
+    let page = prefs::page(&session);
+    let (items, _) = forms::collection(&page);
+    let sub = items[0].subtitle.as_ref().unwrap();
+    assert!(
+        sub.contains("≈70%") && sub.contains("左 80% · 右 70% 充电 · 盒 90% 充电"),
+        "{sub}"
+    );
+
+    devices.data("s.rows[1].parts.case.battery = 85");
+    devices.post("island.devices.battery", None);
+    assert!(devices.settled().iter().any(battery_command));
+    let page = prefs::page(&session);
+    let (items, _) = forms::collection(&page);
+    assert!(items[0].subtitle.as_ref().unwrap().contains("盒 85% 充电"));
+}
+
+#[test]
+fn usb_receiver_hotplug_alerts_handle_single_and_multi_slot_receivers() {
+    let devices = Devices::new(Startup::Ready);
+    assert_eq!(devices.settled(), []);
+
+    // Plugging in a multi-slot 2.4G receiver (ROG Omni) whose battery snapshot already expanded
+    // into `#mouse` and `#kb` settles as Connected for the physical receiver and lists both slots.
+    let omni_id = r"usb:USB\VID_0B05&PID_1ACE\OMNI";
+    devices.changed(
+        r#"
+        s.events = {{
+            id = "usb:USB\\VID_0B05&PID_1ACE\\OMNI",
+            name = "ROG Omni 2.4G 接收器",
+            kind = "wireless",
+            bluetooth = false,
+            connected = true,
+        }}
+        s.rows = {
+            {
+                id = "usb:USB\\VID_0B05&PID_1ACE\\OMNI#mouse",
+                name = "ROG Harpe Ace",
+                kind = "mouse",
+                bluetooth = false,
+                connected = true,
+                battery = 75,
+            },
+            {
+                id = "usb:USB\\VID_0B05&PID_1ACE\\OMNI#kb",
+                name = "ROG Azoth",
+                kind = "keyboard",
+                bluetooth = false,
+                connected = true,
+                battery = 92,
+                charging = true,
+            },
+        }
+        "#,
+    );
+    let plug_cmds = devices.settled();
+    assert!(plug_cmds.iter().any(battery_command));
+    let on_id = AlertId::new("devices", &format!("device:on:{omni_id}"));
+    assert!(
+        plug_cmds.iter().any(|c| matches!(c, HostCommand::Alert(a)
+            if a.id == on_id && a.channel.as_ref() == "connected")),
+        "expected connected alert for multi-slot receiver: {plug_cmds:?}"
+    );
+
+    // Unplugging the physical receiver clears all `#slot` rows, dismisses connected alert,
+    // emits disconnected alert, and ends the battery Activity.
+    devices.changed(
+        r#"
+        s.events = {{
+            id = "usb:USB\\VID_0B05&PID_1ACE\\OMNI",
+            name = "ROG Omni 2.4G 接收器",
+            kind = "wireless",
+            bluetooth = false,
+            connected = false,
+        }}
+        s.rows = {}
+        "#,
+    );
+    let unplug_cmds = devices.settled();
+    let off_id = AlertId::new("devices", &format!("device:off:{omni_id}"));
+    assert!(unplug_cmds.contains(&HostCommand::Dismiss(on_id)));
+    assert!(
+        unplug_cmds.iter().any(|c| matches!(c, HostCommand::Alert(a)
+            if a.id == off_id && a.channel.as_ref() == "disconnected")),
+        "expected disconnected alert on receiver unplug: {unplug_cmds:?}"
+    );
+    assert!(unplug_cmds.contains(&HostCommand::End(ActivityId::new("devices", "battery"))));
+}

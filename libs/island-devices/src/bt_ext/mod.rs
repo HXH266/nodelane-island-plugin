@@ -1,0 +1,74 @@
+//! Bluetooth battery enhancements (BLE GATT BAS 1.1, AirPods Continuity BLE broadcast) and Xbox Wireless Adapter.
+
+pub(crate) mod airpods;
+pub(crate) mod bas_gatt;
+pub(crate) mod xbox;
+
+use std::{collections::BTreeMap, sync::Arc};
+
+use crate::{
+    battery::Batch,
+    model::{Device, DeviceParts},
+};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BtDeviceOverride {
+    pub battery: Option<u8>,
+    pub charging: Option<bool>,
+    pub approximate: bool,
+    pub parts: Option<DeviceParts>,
+}
+
+#[derive(Default)]
+pub(crate) struct Overrides {
+    /// Keyed by uppercase device `id` (container GUID or `xbox:...` or endpoint ID).
+    pub by_id: BTreeMap<String, BtDeviceOverride>,
+    /// Keyed by uppercase 12-hex Bluetooth MAC.
+    pub by_mac: BTreeMap<String, BtDeviceOverride>,
+}
+
+impl Overrides {
+    pub fn apply(&self, base: Arc<Vec<Device>>) -> Arc<Vec<Device>> {
+        if self.by_id.is_empty() && self.by_mac.is_empty() {
+            return base;
+        }
+        let mut updated: Option<Vec<Device>> = None;
+        for (idx, dev) in base.iter().enumerate() {
+            let found = self
+                .by_id
+                .get(&dev.id.to_ascii_uppercase())
+                .or_else(|| dev.macs.iter().find_map(|m| self.by_mac.get(m)));
+            let Some(ov) = found else { continue };
+            let next_battery = ov.battery.or(dev.battery);
+            let next_charging = ov.charging.or(dev.charging);
+            let next_approx = dev.approximate || ov.approximate;
+            let next_parts = ov.parts.or(dev.parts);
+            if dev.battery == next_battery
+                && dev.charging == next_charging
+                && dev.approximate == next_approx
+                && dev.parts == next_parts
+            {
+                continue;
+            }
+            let list = updated.get_or_insert_with(|| base.as_ref().clone());
+            list[idx].battery = next_battery;
+            list[idx].charging = next_charging;
+            list[idx].approximate = next_approx;
+            list[idx].parts = next_parts;
+        }
+        updated.map(Arc::new).unwrap_or(base)
+    }
+}
+
+pub(crate) fn collect_overrides(
+    base: &[Device],
+    airpods_monitor: &mut airpods::Monitor,
+    gatt_cache: &mut bas_gatt::Cache,
+    batch: &Batch,
+) -> Overrides {
+    let mut out = Overrides::default();
+    gatt_cache.collect(base, &mut out, batch);
+    airpods_monitor.collect(base, &mut out, batch);
+    xbox::collect_batteries(base, &mut out);
+    out
+}

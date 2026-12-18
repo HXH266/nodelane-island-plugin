@@ -2,8 +2,8 @@
 ==IslandPlugin==
 @id          devices
 @name        显示与设备
-@description 显示蓝牙与 2.4G 无线鼠标、键盘、耳机等设备电量，并提示蓝牙与音频外设连接、断开
-@version     0.3.7
+@description 显示蓝牙与 2.4G 无线鼠标、键盘、耳机、手柄等设备电量，并提示无线外设连接、断开
+@version     0.4.0
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -129,8 +129,90 @@ local kinds = {
   bluetooth  = { symbol = "Bluetooth",  label = "蓝牙设备" },
   mouse      = { symbol = string.char(0xEE, 0xA5, 0xA2), label = "无线鼠标" },
   keyboard   = { symbol = string.char(0xEE, 0x9D, 0xA5), label = "无线键盘" },
+  gamepad    = { symbol = string.char(0xEE, 0x9F, 0xBC), label = "无线手柄" },
   wireless   = { symbol = "Bluetooth",  label = "无线设备" },
 }
+
+local PART_KEYS = {
+  { "left",  "左" },
+  { "right", "右" },
+  { "case",  "盒" },
+}
+
+local function normalize_parts(raw)
+  if type(raw) ~= "table" then return nil end
+  local out, has_any = {}, false
+  for _, spec in ipairs(PART_KEYS) do
+    local key = spec[1]
+    local entry = raw[key]
+    if type(entry) == "table" and type(entry.battery) == "number" then
+      out[key] = {
+        battery = entry.battery,
+        charging = type(entry.charging) == "boolean" and entry.charging or nil,
+      }
+      has_any = true
+    end
+  end
+  return has_any and out or nil
+end
+
+local function same_parts(a, b)
+  if a == nil and b == nil then return true end
+  if a == nil or b == nil then return false end
+  for _, spec in ipairs(PART_KEYS) do
+    local key = spec[1]
+    local pa, pb = a[key], b[key]
+    if (pa == nil) ~= (pb == nil) then return false end
+    if pa and (pa.battery ~= pb.battery or pa.charging ~= pb.charging) then
+      return false
+    end
+  end
+  return true
+end
+
+local function format_parts(parts)
+  if not parts then return nil, false end
+  local segs, any_part_charging = {}, false
+  for _, spec in ipairs(PART_KEYS) do
+    local p_entry = parts[spec[1]]
+    if p_entry then
+      if p_entry.charging == true then any_part_charging = true end
+      segs[#segs + 1] = spec[2] .. " " .. p_entry.battery .. "%"
+        .. (p_entry.charging == true and " 充电" or "")
+    end
+  end
+  if #segs == 0 then return nil, false end
+  return table.concat(segs, " · "), any_part_charging
+end
+
+local function row_subtitle(item)
+  local parts_text, any_part_charging = format_parts(item.parts)
+  if parts_text then
+    if item.charging == true and not any_part_charging then
+      return parts_text .. " · 充电中"
+    end
+    return parts_text
+  end
+  return item.kind_label .. (item.charging == true and " · 充电中" or "")
+end
+
+local function prefs_subtitle(item)
+  local pct = (item.approximate and "≈" or "") .. item.battery .. "%"
+  local parts_text, any_part_charging = format_parts(item.parts)
+  if parts_text then
+    local extra = (item.charging == true and not any_part_charging) and " · 充电中" or ""
+    return item.kind_label .. " · " .. pct .. "（" .. parts_text .. "）" .. extra
+  end
+  return item.kind_label .. " · " .. pct .. (item.charging == true and " · 充电中" or "")
+end
+
+local function base_device_id(id)
+  if type(id) == "string" and id:sub(1, 4) == "usb:" then
+    local sharp = id:find("#", 5, true)
+    if sharp then return id:sub(1, sharp - 1) end
+  end
+  return id
+end
 
 local function digest(value)
   local hash = 5381
@@ -179,7 +261,7 @@ local function connected_view(dev, kind)
   end
   return p.alert {
     size = "s", icon = kind.symbol or "Bluetooth", color = cfg.accent, compact_title = true,
-    title = dev.name, subtitle = "已连接 · " .. kind.label,
+    title = dev.name, subtitle = "已连接 · " .. kind.label .. (dev.charging == true and " · 充电中" or ""),
     status = compact_trailing, trailing = expanded_trailing,
   }
 end
@@ -212,6 +294,9 @@ local function battery_items(rows)
       list[#list + 1] = {
         id = id, name = name, kind = dev.kind, symbol = info.symbol or "Bluetooth",
         kind_label = info.label, battery = dev.battery,
+        charging = type(dev.charging) == "boolean" and dev.charging or nil,
+        approximate = dev.approximate == true,
+        parts = normalize_parts(dev.parts),
         show = opt.show ~= false,
       }
     end
@@ -229,7 +314,9 @@ local function same_battery(a, b)
   for i = 1, #a do
     local x, y = a[i], b[i]
     if x.id ~= y.id or x.name ~= y.name or x.kind ~= y.kind or x.symbol ~= y.symbol
-      or x.kind_label ~= y.kind_label or x.battery ~= y.battery or x.show ~= y.show then
+      or x.kind_label ~= y.kind_label or x.battery ~= y.battery
+      or x.charging ~= y.charging or x.approximate ~= y.approximate
+      or not same_parts(x.parts, y.parts) or x.show ~= y.show then
       return false
     end
   end
@@ -306,16 +393,17 @@ local function battery_views(state)
   for i = 1, math.min(#active, 4) do
     local item = active[i]
     local tone = battery_tone(item.battery)
+    local metric_label = (item.approximate and "≈" or "") .. item.battery .. "%"
     rows[#rows + 1] = ui.hstack { spacing = 10, frame = { w = "fill" },
       device_icon(item.kind, 20, accent, "row:icon:" .. item.id),
       ui.vstack { align = "start", spacing = 1, frame = { w = "fill" },
         ui.text(item.name, { key = "row:name:" .. item.id, color = color.primary, frame = { w = "fill" } }),
-        ui.text(item.kind_label, { key = "row:kind:" .. item.id, style = "caption", color = color.secondary }),
+        ui.text(row_subtitle(item), { key = "row:kind:" .. item.id, style = "caption", color = color.secondary }),
       },
       ui.hstack { spacing = 6, frame = { w = "fit" },
         battery_ring(item.battery, tone, 22, 3, "row:ring:" .. item.id, nil),
-        ui.zstack { align = "end", frame = { w = 38 },
-          ui.text(item.battery .. "%", { key = "row:battery:" .. item.id, style = "metric",
+        ui.zstack { align = "end", frame = { w = 48 },
+          ui.text(metric_label, { key = "row:battery:" .. item.id, style = "metric",
             color = tone, transition = "numeric" }),
         },
       },
@@ -350,10 +438,19 @@ end
 
 local function sample_items()
   return battery_items {
-    { id = "preview-headphones", name = "蓝牙耳机", kind = "headphones",
-      connected = true, bluetooth = true, battery = 70 },
-    { id = "preview-mouse", name = "无线鼠标", kind = "mouse",
-      connected = true, bluetooth = false, battery = 95 },
+    { id = "preview-gamepad", name = "Xbox 无线手柄", kind = "gamepad",
+      connected = true, bluetooth = false, battery = 60, approximate = true },
+    { id = "preview-headphones", name = "AirPods Pro", kind = "headphones",
+      connected = true, bluetooth = true, battery = 70, approximate = true,
+      parts = {
+        left = { battery = 80, charging = false },
+        right = { battery = 70, charging = false },
+        case = { battery = 95, charging = true },
+      } },
+    { id = "preview-mouse", name = "2.4G 无线鼠标", kind = "mouse",
+      connected = true, bluetooth = false, battery = 86 },
+    { id = "preview-keyboard", name = "无线机械键盘", kind = "keyboard",
+      connected = true, bluetooth = false, battery = 92, charging = true },
   }
 end
 
@@ -392,8 +489,10 @@ local function update_low_alerts(items, quiet)
       local previous = low_state[item.id]
       local level = item.battery
       local stage
-      -- 回升超过阈值 3 个百分点才解除，避免读数波动时重复提醒。
-      if level <= cfg.critical + ((previous == 2) and 3 or 0) then
+      -- 充电中不触发低电量告警，并在接入充电时撤回已存在的提醒；放电时回升超过阈值 3 个百分点才解除。
+      if item.charging == true then
+        stage = 0
+      elseif level <= cfg.critical + ((previous == 2) and 3 or 0) then
         stage = 2
       elseif level <= cfg.warning + ((previous == 1) and 3 or 0) then
         stage = 1
@@ -475,9 +574,13 @@ local function snapshot(settling_id, cached)
   -- 后台首轮尚未返回时可能是空数组，此时仍需根据首次连接事件推断旧状态。
   if not have_baseline and #rows > 0 then
     for _, dev in ipairs(rows) do
-      -- 仅有待结算的设备需要保留防抖窗前的状态。
+      -- 仅有待结算的设备需要保留防抖窗前的状态；多槽位 USB 接收器同步登记物理根 ID。
       if dev.id ~= settling_id and not pending[dev.id] then
         known[dev.id] = dev.connected ~= false or nil
+      end
+      local base_id = base_device_id(dev.id)
+      if base_id ~= dev.id and base_id ~= settling_id and not pending[base_id] and dev.connected ~= false then
+        known[base_id] = true
       end
     end
     have_baseline = true
@@ -516,12 +619,22 @@ local function settle(event)
   end
 
   -- 断开的设备可能已经移出列表，此时用末次事件中的名称与类别。
-  local dev, online = event, false
+  -- 多槽位 2.4G 接收器在电量快照中可能展开为 `usb:...#<slot>`，按物理根 ID 归并在线状态。
+  local dev, online, slot_matches = event, false, 0
+  local slot_dev
   for _, row in ipairs(rows) do
     if row.id == id then
       dev, online = row, row.connected ~= false
+      slot_matches = 0
       break
+    elseif base_device_id(row.id) == id and row.connected ~= false then
+      online = true
+      slot_matches = slot_matches + 1
+      slot_dev = row
     end
+  end
+  if slot_matches == 1 and slot_dev then
+    dev = slot_dev
   end
   local was_online = known[id] == true
   known[id] = online or nil
@@ -615,7 +728,7 @@ local function device_section(ctx)
     rows[#rows + 1] = prefs.entity_item {
       id = digest(item.id),
       title = item.name,
-      subtitle = item.kind_label .. " · " .. item.battery .. "%",
+      subtitle = prefs_subtitle(item),
       icon = item.symbol,
       enabled = item.show,
       on_toggle = function(value)

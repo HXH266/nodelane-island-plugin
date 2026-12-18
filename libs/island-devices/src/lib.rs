@@ -2,10 +2,11 @@
 
 mod apartment;
 mod battery;
+mod bt_ext;
 mod discovery;
-mod hid;
 mod lua;
 mod model;
+mod usb;
 mod watch;
 
 use std::ffi::{CStr, CString, c_char, c_int};

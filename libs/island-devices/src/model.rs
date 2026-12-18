@@ -6,56 +6,97 @@ pub(crate) enum Source {
     Paired,
     Render,
     Capture,
+    Usb,
 }
 
 impl Source {
-    pub const ALL: [Self; 3] = [Self::Paired, Self::Render, Self::Capture];
+    pub const WINRT: [Self; 3] = [Self::Paired, Self::Render, Self::Capture];
+    pub const ALL: [Self; 4] = [Self::Paired, Self::Render, Self::Capture, Self::Usb];
 }
 
 // More specific identities take precedence across a physical device's endpoints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Kind {
     Bluetooth,
+    Wireless,
     Microphone,
     Speaker,
     Camera,
     Phone,
     Headphones,
+    Gamepad,
     Mouse,
     Keyboard,
-    Wireless,
 }
 
 impl Kind {
     pub fn classify(source: Source, name: &str, category: &str) -> Self {
         let label = format!("{category} {name}").to_lowercase();
-        let has = |words: &[&str]| words.iter().any(|word| label.contains(word));
+        let words: Vec<&str> = label
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        let has_word = |w: &str| words.contains(&w);
+        let has = |list: &[&str]| list.iter().any(|word| label.contains(word));
+
         if has(&[
             "headphone",
             "headset",
             "earphone",
             "earbud",
             "airpods",
+            "freebuds",
             "buds",
+            "openfit",
+            "opendots",
+            "freeclip",
+            "shokz",
+            "aftershokz",
+            "openmove",
+            "openrun",
+            "openswim",
             "耳机",
             "耳麦",
             "耳機",
             "耳麥",
-        ]) {
-            Self::Headphones
-        } else if has(&["smartphone", "iphone", "手机", "手機"])
-            || label
-                .split(|c: char| !c.is_alphanumeric())
-                .any(|word| word == "phone")
+            "耳夹",
+            "骨传导",
+            "入耳",
+        ]) || has_word("wf")
+            || has_word("wh")
         {
-            Self::Phone
+            Self::Headphones
+        } else if has(&[
+            "gamepad",
+            "controller",
+            "dualsense",
+            "dualshock",
+            "joy-con",
+            "joycon",
+            "手柄",
+        ]) {
+            Self::Gamepad
+        } else if has(&["keyboard", "键盘", "鍵盤"]) {
+            Self::Keyboard
+        } else if has(&["mouse", "鼠标", "滑鼠"]) {
+            Self::Mouse
         } else if has(&["camera", "webcam", "摄像", "攝像", "相机", "相機"]) {
             Self::Camera
-        } else if source == Source::Render || has(&["speaker", "音箱", "扬声器", "揚聲器"])
+        } else if has(&["smartphone", "iphone", "手机", "手機"]) || has_word("phone") {
+            Self::Phone
+        } else if source == Source::Render
+            || has(&["speaker", "soundlink", "音箱", "音响", "扬声器", "揚聲器"])
         {
             Self::Speaker
-        } else if source == Source::Capture || has(&["microphone", "麦克风", "麥克風"]) {
+        } else if source == Source::Capture
+            || has(&["microphone", "麦克风", "麥克風"])
+            || has_word("mic")
+        {
             Self::Microphone
+        } else if is_xiaomi_phone(&words) {
+            Self::Phone
+        } else if source == Source::Usb {
+            Self::Wireless
         } else {
             Self::Bluetooth
         }
@@ -69,11 +110,20 @@ impl Kind {
             Self::Phone => "phone",
             Self::Camera => "camera",
             Self::Bluetooth => "bluetooth",
+            Self::Gamepad => "gamepad",
             Self::Mouse => "mouse",
             Self::Keyboard => "keyboard",
             Self::Wireless => "wireless",
         }
     }
+}
+
+fn is_xiaomi_phone(words: &[&str]) -> bool {
+    matches!(
+        words,
+        ["xiaomi" | "小米", model] | ["xiaomi" | "小米", model, "pro" | "ultra" | "lite"]
+            if model.len() == 2 && model.bytes().all(|b| b.is_ascii_digit())
+    )
 }
 
 pub(crate) fn physical_id(container: Option<GUID>, endpoint_id: &str) -> String {
@@ -82,6 +132,25 @@ pub(crate) fn physical_id(container: Option<GUID>, endpoint_id: &str) -> String 
     match container.filter(|guid| *guid != GUID::zeroed() && *guid != BASE_CONTAINER) {
         Some(guid) => format!("{guid:?}"),
         None => endpoint_id.to_owned(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PartBattery {
+    pub battery: u8,
+    pub charging: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeviceParts {
+    pub left: Option<PartBattery>,
+    pub right: Option<PartBattery>,
+    pub case: Option<PartBattery>,
+}
+
+impl DeviceParts {
+    pub fn is_empty(&self) -> bool {
+        self.left.is_none() && self.right.is_none() && self.case.is_none()
     }
 }
 
@@ -100,9 +169,29 @@ pub(crate) struct Device {
     pub kind: Kind,
     pub connected: bool,
     pub bluetooth: bool,
-    // 仅供 PnP 匹配，不能把蓝牙地址作为新字段暴露给 Lua。
+    // 仅供 PnP / BLE 匹配，不能把蓝牙地址作为新字段暴露给 Lua。
     pub macs: Vec<String>,
     pub battery: Option<u8>,
+    pub charging: Option<bool>,
+    pub approximate: bool,
+    pub parts: Option<DeviceParts>,
+}
+
+impl Device {
+    pub fn new(id: String, name: String, kind: Kind, connected: bool, bluetooth: bool) -> Self {
+        Self {
+            id,
+            name,
+            kind,
+            connected,
+            bluetooth,
+            macs: Vec::new(),
+            battery: None,
+            charging: None,
+            approximate: false,
+            parts: None,
+        }
+    }
 }
 
 // Classic and LE endpoints can both publish charge for the same container.
@@ -115,15 +204,7 @@ fn aggregate<'a>(
     id: &str,
     endpoints: impl Iterator<Item = (Source, &'a str, &'a Observation)>,
 ) -> Option<Device> {
-    let mut device = Device {
-        id: id.to_owned(),
-        name: String::new(),
-        kind: Kind::Bluetooth,
-        connected: false,
-        bluetooth: false,
-        macs: Vec::new(),
-        battery: None,
-    };
+    let mut device = Device::new(id.to_owned(), String::new(), Kind::Bluetooth, false, false);
     let mut found = false;
     let mut battery_priority = (false, 0);
     for (source, endpoint_id, observation) in endpoints {
@@ -195,6 +276,29 @@ impl Inventory {
                 aggregate(id, group.into_iter()).filter(|device| device.connected)
             })
             .collect()
+    }
+
+    /// Replace all endpoints for a given polling source (e.g. USB receiver scan),
+    /// emitting only genuine additions or removals after baseline completion.
+    pub fn sync_source(
+        &mut self,
+        source: Source,
+        current: Vec<(String, Endpoint)>,
+        mut emit: impl FnMut(Device),
+    ) {
+        let incoming: BTreeMap<String, Endpoint> = current.into_iter().collect();
+        let stale: Vec<String> = self
+            .endpoints
+            .keys()
+            .filter(|&(s, id)| *s == source && !incoming.contains_key(id))
+            .map(|(_, id)| id.clone())
+            .collect();
+        for id in stale {
+            self.change((source, id), None, &mut emit);
+        }
+        for (id, endpoint) in incoming {
+            self.change((source, id), Some(endpoint), &mut emit);
+        }
     }
 
     /// A changed ContainerId can affect both the old and new physical device.
@@ -295,18 +399,15 @@ mod tests {
             e.physical_id = physical_id(Some(guid), id);
             inventory.change((source, id.into()), Some(e), |_| panic!("baseline event"));
         }
-        assert_eq!(
-            inventory.online(),
-            [Device {
-                id: format!("{guid:?}"),
-                name: "AirPods".into(),
-                kind: Kind::Headphones,
-                connected: true,
-                bluetooth: true,
-                macs: vec![],
-                battery: Some(0),
-            }]
+        let mut expected = Device::new(
+            format!("{guid:?}"),
+            "AirPods".into(),
+            Kind::Headphones,
+            true,
+            true,
         );
+        expected.battery = Some(0);
+        assert_eq!(inventory.online(), [expected]);
         assert_eq!(physical_id(Some(GUID::zeroed()), "a"), "a");
         assert_eq!(physical_id(None, "b"), "b");
         assert_eq!(
@@ -330,6 +431,7 @@ mod tests {
         inventory.complete(Source::Render);
         inventory.change(mic.clone(), headset(true, None), |d| events.push(d));
         inventory.complete(Source::Capture);
+        inventory.complete(Source::Usb);
         assert!(inventory.snapshot().is_some() && events.is_empty());
         inventory.change(mic, None, |d| events.push(d));
         inventory.change(aep.clone(), headset(false, None), |d| events.push(d));
@@ -442,12 +544,19 @@ mod tests {
             (Source::Render, "USB DAC", "", "speaker"),
             (Source::Capture, "USB ADC", "", "microphone"),
             (Source::Paired, "Pixel", "Phone.SmartPhone", "phone"),
+            (Source::Paired, "Xiaomi 15 Ultra", "", "phone"),
+            (Source::Paired, "Xiaomi Buds 5", "", "headphones"),
+            (Source::Paired, "Xiaomi Wireless Mouse", "", "mouse"),
             (Source::Paired, "Office", "Video.Webcam", "camera"),
             (Source::Paired, "Input", "Audio.Microphone", "microphone"),
             (Source::Paired, "Portable", "Audio.Speaker", "speaker"),
-            (Source::Paired, "Keyboard", "", "bluetooth"),
+            (Source::Paired, "Keychron K2 Keyboard", "", "keyboard"),
+            (Source::Paired, "Xbox Wireless Controller", "", "gamepad"),
+            (Source::Paired, "Beacon", "", "bluetooth"),
+            (Source::Usb, "2.4G Receiver", "", "wireless"),
             (Source::Capture, "耳麦", "", "headphones"),
             (Source::Paired, "耳机", "", "headphones"),
+            (Source::Paired, "OpenRun Pro by Shokz", "", "headphones"),
             (Source::Paired, "Studio", "Audio.Headphone", "headphones"),
             (Source::Render, "Galaxy Buds", "", "headphones"),
             (Source::Capture, "EARBUDS Microphone", "", "headphones"),

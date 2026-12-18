@@ -85,6 +85,9 @@ impl Query {
                 };
                 (filter, DeviceInformationKind::DeviceInterface)
             }
+            Source::Usb => {
+                return Err(Error::new(E_INVALIDARG, "USB receivers use cfgmgr32"));
+            }
         };
         // Use the system's requested-property vector. An outstanding WinRT query
         // can retain an IIterable after cancellation; its vtable must outlive our DLL.
@@ -243,7 +246,7 @@ pub(crate) fn endpoint(source: Source, id: &str, info: &DeviceInformation) -> Re
 
 pub(crate) fn find_all(cancel: &Event, deadline: Instant) -> Result<Vec<Device>> {
     let mut inventory = Inventory::default();
-    for source in Source::ALL {
+    for source in Source::WINRT {
         if Instant::now() >= deadline {
             return Err(timeout());
         }
@@ -286,6 +289,9 @@ pub(crate) fn find_all(cancel: &Event, deadline: Instant) -> Result<Vec<Device>>
             let endpoint = endpoint(source, &id, &info)?;
             inventory.change((source, id), Some(endpoint), |_| {});
         }
+    }
+    if let Some(usb_endpoints) = crate::usb::topology::snapshot_usb_endpoints() {
+        inventory.sync_source(Source::Usb, usb_endpoints, |_| {});
     }
     Ok(inventory.online())
 }

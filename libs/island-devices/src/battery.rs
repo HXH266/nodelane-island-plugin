@@ -34,9 +34,10 @@ use windows::{
 use crate::{
     Host,
     apartment::{Event, Mta, Worker},
+    bt_ext,
     discovery::{self, CLOSE_TIMEOUT, timeout},
-    hid,
     model::Device,
+    usb,
 };
 
 const BLUETOOTH_BATTERY: DEVPROPKEY = DEVPROPKEY {
@@ -286,7 +287,7 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
-    fn stopped(&self) -> bool {
+    pub fn stopped(&self) -> bool {
         // SAFETY: stop 在整轮采集期间持有事件。
         unsafe { WaitForSingleObject(self.stop.handle(), 0) != WAIT_TIMEOUT }
     }
@@ -297,13 +298,26 @@ impl Batch {
         }
         self.deadline.checked_duration_since(Instant::now())
     }
+
+    /// Cancellable delay that wakes immediately if `stop` is signaled or `deadline` expires.
+    pub fn sleep(&self, duration: Duration) -> bool {
+        let Some(remaining) = self.remaining() else {
+            return false;
+        };
+        let wait = remaining.min(duration);
+        let ms = wait.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+        // SAFETY: `self.stop` remains valid for the duration of the wait.
+        let waited = unsafe { WaitForSingleObject(self.stop.handle(), ms) == WAIT_TIMEOUT };
+        waited && self.remaining().is_some()
+    }
 }
 
 #[derive(Default)]
 struct Readings {
     base: Arc<Vec<Device>>,
     bluetooth: Arc<Batteries>,
-    wireless: Vec<Device>,
+    bt_overrides: Arc<bt_ext::Overrides>,
+    usb_snapshot: Arc<usb::UsbSnapshot>,
 }
 
 pub(crate) struct Reader {
@@ -323,9 +337,11 @@ impl Reader {
         let (requests, next) = mpsc::sync_channel(1);
         let (send, results) = mpsc::channel();
         let worker = Worker::spawn(mta, move |initialized| {
-            let mut cache = hid::Cache::default();
+            let mut usb_cache = usb::Cache::default();
+            let mut airpods_monitor = bt_ext::airpods::Monitor::new();
+            let mut gatt_cache = bt_ext::bas_gatt::Cache::new();
             let mut bluetooth = Arc::new(Batteries::default());
-            let mut base = Arc::default();
+            let mut base: Arc<Vec<Device>> = Arc::default();
             while let Ok(snapshot) = next.recv() {
                 let batch = Batch {
                     stop: exit.clone(),
@@ -337,8 +353,8 @@ impl Reader {
                 if let Some(readings) = scan(&batch) {
                     bluetooth = Arc::new(readings);
                 }
-                let wireless = hid::devices(&mut cache, &batch);
-                // 先独立完成 HID，再为没有 watch 快照的请求补查 WinRT；失败沿用上次设备列表。
+                usb_cache.scan(&batch);
+                // 先完成 USB/HID 采集，再为没有 watch 快照的请求补查 WinRT；失败沿用上次设备列表。
                 if let Some(snapshot) = snapshot {
                     base = snapshot;
                 } else if initialized.is_ok()
@@ -347,12 +363,20 @@ impl Reader {
                 {
                     base = Arc::new(rows);
                 }
+                let bt_overrides = Arc::new(bt_ext::collect_overrides(
+                    &base,
+                    &mut airpods_monitor,
+                    &mut gatt_cache,
+                    &batch,
+                ));
+                let usb_snapshot = Arc::new(usb_cache.snapshot());
                 if batch.stopped()
                     || send
                         .send(Readings {
                             base: base.clone(),
                             bluetooth: bluetooth.clone(),
-                            wireless,
+                            bt_overrides,
+                            usb_snapshot,
                         })
                         .is_err()
                 {
@@ -394,14 +418,12 @@ impl Reader {
                 .recv_timeout(BUDGET + CLOSE_TIMEOUT)
                 .map_err(|_| timeout())?;
         }
-        let mut rows = apply(
+        let rows = apply(
             base.unwrap_or_else(|| self.last.base.clone()),
             &self.last.bluetooth,
         );
-        if !self.last.wireless.is_empty() {
-            Arc::make_mut(&mut rows).extend_from_slice(&self.last.wireless);
-        }
-        Ok(rows)
+        let rows = self.last.bt_overrides.apply(rows);
+        Ok(self.last.usb_snapshot.apply(rows))
     }
 }
 
@@ -513,34 +535,25 @@ mod tests {
 
     #[test]
     fn merge_updates_only_matched_batteries() {
+        let mut mouse = Device::new(
+            "Bluetooth#Bluetoothbc:cd:99:f8:55:88-c0:da:5e:93:7d:1d".into(),
+            "Mouse".into(),
+            Kind::Bluetooth,
+            true,
+            true,
+        );
+        mouse.macs = vec!["C0DA5E937D1D".into()];
+        mouse.battery = Some(30);
         let base = Arc::new(vec![
-            Device {
-                id: "62B67117-2629-51E2-AB74-68BA54D06000".into(),
-                name: "Headphones".into(),
-                kind: Kind::Headphones,
-                connected: true,
-                bluetooth: true,
-                macs: vec![],
-                battery: None,
-            },
-            Device {
-                id: "Bluetooth#Bluetoothbc:cd:99:f8:55:88-c0:da:5e:93:7d:1d".into(),
-                name: "Mouse".into(),
-                kind: Kind::Bluetooth,
-                connected: true,
-                bluetooth: true,
-                macs: vec!["C0DA5E937D1D".into()],
-                battery: Some(30),
-            },
-            Device {
-                id: "other".into(),
-                name: "Speaker".into(),
-                kind: Kind::Speaker,
-                connected: true,
-                bluetooth: false,
-                macs: vec![],
-                battery: None,
-            },
+            Device::new(
+                "62B67117-2629-51E2-AB74-68BA54D06000".into(),
+                "Headphones".into(),
+                Kind::Headphones,
+                true,
+                true,
+            ),
+            mouse,
+            Device::new("other".into(), "Speaker".into(), Kind::Speaker, true, false),
         ]);
         let mut batteries = Batteries::default();
         batteries.insert(

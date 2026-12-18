@@ -52,8 +52,10 @@ fn vm(files: &Files) -> mlua::Result<Lua> {
 
 const CHECK_ROWS: &str = r#"
     local kinds = {
-        headphones=true, speaker=true, microphone=true, phone=true, camera=true, bluetooth=true, mouse=true, keyboard=true, wireless=true
+        headphones=true, speaker=true, microphone=true, phone=true, camera=true,
+        bluetooth=true, mouse=true, keyboard=true, gamepad=true, wireless=true
     }
+    local part_names = { left=true, right=true, case=true }
     function check_rows(rows, changes)
         assert(type(rows) == "table", "expected a device array")
         local count = 0
@@ -70,6 +72,21 @@ const CHECK_ROWS: &str = r#"
             local battery = row.battery
             assert(battery == nil or (type(battery) == "number" and battery % 1 == 0
                 and battery >= 0 and battery <= 100), "device.battery")
+            assert(row.charging == nil or type(row.charging) == "boolean", "device.charging")
+            assert(row.approximate == nil or row.approximate == true, "device.approximate")
+            if row.parts ~= nil then
+                assert(type(row.parts) == "table", "device.parts")
+                local part_count = 0
+                for k, v in pairs(row.parts) do
+                    assert(part_names[k], "unexpected part key: " .. tostring(k))
+                    assert(type(v) == "table", "part table: " .. tostring(k))
+                    assert(type(v.battery) == "number" and v.battery % 1 == 0
+                        and v.battery >= 0 and v.battery <= 100, "part.battery")
+                    assert(v.charging == nil or type(v.charging) == "boolean", "part.charging")
+                    part_count = part_count + 1
+                end
+                assert(part_count > 0, "empty device.parts table")
+            end
             if changes then
                 assert(row.action == (row.connected and "connected" or "disconnected"), "poll action")
             else

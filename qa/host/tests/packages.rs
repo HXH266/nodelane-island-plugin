@@ -139,6 +139,12 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
                         assert!(dest.join("island").join(dll).is_file(), "媒体包缺少 {dll}");
                     }
                 }
+                if r.id == "devices" {
+                    assert!(
+                        dest.join("island/devices.dll").is_file(),
+                        "设备包缺少 devices.dll"
+                    );
+                }
                 if r.id == "wechat" {
                     assert!(
                         dest.join("island/wechat.dll").is_file(),

@@ -19,14 +19,17 @@ island.on("unload", function() watch:cancel() end)
 
 `list(true)` 开启后台采集，立即返回当前快照（首次可能为空）。先监听 `island.devices.battery`，收到事件后调用 `list()` 读取缓存，不需要调用 `poll()`。短时间内的刷新请求会合并；`watch()` 失败或尚无快照时，后台也会补查设备列表。「显示与设备」插件在启动、连接状态变化和每 30 秒请求一次。未开启后台采集的宿主调用者仍可用 `list()` 同步枚举。独立 LuaJIT 没有宿主事件队列，`list()` 会限时等待采集结果。
 
-`battery` 为 0–100 的整数，未知时为 `nil`。蓝牙电量来自 Windows PnP 节点属性 `{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2`，优先按 `System.Devices.Aep.ContainerId` 等容器 ID 匹配，其次按蓝牙地址匹配，同设备多节点取最低值，缺失时回退到 AEP 属性。无线 HID 设备（`bluetooth = false`）按以下协议查询：
-- 标准 HID 电池用途页（`0x06/0x20`、`0x0D/0x3B`、`0x85/0x64/0x65/0x66`）：读取特征/输入报告并用逻辑范围换算百分比；蓝牙和电源设备集合跳过。
-- Compx 17 字节帧（`0xFF02/0x0002`，已知型号表含 ATK、VXE、VGN、Pulsar 等品牌）：写入 `08 04` 查询帧，校验和总和为 `0x55`，700 ms 内读取回复。
-- ATK/VXE/VGN BitMouse（`0x373B` 白名单型号，`0xFF05/1`，64 字节报告，命令 `0x07`，依次尝试目标 1/0）。
-- ATK A9 Ultra Compx（`0x373B:1119/111A`、`0xFF04/1`），17 字节特征报告请求、输入报告回复。
-- VGN（`0x320F:5088`）与 ATK 键盘（`0x373B`）的 `0xFF1C/0x92` 集合（64 字节帧 `04 00 00 1A 06`，命令 `0x1A`，最多等待 2.5 秒）。
+`battery` 为 0–100 的整数，未知时为 `nil`；已知充电状态时附带布尔字段 `charging`，由档位或电压曲线估算时附带 `approximate = true`，分体耳机（如 AirPods、ROG Cetra、Sony PULSE Explore）附带 `parts = { left?, right?, case? }`（每项含 `battery` 与可选 `charging`）。设备 `kind` 含 `headphones`、`speaker`、`microphone`、`phone`、`camera`、`bluetooth`、`mouse`、`keyboard`、`gamepad`、`wireless`。
 
-仅在 VID/PID、用途页、用途、报告长度和报告 ID 匹配时发送厂商电量查询帧，未知集合不写入。每轮共用 6 秒采集预算；休眠无回复时保留上次读数，至少 5 秒后才重试。枚举失败保留快照，确认拔出后移除设备。
+连接发现与电量采集覆盖蓝牙、音频端点、Xbox 无线适配器与 338+ 款已核实 2.4G USB 接收器：
+- **蓝牙与分体耳机**：优先合并 Windows PnP 节点属性 `{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2` 与 AEP 属性；支持 BLE GATT 电池服务（BAS 1.1 `0x180F`：`0x2A19` 电量与 `0x2BED` 充电状态）以及已配对 AirPods 的 Apple `0x004C` 连续互通被动广播（左耳、右耳、充电盒独立电量与充电标记）。
+- **Xbox 无线适配器**：识别 `045E:02E6/02FE` 并通过 `Windows.Gaming.Input` / `XInput` 映射实际在线的无线手柄及分段近似电量。
+- **2.4G 物理接收器热插拔与多协议引擎**：按 `cfgmgr32` 根 `USB\VID_XXXX&PID_XXXX\<实例>` 归并复合 HID 集合，并监听 `GUID_DEVINTERFACE_USB_DEVICE` 热插拔事件，同口重插按 `DEVPKEY_Device_LastArrivalDate` 立即刷新。内置纯 Rust 厂商协议覆盖：
+  - 四大多槽位无线总线：罗技 HID++ 2.0 / 1.0（Unifying、Bolt、Lightspeed、Centurion、G435/G325、Astro，多设备展开为 `usb:...#<slot>`）、雷蛇 OpenRazer 90 字节特征报告与全系无线耳机、华硕 ROG（G-Helper `12 07`、ROG Omni 多槽位键鼠、SpeedNova 耳机、Raikiri 手柄）、海盗船 Slipstream Bragi 多子设备与全系无线耳机。
+  - 耳机与键鼠手柄协议簇：HyperX 与赛睿全系无线耳机/外设、CompX 17/20 字节帧、ATK / VGN / VXE（含 BitMouse、NearLink、Evision 与 Bytech 键盘）、迈从 MCHOSE 与雷柏 Rapoo（含只读被动输入报告机型）、以及达尔优、狼蛛、黑爵、前行者、漫步者/HECATE、飞智、盖世小鸡、八位堂、雷神、机械师、小米、努比亚/NuPhy、水月雨、怒喵、外星人、卓威、Pulsar、Lamzu、WLmouse、Finalmouse、Keychron、JBL、Jabra、Audeze、索尼 INZONE H5/H9 II/PULSE Explore、乌龟海岸、Steam 手柄接收器等厂商协议，未命中时回退至标准 HID 电池用途页（`0x06/0x20`、`0x0D/0x3B`、`0x85/0x64..0x66`）。
+  - 非 HID 专用传输：索尼 INZONE H9（`054C:0E53` 父接收器限定 USB CDC 串口）与大疆 DJI Mic / Mic Mini / Mic Mini 2（`2CA3:4011` `MI_06` WinUSB 只读 DUML 流，支持 TX1/TX2 双发射器）。
+
+仅在 VID/PID、接口号、用途页、用途、预解析报告描述符（`HidP_InitializeReportForID`）及产品串匹配时发送厂商查询帧，被动上报机型只读打开，键盘配置帧在检测到按键按下时跳过以避免吞键。每轮共用 6 秒可取消采集预算；休眠无回复时保留上次读数直至物理拔出，至少 5 秒后才重试。
 
 **`island.power`**：随包文件 `island/power.dll`。收到事件后调用 `status()` 读取电池是否存在、供电、充电与节电状态。系统报告电量时提供 `percent`（0–100），能估算剩余放电时间时提供 `remaining_seconds`（正整数秒）。失败返回 `nil, err`。
 

@@ -190,13 +190,28 @@ impl Lua {
         }
     }
 
+    fn push_part(self, key: &CStr, part: Option<crate::model::PartBattery>) {
+        let Some(part) = part else { return };
+        // SAFETY: Caller has the `parts` table on top of the stack.
+        unsafe {
+            lua_createtable(self, 0, if part.charging.is_some() { 2 } else { 1 });
+            lua_pushinteger(self, part.battery.into());
+            self.set(c"battery");
+            if let Some(charging) = part.charging {
+                lua_pushboolean(self, charging.into());
+                self.set(c"charging");
+            }
+        }
+        self.set(key);
+    }
+
     fn devices(self, devices: &[Device], events: bool) -> c_int {
         // SAFETY: Lua copies every field into fresh tables. Only one element at a time
         // occupies stack slots; each rawseti consumes it into the 1-based array.
         unsafe {
             lua_createtable(self, devices.len() as c_int, 0);
             for (i, d) in devices.iter().enumerate() {
-                lua_createtable(self, 0, if events { 7 } else { 6 });
+                lua_createtable(self, 0, if events { 10 } else { 9 });
                 self.push(d.id.as_bytes());
                 self.set(c"id");
                 self.push(d.name.as_bytes());
@@ -210,6 +225,21 @@ impl Lua {
                 if let Some(battery) = d.battery {
                     lua_pushinteger(self, battery.into());
                     self.set(c"battery");
+                }
+                if let Some(charging) = d.charging {
+                    lua_pushboolean(self, charging.into());
+                    self.set(c"charging");
+                }
+                if d.approximate {
+                    lua_pushboolean(self, 1);
+                    self.set(c"approximate");
+                }
+                if let Some(parts) = d.parts.filter(|p| !p.is_empty()) {
+                    lua_createtable(self, 0, 3);
+                    self.push_part(c"left", parts.left);
+                    self.push_part(c"right", parts.right);
+                    self.push_part(c"case", parts.case);
+                    self.set(c"parts");
                 }
                 if events {
                     self.push(if d.connected {

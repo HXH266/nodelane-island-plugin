@@ -8,7 +8,7 @@ use windows::{
     Devices::Enumeration::{DeviceInformation, DeviceInformationUpdate, DeviceWatcher},
     Win32::{
         Foundation::E_POINTER,
-        System::{Com::CoDisconnectObject, Threading::INFINITE},
+        System::{Com::CoDisconnectObject, Threading::ResetEvent},
     },
     core::{Error, IInspectable, IUnknown, Interface, Result},
 };
@@ -18,6 +18,7 @@ use crate::{
     apartment::{Event, Mta, Worker, dispatch_until, handler},
     discovery::{self, CLOSE_TIMEOUT},
     model::{Device, Endpoint, Inventory, Source},
+    usb::topology::{UsbNotification, snapshot_usb_endpoints},
 };
 
 pub(crate) type Queue = Arc<Mutex<VecDeque<Device>>>;
@@ -67,6 +68,53 @@ impl Feed {
             }
         }
     }
+    fn sync_usb(shared: &Mutex<Self>, baseline: bool) {
+        let Some(endpoints) = snapshot_usb_endpoints() else {
+            if baseline {
+                shared
+                    .lock()
+                    .expect("watch feed lock")
+                    .inventory
+                    .complete(Source::Usb);
+            }
+            return;
+        };
+        let mut pending = Vec::new();
+        let host = {
+            let mut feed = shared.lock().expect("watch feed lock");
+            let Feed {
+                inventory,
+                names,
+                queue,
+                host,
+            } = &mut *feed;
+            if !baseline && names.is_empty() {
+                return;
+            }
+            inventory.sync_source(Source::Usb, endpoints, |event| {
+                let mut queue = queue.lock().expect("event queue lock");
+                if queue.len() == CAPACITY {
+                    queue.pop_front();
+                }
+                queue.push_back(event);
+                pending.extend(names.keys().cloned());
+            });
+            if baseline {
+                inventory.complete(Source::Usb);
+            }
+            *host
+        };
+        for name in pending {
+            if shared
+                .lock()
+                .expect("watch feed lock")
+                .names
+                .contains_key(&name)
+            {
+                host.post(&name);
+            }
+        }
+    }
 }
 
 pub(crate) struct Watch {
@@ -89,20 +137,54 @@ impl Watch {
         let (tx, rx) = mpsc::sync_channel(1);
         let worker = Worker::spawn(mta, move |initialized| {
             let mut watchers = Vec::new();
+            let mut usb_wake = None;
+            let mut usb_notify = None;
             let result = initialized.and_then(|()| {
-                for source in Source::ALL {
+                for source in Source::WINRT {
                     let registration = Registration::new(source, callbacks.clone())?;
                     let started = registration.watcher.Start();
                     watchers.push(registration);
                     started?;
                 }
+                let wake = Event::new()?;
+                usb_notify = UsbNotification::register(wake.clone());
+                usb_wake = Some(wake);
+                Feed::sync_usb(&callbacks, true);
                 Ok(())
             });
             let started = result.is_ok();
             let _ = tx.send(result);
-            if started {
-                let _ = dispatch_until(&[exit.handle()], INFINITE);
+            if started && let Some(wake) = &usb_wake {
+                let poll_ms = if usb_notify.is_some() { 2000 } else { 1000 };
+                loop {
+                    match dispatch_until(&[exit.handle(), wake.handle()], poll_ms) {
+                        Ok(0) => break,
+                        Ok(1) => {
+                            // SAFETY: `wake` is a live manual-reset event owned by this worker.
+                            let _ = unsafe { ResetEvent(wake.handle()) };
+                            Feed::sync_usb(&callbacks, false);
+                        }
+                        _ => {
+                            if unsafe {
+                                windows::Win32::System::Threading::WaitForSingleObject(
+                                    exit.handle(),
+                                    0,
+                                )
+                            } == windows::Win32::Foundation::WAIT_OBJECT_0
+                            {
+                                break;
+                            }
+                            Feed::sync_usb(&callbacks, false);
+                        }
+                    }
+                }
             }
+            drop(usb_notify);
+            callbacks
+                .lock()
+                .expect("watch feed lock")
+                .inventory
+                .stopped(Source::Usb);
             // Stop all sources first so their in-flight deliveries drain concurrently.
             let deadline = Instant::now() + CLOSE_TIMEOUT / 2;
             let stopping: Vec<_> = watchers
