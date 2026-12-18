@@ -133,6 +133,22 @@ fn circle_rect(view: &Layout, key: &str) -> Rect {
     button.rect
 }
 
+fn text_rect(view: &Layout, label: &str) -> Rect {
+    view.primitives
+        .iter()
+        .find(|p| matches!(&p.paint, Paint::Text(t) if &*t.text.content == label))
+        .unwrap_or_else(|| panic!("缺少文本：{label}"))
+        .rect
+}
+
+fn logo_rect(view: &Layout) -> Rect {
+    view.primitives
+        .iter()
+        .find(|p| matches!(p.paint, Paint::Image(..)))
+        .expect("缺少邮箱图标")
+        .rect
+}
+
 const CONNECT_MOCK: &str = r#"
 local native, ready = require "island.mail"
 local on = island.on
@@ -162,7 +178,7 @@ fn blank_install_previews_and_custom_account_store_only_a_slot() {
     let f = Fixture::new();
     let dir = f.dir.join("plugins/mail");
     fs::create_dir(&dir).unwrap();
-    let bytes = fs::read("../../plugins/packages/mail-0.1.13.island").unwrap();
+    let bytes = fs::read("../../plugins/packages/mail-0.1.14.island").unwrap();
     let verified = package::verify_package(&bytes).unwrap();
     package::extract(&bytes, &verified, &dir).unwrap();
     let source = fs::read_to_string(dir.join("init.lua")).unwrap();
@@ -389,27 +405,28 @@ fn reading_during_refresh_survives_collapse_and_reopen_or_reports_denial() {
     let header = inbox_view(activity(&step(&host, "refreshing")), qq, false);
     assert!(has_code(&header));
     assert!(has(&header, "demo@example.org") && has(&header, "alias@qq.com"));
-    button(&header, "reply:a:7:10");
-    button(&header, "forward:a:7:10");
+    let forward = button(&header, "forward:a:7:10").rect;
+    let delete = circle_rect(&header, "delete:a:7:10");
     let body = header
         .primitives
         .iter()
         .find(|p| matches!(&p.paint, Paint::ScrollText(t) if &*t.content == "验证码 012345"))
         .unwrap();
-    let back = circle_rect(&header, "back");
+    let back = button(&header, "back").rect;
     assert_eq!(back.x, body.rect.x);
-    let text = |label: &str| {
-        header
-            .primitives
-            .iter()
-            .find(|p| matches!(&p.paint, Paint::Text(t) if &*t.text.content == label))
-            .unwrap()
-            .rect
-    };
-    let title = text("登录");
-    assert_eq!(back.y, title.y);
-    assert_eq!(title.x, text("发件人").x);
-    assert_eq!(title.x, text("收件人").x);
+    assert_eq!(delete.y, back.y);
+    assert_eq!(delete.right(), body.rect.right());
+    assert!(delete.x > forward.right() && delete.y < forward.y);
+    let title = text_rect(&header, "登录");
+    let logo = logo_rect(&header);
+    assert!(back.right() < title.x && back.bottom() < logo.y && logo.right() <= back.right());
+    for (label, value) in [("发件人", "demo@example.org"), ("收件人", "alias@qq.com")] {
+        let name = text_rect(&header, label);
+        let address = text_rect(&header, value);
+        assert_eq!(name.x, body.rect.x);
+        assert_eq!(address.x, title.x);
+        assert_eq!(name.center().1, address.center().1);
+    }
 
     // 收起后收到的旧快照不能恢复红点，服务器明确拒绝写入才恢复。
     assert!(host.send("mail", PluginEvent::Presentation("inbox".into(), None)));
@@ -704,8 +721,16 @@ accounts = [
     let batch = step(&host, "ready");
     let mut list = inbox_view(activity(&batch), None, false);
     assert!(!has(&list, "封未读"));
-    for key in ["next", "refresh", "settings"] {
-        circle_rect(&list, key);
+    let toolbar = ["next", "compose", "refresh", "settings"].map(|key| circle_rect(&list, key));
+    assert_eq!(
+        toolbar[3].right(),
+        circle_rect(&list, "delete:1:1:1").right()
+    );
+    let gap = toolbar[3].x - toolbar[2].right();
+    assert!(gap > 0.);
+    for pair in toolbar.windows(2) {
+        assert_eq!(pair[1].x - pair[0].right(), gap);
+        assert_eq!(pair[0].y, pair[1].y);
     }
     let netease = Some(logo_hash("netease"));
     // 自定义账号和最后切回的合并收件箱共用透明信封。
@@ -1008,10 +1033,25 @@ fn editor_field(snapshot: &ActivitySnapshot) -> String {
         .iter()
         .find(|p| matches!(&p.paint, Paint::ScrollText(run) if run.editor.is_some()))
         .unwrap_or_else(|| panic!("缺少文本编辑框：{snapshot:?}"));
-    match &primitive.id {
-        NodeId::Stable(Identity::Key(key)) => key.0.as_ref().rsplit(':').next().unwrap().to_owned(),
+    let field = match &primitive.id {
+        NodeId::Stable(Identity::Key(key)) => key.0.as_ref().rsplit(':').next().unwrap(),
         _ => panic!("编辑框缺少 Key：{snapshot:?}"),
+    };
+    // 正文模式让出整行给主题；单行模式只高亮当前字段，并提供返回正文的入口。
+    let mut selected = view
+        .buttons()
+        .filter(|p| matches!(&p.paint, Paint::Button(b) if b.selected));
+    if field == "body" {
+        assert!(!has(&view, "回到正文") && !has(&view, "写正文"));
+    } else {
+        assert_eq!(
+            selected.next(),
+            Some(button(&view, &format!("draft-field-{field}")))
+        );
+        button(&view, "draft-field-body");
     }
+    assert!(selected.next().is_none());
+    field.to_owned()
 }
 
 fn select_draft_field(
@@ -1090,53 +1130,62 @@ fn island_detail_opens_reply_and_forward_composers() {
     click(&host, &header, "reply:a:7:10");
     let reply = activity(&step(&host, "receipt")).clone();
     let reply_view = expanded(&reply.views);
-    // 回复头部字段单独显示，编辑区只放正文，开头留空供输入、原邮件在下方引用。
+    // 回复已填好收件人和主题，直接编辑空白正文。
     assert!(has(&reply_view, "回复邮件"), "{reply:?}");
-    assert!(has(&reply_view, "收件人") && has(&reply_view, "reply@example.org"));
-    assert!(has(&reply_view, "主题") && has(&reply_view, "回复: 登录"));
-    assert!(has(&reply_view, "抄送") && has(&reply_view, "密送") && has(&reply_view, "正文"));
-    for key in [
-        "draft-field-to",
-        "draft-field-cc",
-        "draft-field-bcc",
-        "draft-field-subject",
-        "draft-field-body",
-    ] {
-        button(&reply_view, key);
-    }
-    let to_rect = button(&reply_view, "draft-field-to").rect;
-    let subject_rect = button(&reply_view, "draft-field-subject").rect;
-    let bcc_rect = button(&reply_view, "draft-field-bcc").rect;
-    let body_link = button(&reply_view, "draft-field-body").rect;
-    let send_rect = button(&reply_view, "draft-send").rect;
+    assert!(has(&reply_view, "编辑正文") && has(&reply_view, "Ctrl+Enter 发送"));
+    assert!(has(&reply_view, "抄送") && has(&reply_view, "密送"));
+    let close = button(&reply_view, "draft-close").rect;
+    let send = button(&reply_view, "draft-send").rect;
     let editor_rect = reply_view
         .primitives
         .iter()
         .find(|p| matches!(&p.paint, Paint::ScrollText(run) if run.editor.is_some()))
         .unwrap()
         .rect;
-    let kind_rect = reply_view
-        .primitives
-        .iter()
-        .find_map(|p| match &p.paint {
-            Paint::Text(t) if &*t.text.content == "回复邮件" => Some(p.rect),
-            _ => None,
-        })
-        .unwrap();
-    // 字段行与编辑区左缘对齐，两行和状态提示都留在顶栏内，不压住正文编辑框。
-    assert_eq!((to_rect.x, editor_rect.x, kind_rect.x), (100., 100., 100.));
-    assert_eq!((to_rect.height, subject_rect.height), (22., 22.));
-    assert!(to_rect.bottom() <= subject_rect.y && subject_rect.bottom() <= kind_rect.y);
-    assert!(kind_rect.bottom() <= editor_rect.y);
-    assert!(bcc_rect.right() <= send_rect.x && body_link.right() <= send_rect.x);
-    assert_eq!((editor_rect.width, editor_rect.height), (356., 140.));
+    // 标题、字段名和正文从同一左沿开始；图标跟随发件地址，关闭与发送分开靠右。
+    let logo = logo_rect(&reply_view);
+    let sender = text_rect(&reply_view, "test@qq.com");
+    assert!(logo.right() < sender.x && logo.center().1 == sender.center().1);
+    assert_eq!(text_rect(&reply_view, "回复邮件").x, editor_rect.x);
+    for (label, value) in [("收件人", "reply@example.org"), ("主题", "回复: 登录")] {
+        let name = text_rect(&reply_view, label);
+        let content = text_rect(&reply_view, value);
+        assert_eq!(name.x, editor_rect.x);
+        assert_eq!(content.x, logo.x);
+        assert_eq!(name.center().1, content.center().1);
+        assert!(logo.bottom() <= content.y && content.bottom() <= editor_rect.y);
+    }
+    assert_eq!(close.right(), editor_rect.right());
+    assert_eq!(send.right(), editor_rect.right());
+    assert!(close.bottom() < send.y && send.bottom() < editor_rect.y);
+    assert!(button(&reply_view, "draft-field-bcc").rect.right() < send.x);
+    assert_eq!(
+        (editor_rect.x, editor_rect.width, editor_rect.height),
+        (24., 432., 140.)
+    );
     assert_eq!(editor_field(&reply), "body");
     let reply_text = editor_text(&reply);
     assert_eq!(reply_text, "", "回复正文默认应为空白，不显示原文引用");
     assert!(editor_options(&reply).selection.is_none());
+    assert!(!editor_options(&reply).listens(EditorEvent::Cancel));
+
+    // 从左栏进入主题，Esc 用宿主回传的入场文本撤销，不丢失已经输入的正文。
+    edit_island_editor(&mut host, &reply, "未写完的回复", EditorEvent::Change);
+    click(&host, &reply_view, "draft-label-subject");
+    let subject = activity(&step(&host, "receipt")).clone();
+    assert_eq!(editor_field(&subject), "subject");
+    assert!(editor_options(&subject).listens(EditorEvent::Cancel));
+    edit_island_editor(&mut host, &subject, "误改的主题", EditorEvent::Change);
+    let changed = activity(&step(&host, "receipt")).clone();
+    assert!(has(&expanded(&changed.views), "误改的主题"));
+    edit_island_editor(&mut host, &changed, "回复: 登录", EditorEvent::Cancel);
+    let reverted = activity(&step(&host, "receipt")).clone();
+    assert_eq!(editor_text(&reverted), "回复: 登录");
+    let resumed = select_draft_field(&mut host, &reverted, "body");
+    assert_eq!(editor_text(&resumed), "未写完的回复");
 
     // 清空收件人后发送保留草稿并提示，切回收件人字段继续编辑。
-    let to_empty = set_draft_field(&mut host, &reply, "to", "", EditorEvent::Commit);
+    let to_empty = set_draft_field(&mut host, &resumed, "to", "", EditorEvent::Commit);
     assert_eq!(editor_field(&to_empty), "to");
     assert_eq!(editor_text(&to_empty), "");
     click(&host, &expanded(&to_empty.views), "draft-send");
@@ -1154,15 +1203,24 @@ fn island_detail_opens_reply_and_forward_composers() {
     let fixed_view = expanded(&fixed.views);
     assert!(!has(&fixed_view, "请填写收件人"));
     assert!(has(&fixed_view, "reply@example.org"));
+    assert!(has(&fixed_view, "Enter → 正文"));
+    edit_island_editor(&mut host, &fixed, "reply@example.org", EditorEvent::Submit);
+    let resumed = activity(&step(&host, "receipt")).clone();
+    assert_eq!(editor_field(&resumed), "body");
+    assert_eq!(editor_text(&resumed), "未写完的回复");
 
     // 抄送、密送、主题和正文分别在对应字段提交后再发送。
-    let edited = prepare_reply(&mut host, &fixed, EditorEvent::Commit);
+    let edited = prepare_reply(&mut host, &resumed, EditorEvent::Commit);
     assert!(has(&expanded(&edited.views), "回复: 登录（答复）"));
     click(&host, &expanded(&edited.views), "draft-send");
     let sending = activity(&step(&host, "receipt")).clone();
     let sending_view = expanded(&sending.views);
     assert!(sending_button(&sending_view).loading);
     assert!(sending_button(&sending_view).disabled);
+    assert!(
+        sending_view.buttons().next().is_none(),
+        "发送中不能关闭或切换字段"
+    );
     assert!(editor_options(&sending).readonly);
     let reply_done = step(&host, "mail-send");
     assert!(feedback_title(&reply_done, "邮件已发送"));
@@ -1177,7 +1235,10 @@ fn island_detail_opens_reply_and_forward_composers() {
     assert!(has(&forward_view, "转发邮件"), "{forward:?}");
     assert!(has(&forward_view, "收件人") && has(&forward_view, "未填写"));
     assert!(has(&forward_view, "Fwd: 登录"));
-    let forward_text = editor_text(&forward);
+    assert_eq!(editor_field(&forward), "to");
+    assert_eq!(editor_text(&forward), "");
+    let forward_body = select_draft_field(&mut host, &forward, "body");
+    let forward_text = editor_text(&forward_body);
     assert!(
         forward_text.starts_with(
             "\n\n---------- 转发邮件 ----------\n发件人: 示例 <demo@example.org>\n时间: "
@@ -1188,7 +1249,7 @@ fn island_detail_opens_reply_and_forward_composers() {
         forward_text.ends_with("\n主题: 登录\n收件人: alias@qq.com\n\n验证码 012345"),
         "{forward_text}"
     );
-    click(&host, &forward_view, "draft-send");
+    click(&host, &expanded(&forward_body.views), "draft-send");
     let rejected = activity(&step(&host, "receipt")).clone();
     assert!(has(&expanded(&rejected.views), "请填写收件人"));
     assert!(has(&expanded(&rejected.views), "转发邮件"));
@@ -1385,13 +1446,18 @@ fn island_new_mail_sends_from_the_activity() {
     let initial = step(&host, "10 7");
     let home = inbox_view(activity(&initial), qq, true);
     step(&host, "tick");
+    assert_eq!(
+        circle_rect(&home, "settings").right(),
+        circle_rect(&home, "delete:a:7:10").right()
+    );
     circle_rect(&home, "compose");
     click(&host, &home, "compose");
     let opened = activity(&step(&host, "receipt")).clone();
     let opened_view = expanded(&opened.views);
     assert!(has(&opened_view, "写邮件"));
     assert!(has(&opened_view, "收件人") && has(&opened_view, "未填写"));
-    assert_eq!(editor_field(&opened), "body");
+    assert_eq!(editor_field(&opened), "to");
+    assert!(editor_options(&opened).submit_on_enter && has(&opened_view, "Enter → 主题"));
     assert_eq!(editor_text(&opened), "");
     assert!(editor_options(&opened).selection.is_none());
 
@@ -1409,23 +1475,22 @@ fn island_new_mail_sends_from_the_activity() {
     click(&host, &expanded(&activity(&closed).views), "compose");
     let reopened = activity(&step(&host, "receipt")).clone();
 
-    let to = set_draft_field(
-        &mut host,
-        &reopened,
-        "to",
-        "you@example.org",
-        EditorEvent::Commit,
-    );
-    let cc = set_draft_field(
-        &mut host,
-        &to,
-        "cc",
-        "copy@example.org",
-        EditorEvent::Commit,
-    );
-    let subject = set_draft_field(&mut host, &cc, "subject", "测试主题", EditorEvent::Commit);
-    let body = set_draft_field(&mut host, &subject, "body", "正文", EditorEvent::Commit);
-    click(&host, &expanded(&body.views), "draft-send");
+    // 新信按 Enter 从地址进入主题、再进入正文；只有在正文确认才发送。
+    edit_island_editor(&mut host, &reopened, "you@example.org", EditorEvent::Change);
+    let typed = activity(&step(&host, "receipt")).clone();
+    assert!(has(&expanded(&typed.views), "you@example.org"));
+    edit_island_editor(&mut host, &typed, "you@example.org", EditorEvent::Submit);
+    let subject = activity(&step(&host, "receipt")).clone();
+    assert_eq!(editor_field(&subject), "subject");
+    edit_island_editor(&mut host, &subject, "测试主题", EditorEvent::Submit);
+    let body = activity(&step(&host, "receipt")).clone();
+    assert_eq!(editor_field(&body), "body");
+    assert!(!editor_options(&body).submit_on_enter);
+    let cc = select_draft_field(&mut host, &body, "cc");
+    edit_island_editor(&mut host, &cc, "copy@example.org", EditorEvent::Submit);
+    let body = activity(&step(&host, "receipt")).clone();
+    assert_eq!(editor_field(&body), "body");
+    edit_island_editor(&mut host, &body, "正文", EditorEvent::Submit);
     let sending = step(&host, "receipt");
     let sending = activity(&sending).clone();
     assert!(sending_button(&expanded(&sending.views)).loading);

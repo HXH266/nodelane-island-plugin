@@ -3,7 +3,7 @@
 @id          mail
 @name        邮箱
 @description 合并多个 IMAP 邮箱并通过 SMTP 发信、回复与转发，阅读时同步已读，可只显示未读与验证码，点按即可复制
-@version     0.1.13
+@version     0.1.14
 @author      NodeLane
 @api         1
 @min_host    0.4.7
@@ -1040,14 +1040,14 @@ local function copy(row)
     island.alert { id = "copied", channel = "feedback", view = feedback(copied) }
 end
 
-local function code_button(row)
+local function code_button(row, height)
     if not row.code then return nil end
     -- 混合码可能含多个宽字母，给 8 位验证码、图标和内边距预留完整宽度。
     local wide = #row.code > 6 or row.code:find("%a")
     return ui.button(ui.hstack { spacing = 4, padding = { x = 6 },
         ui.text(row.code, { style = wide and "caption" or "label", color = mint, shrink = false }),
         ui.symbol(row.mark or "Copy", { size = 15, color = row.mark == "Warning" and color.warning or mint }),
-    }, function() copy(row) end, { key = "copy:" .. row.key, accent = mint, frame = { w = wide and 120 or nil, h = 36 }, shrink = false,
+    }, function() copy(row) end, { key = "copy:" .. row.key, accent = mint, frame = { w = wide and 120 or nil, h = height or 36 }, shrink = false,
         accessible_name = "复制验证码 " .. row.code })
 end
 
@@ -1128,131 +1128,136 @@ local function circle(key, symbol, label, click, loading)
         frame = { w = 36, h = 36 }, shrink = false, loading = loading })
 end
 
-local function address(label, value, name)
-    return ui.hstack { spacing = 6,
-        ui.text(label, { style = "caption", color = color.secondary, shrink = false }),
-        ui.text(value, { truncate = "middle", layout_priority = 1 }),
-        name and name ~= value and ui.text(name, { style = "caption", color = color.secondary }) or nil,
-    }
+-- XL 的正文从 y=100 开始；阅读和写信共用一条分隔线，正文占满可用宽度。
+local mail_divider = ui.canvas(480, 260, function(g)
+    g:rect(24, 92, 432, 1, { color = "#FFFFFF22" })
+end)
+
+-- 手动配置的地址可能包含硬换行，宿主只接受单行滚动。
+local function email_scroll(value)
+    if value:match("^[!-~]+$") then return { mode = "bounce", delay_ms = 900, end_delay_ms = 900 } end
 end
 
-local draft_placeholders = {
-    to = "收件人邮箱，多个用逗号或分号分隔", cc = "抄送邮箱", bcc = "密送邮箱",
-    subject = "主题", body = "正文",
-}
--- 低透明度浅底让字段更像邮箱表单的平面行，同时保留按钮反馈。
-local draft_field_surface = "#FFFFFF26"
+local draft_labels = { to = "收件人", cc = "抄送", bcc = "密送", subject = "主题", body = "正文" }
 
-local function select_draft_field(field)
-    local d = island_draft
-    if not d or d.sending or d.field == field then return end
-    d.field = field
-    publish()
+local function select_field(d, field)
+    return function()
+        if island_draft ~= d or d.sending or d.field == field then return end
+        d.field = field
+        publish()
+    end
 end
 
-local function draft_link(d, field, label)
-    local value = d[field] or ""
-    local active = d.field == field
-    return ui.button(ui.text(label, {
-        style = "caption", color = active and blue or (value ~= "" and color.primary or color.secondary),
-    }), function() select_draft_field(field) end, {
-        key = "draft-field-" .. field, accent = active and blue or draft_field_surface,
-        disabled = d.sending == true, frame = { w = 34, h = 22 }, shrink = false,
-        accessible_name = label .. (value ~= "" and ("：" .. value) or ""),
-    })
+-- XL 左栏固定宽 64 DIP。把字段名排到正文左沿，跨栏的标签和值共用一次切换动作。
+local function draft_row(d, field)
+    local active, label, value = d.field == field, draft_labels[field], d[field]
+    local activate = select_field(d, field)
+    local title = ui.button(ui.hstack { frame = { w = "fill" },
+        ui.text(label, { color = active and blue or color.secondary, frame = { w = "fill" } }),
+        ui.symbol("Edit", { size = 12, color = active and blue or color.tertiary }),
+    }, activate, { key = "draft-label-" .. field, accessible_name = "编辑" .. label, accent = "#FFFFFF00",
+        disabled = d.sending, frame = { w = "fill", h = 22 } })
+    local empty = value == ""
+    if empty then value = "未填写" end
+    local content = ui.button(ui.text(value, {
+        frame = { w = "fill" }, padding = { x = 9 }, truncate = "middle", transition = "none",
+        color = empty and color.secondary or color.primary,
+    }), activate, { key = "draft-field-" .. field, accessible_name = label .. "：" .. value,
+        disabled = d.sending, selected = active, accent = active and blue or "#FFFFFF38", frame = { w = "fill", h = 22 } })
+    return title, content
 end
 
-local function draft_field_button(d, field, label)
-    local value = d[field] or ""
-    local active = d.field == field
-    return ui.button(ui.hstack { spacing = 5, frame = { w = "fill" }, align = "center",
-        padding = { left = 8, right = 4 },
-        ui.text(label, { style = "caption", color = active and blue or color.secondary, shrink = false }),
-        ui.text(value ~= "" and value or "未填写", {
-            style = "label", color = value ~= "" and color.primary or (active and blue or color.secondary),
-            truncate = "middle", layout_priority = 1,
-        }),
-    }, function() select_draft_field(field) end, {
-        key = "draft-field-" .. field, accent = active and blue or draft_field_surface,
-        disabled = d.sending == true, frame = { w = "fill", h = 22 },
-        accessible_name = label .. "：" .. (value ~= "" and value or "未填写"),
-    })
+local function cc_button(d, field)
+    local active, label, value = d.field == field, draft_labels[field], d[field]
+    return ui.button(ui.hstack { spacing = 2,
+        ui.text(label, { style = "caption", color = active and blue or color.secondary }),
+        value ~= "" and ui.symbol("Check", { size = 10, color = blue }) or nil,
+    }, select_field(d, field), { key = "draft-field-" .. field, selected = active, accent = active and blue or "#FFFFFF76",
+        disabled = d.sending, frame = { w = 42, h = 22 }, shrink = false,
+        accessible_name = label .. (value ~= "" and ("：" .. value) or "") })
 end
 
 local function draft_view(d)
     local a = compose_account(island.settings, d.account)
-    local provider = a and a.provider or nil
+    local provider = a and a.provider
+    local sender = a and a.email or "未选择发件邮箱"
     local icon = logo(provider, 22, nil, "mail")
     local kind = d.kind == "reply" and "回复邮件" or d.kind == "forward" and "转发邮件" or "写邮件"
-    local field = d.field or "body"
+    local title = ui.text(kind, { key = "draft-title", style = "metric", frame = { h = 18 } })
+    local field = d.field
     local multiline = field == "body"
-    local status = d.error and (kind .. " · " .. d.error) or kind
-    local editor = ui.text_editor(d[field] or "", {
+    -- 地址确认后只补空主题；回复或转发已有主题时直接回到正文。
+    local next_field = field ~= "subject" and trim(d.subject) == "" and "subject" or "body"
+    local placeholder = multiline and (d.kind == "reply" and "点击这里写下回复…" or "点击这里输入正文…")
+        or field == "subject" and "点击输入邮件主题" or "点击输入" .. draft_labels[field] .. "邮箱，多个地址用逗号或分号分隔"
+    local function sync(text)
+        if island_draft ~= d or d.sending or (d[field] == text and not d.error) then return end
+        -- 同一 Key 刷新保留原生选区；正文不出现在头部，输入时无需逐字重排。
+        local redraw = not multiline or d.error
+        d[field], d.error = text, nil
+        if redraw then publish() end
+    end
+    local editor = ui.text_editor(d[field], {
         key = "mail-draft:" .. d.serial .. ":" .. field,
         multiline = multiline,
         max_length = multiline and 32767 or 4096,
         enter_behavior = multiline and "newline" or "submit",
         autofocus = true, readonly = d.sending == true,
-        placeholder = draft_placeholders[field] or "",
-        padding = { left = 76 },
-        on_change = function(text)
-            if island_draft ~= d then return end
-            if d[field] ~= text then
-                d[field] = text
-                if d.error then d.error = nil; publish() end
-            end
-        end,
-        on_commit = function(text)
-            if island_draft ~= d then return end
-            local changed = d[field] ~= text
-            d[field] = text
-            local had_error = d.error ~= nil
-            if had_error then d.error = nil end
-            if field ~= "body" and (changed or had_error) then publish() end
-            if field == "body" and had_error then publish() end
-        end,
+        placeholder = placeholder,
+        on_change = sync, on_commit = sync,
+        -- Esc 会回传进入编辑前的值。只允许撤销单行字段，正文失焦时仍保留输入。
+        on_cancel = not multiline and sync or nil,
         on_submit = function(text)
-            if island_draft ~= d then return end
+            if island_draft ~= d or d.sending then return end
             d[field] = text
-            if field == "body" then
+            if multiline then
                 draft_send()
             else
-                d.error = nil
-                d.field = field == "to" and "subject" or "body"
+                d.error, d.field = nil, next_field
                 publish()
             end
         end,
     })
-    local leading = ui.hstack { spacing = 6, align = "center",
-        circle("draft-close", "Dismiss", "取消写信", function() draft_close() end),
-        icon,
-    }
-    local center = ui.vstack { frame = { w = "fill" }, align = "start", spacing = 2,
-        ui.hstack { spacing = 4, frame = { w = "fill" },
-            draft_field_button(d, "to", "收件人"),
-            draft_link(d, "cc", "抄送"),
-            draft_link(d, "bcc", "密送"),
+    local to_label, to = draft_row(d, "to")
+    local subject_label, subject = draft_row(d, "subject")
+    -- 左、中两栏共享 18 + 22 + 22 的行高和两个 1 DIP 间距。
+    local leading = ui.vstack { align = "start", spacing = 1, frame = { w = "fill" }, title, to_label, subject_label }
+    local hint = multiline and "Ctrl+Enter 发送" or "Enter → " .. draft_labels[next_field]
+    local center = ui.vstack { frame = { w = "fill" }, spacing = 1,
+        ui.hstack { spacing = 10, padding = { left = 9 }, frame = { w = "fill", h = 18 },
+            ui.hstack { spacing = 5, frame = { w = "fill" },
+                logo(provider, 16, nil, "mail"),
+                ui.text(sender, { style = "caption", color = color.secondary, truncate = "middle", scroll = email_scroll(sender) }),
+            },
+            ui.text(d.error or (d.sending and "正在发送…" or "编辑" .. draft_labels[field]),
+                { style = "caption", color = d.error and color.warning or blue, frame = { max_w = 170 },
+                    shrink = false, scroll = { mode = "bounce" } }),
+            not d.error and not d.sending and ui.text(hint, { style = "caption", color = color.secondary, shrink = false }) or nil,
         },
+        ui.hstack { spacing = 4, frame = { w = "fill" }, to, cc_button(d, "cc"), cc_button(d, "bcc") },
         ui.hstack { spacing = 4, frame = { w = "fill" },
-            draft_field_button(d, "subject", "主题"),
-            draft_link(d, "body", "正文"),
+            subject,
+            not multiline and ui.button(ui.hstack { spacing = 4,
+                ui.symbol("ChevronDown", { size = 12, color = blue }),
+                ui.text(d.kind == "new" and d.body == "" and "写正文" or "回到正文", { style = "caption", color = blue }),
+            }, select_field(d, "body"), { key = "draft-field-body", disabled = d.sending,
+                frame = { w = 88, h = 22 }, shrink = false }) or nil,
         },
-        ui.text(status, { style = "caption", lines = 1,
-            color = d.error and color.warning or color.secondary }),
     }
-    local trailing = ui.button(
-        ui.text(d.sending and "发送中…" or "发送"),
-        function() draft_send() end,
-        { key = "draft-send", accent = blue, loading = d.sending == true,
-            disabled = d.sending == true, frame = { w = 68, h = 36 }, shrink = false })
+    local trailing = ui.vstack { align = "end", spacing = 10,
+        ui.button(ui.symbol("Dismiss", { size = 13 }), draft_close, { key = "draft-close", accessible_name = "取消写信",
+            disabled = d.sending, frame = { w = 24, h = 24 } }),
+        ui.button(ui.hstack { spacing = 5, ui.symbol("\u{E724}", { size = 15, color = blue }), ui.text("发送") },
+            draft_send, { key = "draft-send", accent = blue, loading = d.sending, accessible_name = "发送邮件",
+                disabled = d.sending, frame = { w = 64, h = 30 } }),
+    }
     return {
         active = true,
         minimal = icon,
-        compact = { leading = icon, trailing = ui.text(d.kind == "reply" and "回复" or d.kind == "forward" and "转发" or "写信") },
+        compact = { leading = icon, trailing = title },
         expanded = {
-            size = "xl",
-            leading = leading, center = center, trailing = trailing,
-            bottom = editor,
+            size = "xl", background = mail_divider,
+            leading = leading, center = center, trailing = trailing, bottom = editor,
         },
     }
 end
@@ -1263,27 +1268,31 @@ local function view(s)
     local expanded
     local row = s.current
     if row then
-        -- 宿主会分别垂直居中三栏；统一栏高后，返回按钮、图标和标题才能贴齐同一上沿。
-        local header = { h = 58 }
-        expanded = { size = "xl",
-            -- 左栏 64 DIP 容纳返回按钮和图标，按钮与正文齐左，标题与收发地址齐左。
-            leading = ui.hstack { frame = header, align = "start", spacing = 6,
-                circle("back", "ChevronLeft", "返回收件箱", function() current = nil; publish() end),
-                logo(row.account.provider, 22, nil, "mail"),
+        local from = row.address ~= "" and row.address or row.sender
+        expanded = { size = "xl", background = mail_divider,
+            leading = ui.vstack { align = "start", frame = { w = "fill" }, spacing = 2,
+                ui.button(ui.hstack { spacing = 4, ui.symbol("ChevronLeft", { size = 13 }), ui.text("返回") },
+                    function() current = nil; publish() end,
+                    { key = "back", accessible_name = "返回收件箱", frame = { w = "fill", h = 28 } }),
+                ui.text("发件人", { color = color.secondary }),
+                ui.hstack { frame = { w = "fill" }, ui.text("收件人", { color = color.secondary }),
+                    ui.spacer(), logo(row.account.provider, 16, nil, "mail") },
             },
-            -- 中栏承载标题、地址、验证码和删除按钮；右栏最多 88 DIP，放时间和两个文字按钮。
-            center = ui.hstack { frame = { w = "fill", h = 58 }, spacing = 6,
-                ui.vstack { frame = { w = "fill", h = 58 }, align = "start", spacing = 2,
-                    ui.text(row.subject, { style = "title" }),
-                    address("发件人", row.address ~= "" and row.address or row.sender, row.sender),
-                    address("收件人", row.recipient ~= "" and row.recipient or row.account.email),
+            center = ui.vstack { frame = { w = "fill" }, spacing = 2,
+                -- 验证码只与标题共用一行，长码也不挤占收发地址。
+                ui.hstack { frame = { w = "fill", h = 28 }, spacing = 8,
+                    ui.text(row.subject, { style = "title", frame = { w = "fill" }, scroll = { mode = "bounce" } }),
+                    code_button(row, 28),
+                    ui.text(stamp(row), { style = "caption", color = color.secondary, shrink = false }),
                 },
-                code_button(row),
-                delete_button(row),
-            },
-            trailing = ui.vstack { frame = header, align = "end", spacing = 2,
-                ui.text(stamp(row), { style = "caption", color = color.secondary, padding = { top = 4 } }),
-                ui.hstack { spacing = 2, align = "center",
+                ui.hstack { frame = { w = "fill" }, spacing = 4,
+                    ui.vstack { frame = { w = "fill" }, align = "start", spacing = 2,
+                        ui.hstack { spacing = 6,
+                            ui.text(from, { truncate = "middle", layout_priority = 1 }),
+                            row.sender ~= from and ui.text(row.sender, { style = "caption", color = color.secondary }) or nil,
+                        },
+                        ui.text(row.recipient ~= "" and row.recipient or row.account.email, { truncate = "middle" }),
+                    },
                     ui.button(ui.text("回复"), function() reply_draft(row) end,
                         { key = "reply:" .. row.key, accessible_name = "回复邮件",
                             frame = { w = 42, h = 30 }, shrink = false }),
@@ -1292,29 +1301,36 @@ local function view(s)
                             frame = { w = 42, h = 30 }, shrink = false }),
                 },
             },
+            trailing = ui.vstack { frame = { h = 64 }, delete_button(row), ui.spacer() },
             bottom = ui.scroll_text(row.body, { key = "body:" .. row.key }),
         }
     else
         local bottom = list(s)
-        local header = { frame = { w = "fill" }, spacing = 4, p.titles(s.title, s.status), ui.spacer() }
+        -- 设置占右栏，与列表的删除按钮对齐；其余按钮沿用宿主固定的 12 DIP 栏间距。
+        local header = { frame = { w = "fill" }, spacing = 12,
+            ui.vstack { frame = { w = "fill", min_w = 48 }, align = "start", spacing = 2,
+                ui.text(s.title, { key = "title", style = s.provider and "label" or "title",
+                    truncate = "middle", scroll = email_scroll(s.title) }),
+                ui.text(s.status, { key = "sub", style = "caption", color = color.secondary, scroll = { mode = "bounce" } }),
+            },
+        }
         if s.multiple then
-            -- 右栏最多 88 DIP，只容纳两个圆钮。切换和写信放在中栏末尾，长邮箱名优先截断。
             header[#header + 1] = circle("next", "ChevronRight", "切换邮箱", function()
                 scope = (scope + 1) % (#boxes + 1)
                 publish()
             end)
         end
-        if not s.empty then
-            header[#header + 1] = circle("compose", "Edit", "写邮件", function() start_new_mail() end)
+        local trailing
+        if s.empty then
+            trailing = ui.button(ui.text("添加邮箱"), island.open_settings,
+                { key = "settings", frame = { w = 88, h = 36 } })
+        else
+            header[#header + 1] = circle("compose", "Edit", "写邮件", start_new_mail)
+            header[#header + 1] = circle("refresh", "Refresh", "立即收信", function() refresh(true) end, s.loading)
+            trailing = circle("settings", "Settings", "邮箱设置", island.open_settings)
         end
-        local center = ui.hstack(header)
-        local actions = s.empty and ui.button(ui.text("添加邮箱"), island.open_settings,
-            { key = "settings", frame = { w = 88, h = 36 } }) or ui.hstack { spacing = 12,
-            circle("refresh", "Refresh", "立即收信", function() refresh(true) end, s.loading),
-            circle("settings", "Settings", "邮箱设置", island.open_settings),
-        }
         expanded = { size = bottom and "l" or "s", leading = logo(s.provider, 44, s.unread, "mail"),
-            center = center, trailing = actions, bottom = bottom }
+            center = ui.hstack(header), trailing = trailing, bottom = bottom }
     end
     return { active = s.unread, minimal = icon, compact = { leading = icon, vertical = icon }, expanded = expanded }
 end
@@ -1368,7 +1384,7 @@ start_island_draft = function(fields)
         in_reply_to = fields.in_reply_to or "", references = fields.references or "",
         to = fields.to or "", cc = fields.cc or "", bcc = fields.bcc or "",
         subject = fields.subject or "", body = fields.body or "",
-        field = "body", sending = false, error = nil,
+        field = trim(fields.to) == "" and "to" or "body", sending = false, error = nil,
     }
     publish()
 end
@@ -1591,7 +1607,7 @@ island.preview(function(r)
         account = row.account, time = row.time - 3600 }
     if r.channel == "inbox" then
         return { accent = blue, view = view { rows = { row, note }, title = "收件箱", status = "有未读邮件",
-            scope = 0, unread = true } }
+            scope = 0, unread = true, multiple = true } }
     elseif r.channel == "newmail" then return { accent = blue, view = banner(note) }
     elseif r.channel == "code" then return { accent = mint, view = banner(row) }
     elseif r.channel == "feedback" then return { accent = mint, view = feedback(true) } end
