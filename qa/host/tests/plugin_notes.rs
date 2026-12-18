@@ -1,9 +1,12 @@
-//! 用开发版宿主实际路由正文提交和控件操作，SQLite 仅写入隔离的本机目录。
+//! 用 0.4.7 宿主路由正文、分页与提醒，SQLite 仅写入隔离的本机目录。
 #[allow(dead_code)]
 #[path = "common/activity.rs"]
 mod activity;
 #[path = "common/appdata.rs"]
 mod appdata;
+#[allow(dead_code)]
+#[path = "common/inbox.rs"]
+mod inbox;
 #[path = "common/preview.rs"]
 mod preview;
 #[allow(dead_code)]
@@ -12,14 +15,16 @@ mod support;
 
 use activity::{button, change, click, expanded, present};
 use island_core::{
-    activity::{ActivityId, ActivitySnapshot, ExpandedSize, HostCommand, Presentation},
+    activity::{
+        ActivityId, ActivitySnapshot, AlertSnapshot, ExpandedSize, HostCommand, Presentation,
+    },
     arbiter::Owner,
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Slot, ViewPath},
     stage::{PageChange, StageEvent, TextEdit},
-    view::ViewKind,
+    view::{EditorEvent, ViewKind},
 };
 use island_script::{PluginHost, UnloadResult};
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, path::PathBuf, time::Duration};
 use support::Fixture;
 
 fn activity_id() -> ActivityId {
@@ -62,24 +67,45 @@ fn body(s: &ActivitySnapshot) -> &str {
     }
 }
 
-fn commit(host: &PluginHost, view: &Layout, text: &str) {
+fn edit(host: &PluginHost, view: &Layout, text: &str, kind: EditorEvent) {
     let editor = view
         .primitives
         .iter()
         .find(|p| p.path.slot == Slot::Bottom)
         .unwrap();
     assert!(matches!(&editor.paint, Paint::ScrollText(r) if r.editor.is_some()));
-    assert!(host.route(StageEvent::TextCommitted(TextEdit {
+    assert!(host.route(StageEvent::TextEditor(TextEdit {
         id: activity_id(),
         node: editor.id.clone(),
         path: editor.path.clone(),
         text: text.into(),
+        selection: Default::default(),
+        kind,
     })));
+}
+
+fn commit(host: &PluginHost, view: &Layout, text: &str) {
+    edit(host, view, text, EditorEvent::Commit);
 }
 
 #[track_caller]
 fn tap(host: &PluginHost, s: &ActivitySnapshot, label: &str) -> Box<ActivitySnapshot> {
     click(host, &expanded(s), label);
+    next(host)
+}
+
+fn hold(host: &PluginHost, view: &Layout, label: &str) -> Box<ActivitySnapshot> {
+    let target = button(view, label);
+    let Paint::Button(b) = &target.paint else {
+        unreachable!()
+    };
+    assert!(host.route(StageEvent::ButtonHold {
+        owner: Owner::Activity(activity_id()),
+        node: target.id.clone(),
+        path: target.path.clone(),
+        hold: b.hold.unwrap(),
+        repeat: None,
+    }));
     next(host)
 }
 
@@ -105,7 +131,12 @@ fn capture_pin_and_restore_across_restart() {
     let empty = next(&host);
     assert!(!empty.active);
     assert_eq!(body(&empty), "");
+    assert!(
+        matches!(&empty.views.expanded.bottom.as_ref().unwrap().kind,
+        ViewKind::TextEditor { options, .. } if options.autofocus && options.style.multiline)
+    );
     preview::check(&host, "notes", "notes", "产品评审");
+    preview::check(&host, "notes", "due", "下楼跑步");
     present(&host, Some(Presentation::Expanded));
     let draft = expanded(&empty);
     commit(&host, &draft, " 　\n");
@@ -174,12 +205,12 @@ fn pin_while_typing_and_undo_the_last_deletion() {
     let text = "行李清单\n充电器\n雨伞\n耳机\n水杯\n眼罩";
     // 鼠标按下触发提交，松开时仍要点到原地的图钉，不能因为正文变长而错位。
     commit(&host, &draft, text);
-    click(&host, &draft, "置顶 新记录");
     let saved = next(&host);
     assert_eq!(
         button(&draft, "置顶 新记录").rect,
         button(&expanded(&saved), "置顶 行李清单").rect
     );
+    click(&host, &draft, "置顶 新记录");
     let pinned = next(&host);
     assert_eq!(compact(&pinned), "行李清单");
     let list = tap(&host, &pinned, "返回列表");
@@ -245,23 +276,26 @@ fn continuous_capture_reaches_older_groups_and_keeps_the_pin_visible() {
         Slot::Center
     );
     assert_eq!(button(&expanded(&last), "打开 记录 1").page, Some(1));
+    let detail = tap(&host, &last, "打开 记录 2");
+    edit(&host, &expanded(&detail), "记录 2", EditorEvent::Submit);
+    let last = next(&host);
+    assert!(matches!(
+        &last.views.expanded.bottom.as_ref().unwrap().kind,
+        ViewKind::Pager {
+            initial_page: 1,
+            ..
+        }
+    ));
+    assert_eq!(
+        button(&expanded(&last), "打开 记录 2").path.slot,
+        Slot::Center
+    );
     let pinned = tap(&host, &last, "置顶 记录 1");
     assert_eq!(compact(&pinned), "记录 1");
     let view = expanded(&pinned);
     assert_eq!(button(&view, "打开 记录 1").path.slot, Slot::Center);
     assert_eq!(button(&view, "打开 记录 26").page, Some(0));
-    let add = button(&view, "新建");
-    let Paint::Button(b) = &add.paint else {
-        unreachable!()
-    };
-    assert!(host.route(StageEvent::ButtonHold {
-        owner: Owner::Activity(activity_id()),
-        node: add.id.clone(),
-        path: add.path.clone(),
-        hold: b.hold.unwrap(),
-        repeat: None,
-    }));
-    let task = next(&host);
+    let task = hold(&host, &view, "新建");
     commit(&host, &expanded(&task), "下班取快递");
     let list = tap(&host, &next(&host), "返回列表");
     assert_eq!(button(&expanded(&list), "完成 下班取快递").page, Some(0));
@@ -293,4 +327,162 @@ fn write_failure_preserves_draft_and_last_saved_record() {
     let after = next(&reopened);
     assert_eq!(body(&tap(&reopened, &after, "打开 今天")), "今天");
     assert_eq!(reopened.unload("notes"), UnloadResult::Exited);
+}
+
+// 从周一 23:55 推进本地时间。模拟睡眠后延迟投递，启动即到期的回调仍由真实消息泵派发。
+fn start_at(files: &Fixture, minutes: u32) -> PluginHost {
+    let clock = r#"
+local time, after = os.time, island.after
+local now = time { year = 2026, month = 12, day = 28, hour = 23, min = 55, sec = 0 } + OFFSET
+os.time = function(d) if d then return time(d) end; return now end
+local pending
+island.after = function(ms, callback)
+  if ms == 0 then return after(ms, callback) end
+  assert(not pending and ms > 0)
+  pending = callback
+  return { cancel = function() pending = nil end }
+end
+island.on("step", function(delta)
+  if delta == "idle" then assert(not pending)
+  else
+    now = now + tonumber(delta) * 60
+    local fire = assert(pending)
+    pending = nil
+    fire()
+  end
+  island.activity { id = "receipt" }
+end)
+"#;
+    let mut source = fs::read_to_string("../../dev/notes.lua").unwrap();
+    source.insert_str(
+        source.find("]]").unwrap() + 2,
+        &clock.replace("OFFSET", &(minutes * 60).to_string()),
+    );
+    fs::write(files.dir.join("plugins/notes.lua"), source).unwrap();
+    files.start()
+}
+
+fn action(host: &PluginHost, alert: &AlertSnapshot, key: &str) -> Box<ActivitySnapshot> {
+    assert_eq!(&*alert.channel, "due");
+    assert_eq!(alert.duration, Some(Duration::from_secs(12)));
+    inbox::press(
+        host,
+        Owner::Alert(alert.id.clone()),
+        &inbox::expanded(&alert.views),
+        key,
+    );
+    assert_eq!(support::next(host), HostCommand::Dismiss(alert.id.clone()));
+    next(host)
+}
+
+#[test]
+fn once_snoozes_across_midnight_and_restarts_without_replaying() {
+    let Some(files) = setup() else { return };
+    let mut host = start_at(&files, 0);
+    let empty = next(&host);
+    let task = choose_kind(&host, &expanded(&empty), "待办");
+    let before = expanded(&task);
+    commit(&host, &before, "收衣服");
+    let saved = expanded(&next(&host));
+    assert_eq!(
+        button(&before, "编辑提醒 新记录").rect,
+        button(&saved, "编辑提醒 收衣服").rect
+    );
+    click(&host, &before, "编辑提醒 新记录");
+    let picker = next(&host);
+    assert_eq!(picker.views.expanded.size, ExpandedSize::Xl);
+    let once = tap(&host, &picker, "10 分钟后");
+    let detail = tap(&host, &once, "保存");
+    let list = tap(&host, &detail, "返回列表");
+    let picker = tap(&host, &list, "编辑提醒 收衣服 仅下次 明天 00:05");
+    let changed = tap(&host, &picker, "小时增加");
+    tap(&host, &changed, "取消设置");
+    assert_eq!(host.unload("notes"), UnloadResult::Exited);
+
+    let mut host = start_at(&files, 9);
+    let list = next(&host);
+    button(&expanded(&list), "编辑提醒 收衣服 仅下次 今天 00:05");
+    let commands = inbox::step(&host, "1");
+    let [HostCommand::Alert(reminder), HostCommand::Upsert(_)] = &commands[..] else {
+        panic!("单次提醒异常：{commands:?}")
+    };
+    let later = action(&host, reminder, "later");
+    button(&expanded(&later), "编辑提醒 收衣服 仅下次 今天 00:15");
+    assert_eq!(host.unload("notes"), UnloadResult::Exited);
+
+    // 宿主退出期间到期，重启补发一次。首屏快照可能与消费提醒后的快照合并。
+    let mut host = start_at(&files, 21);
+    let alert = loop {
+        match support::next(&host) {
+            HostCommand::Upsert(_) => continue,
+            HostCommand::Alert(a) => break a,
+            cmd => panic!("补发失败：{cmd:?}"),
+        }
+    };
+    assert!(
+        inbox::step(&host, "idle")
+            .iter()
+            .all(|cmd| matches!(cmd, HostCommand::Upsert(_)))
+    );
+    let done = action(&host, &alert, "ack");
+    assert!(!done.active);
+    assert_eq!(body(&done), "");
+    assert_eq!(host.unload("notes"), UnloadResult::Exited);
+    let mut host = start_at(&files, 30);
+    let empty = next(&host);
+    assert_eq!(body(&empty), "");
+    button(&expanded(&empty), "已完成");
+    assert!(inbox::step(&host, "idle").is_empty());
+    assert_eq!(host.unload("notes"), UnloadResult::Exited);
+}
+
+#[test]
+fn weekly_completion_keeps_pin_and_advances_once_after_sleep() {
+    let Some(files) = setup() else { return };
+    let mut host = start_at(&files, 0);
+    let empty = next(&host);
+    let task = choose_kind(&host, &expanded(&empty), "待办");
+    let pinned = tap(&host, &task, "置顶 新记录");
+    commit(&host, &expanded(&pinned), "跑步");
+    let list = tap(&host, &next(&host), "返回列表");
+    let mut picker = hold(&host, &expanded(&list), "打开 跑步");
+    for label in ["10 分钟后", "每周一", "每周三", "每周五"] {
+        picker = tap(&host, &picker, label);
+    }
+    let list = tap(&host, &picker, "保存");
+    let wednesday = "编辑提醒 跑步 每周一、三、五 12月30日 00:05";
+    button(&expanded(&list), wednesday);
+    let early = tap(&host, &list, "完成 跑步");
+    button(
+        &expanded(&early),
+        "编辑提醒 跑步 每周一、三、五 1月1日 00:05",
+    );
+    let restored = tap(&host, &early, "恢复 跑步");
+    button(&expanded(&restored), wednesday);
+    assert_eq!(host.unload("notes"), UnloadResult::Exited);
+
+    let mut host = start_at(&files, 0);
+    let list = next(&host);
+    button(&expanded(&list), wednesday);
+    // 一次跨过周三、周五两轮，下一次仍按周一而非按唤醒当天起算。
+    let commands = inbox::step(&host, "4445");
+    let [HostCommand::Alert(alert), HostCommand::Upsert(_)] = &commands[..] else {
+        panic!("每周提醒异常：{commands:?}")
+    };
+    let done = action(&host, alert, "ack");
+    assert_eq!(compact(&done), "跑步");
+    button(&expanded(&done), "恢复 跑步");
+    let monday = "编辑提醒 跑步 每周一、三、五 1月4日 00:05";
+    button(&expanded(&done), monday);
+    assert_eq!(host.unload("notes"), UnloadResult::Exited);
+
+    let mut host = start_at(&files, 4445);
+    let list = next(&host);
+    button(&expanded(&list), "恢复 跑步");
+    let picker = tap(&host, &list, monday);
+    let cleared = tap(&host, &picker, "关闭提醒");
+    button(&expanded(&cleared), "完成 跑步");
+    assert_eq!(compact(&cleared), "跑步");
+    assert!(inbox::step(&host, "idle").is_empty());
+    assert_eq!(host.unload("notes"), UnloadResult::Exited);
 }

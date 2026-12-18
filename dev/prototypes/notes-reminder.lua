@@ -3,10 +3,10 @@
 @id          notes-reminder
 @name        随手记 · 提醒原型
 @description 只用内存示例，不实际计时。点时间改提醒，长按时间预览到点提示。
-@version     0.1.0
+@version     0.1.1
 @author      NodeLane
 @api         1
-@min_host    0.4.6
+@min_host    0.4.7
 @icon        Edit
 ==/IslandPlugin==
 ==Channels==
@@ -232,7 +232,7 @@ local function bell(item, in_row)
     accent = r and "#FFD60A66" or nil,
     -- 原型用长按模拟到点，避免试用时真正安排闹钟。
     on_long_press = r and function()
-      island.alert { id = "due:" .. item.key, channel = "due", accent = yellow, duration = 12000, view = due(item) }
+      island.alert { id = "due:" .. item.key, channel = "due", accent = yellow, duration = 12, view = due(item) }
     end or nil,
   })
 end
