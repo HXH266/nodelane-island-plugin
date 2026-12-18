@@ -22,8 +22,8 @@ $cli = '..\island\target\debug\island-cli.exe'
 ## 2. 复制示例
 
 ```powershell
-New-Item -ItemType Directory -Force .\dev | Out-Null
-if (!(Test-Path .\dev\my-status.lua)) { Copy-Item .\sdk\examples\my-status.lua .\dev\ }
+New-Item -ItemType Directory -Force .\target\dev | Out-Null
+if (!(Test-Path .\target\dev\my-status.lua)) { Copy-Item .\sdk\examples\my-status.lua .\target\dev\ }
 ```
 
 **正式版**：接下来[打包并导入示例](publish.md)，跳过源码监听。
@@ -31,7 +31,7 @@ if (!(Test-Path .\dev\my-status.lua)) { Copy-Item .\sdk\examples\my-status.lua .
 **Debug 或 `dev-tools` 构建**：从托盘退出正在运行的 NodeLane Island，再监听入口的**父目录**：
 
 ```powershell
-& $island --dev-plugins .\dev
+& $island --dev-plugins .\target\dev
 ```
 
 桌面应显示「就绪」。
@@ -42,7 +42,7 @@ if (!(Test-Path .\dev\my-status.lua)) { Copy-Item .\sdk\examples\my-status.lua .
 2. 在「设置」把「显示文字」改为「忙碌」。
 3. 切到「渠道与诊断」，核对「当前状态」的预览和桌面读数。
 
-使用源码监听时，打开 `dev/my-status.lua`，把 `view` 中的 `local text = ...` 改为：
+使用源码监听时，打开 `target/dev/my-status.lua`，把 `view` 中的 `local text = ...` 改为：
 
 ```lua
 local text = island.ui.text("状态：" .. state.message, { key = "message" })
