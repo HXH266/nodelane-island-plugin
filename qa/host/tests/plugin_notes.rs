@@ -27,6 +27,8 @@ use island_script::{PluginHost, UnloadResult};
 use std::{env, fs, path::PathBuf, time::Duration};
 use support::Fixture;
 
+const SOURCE: &str = include_str!("../../../plugins/notes.lua");
+
 fn activity_id() -> ActivityId {
     ActivityId::new("notes", "notes")
 }
@@ -36,7 +38,14 @@ fn setup() -> Option<Fixture> {
     if !appdata::isolated(&files.dir).unwrap() {
         return None;
     }
-    fs::copy("../../dev/notes.lua", files.dir.join("plugins/notes.lua")).unwrap();
+    let plugins = files.dir.join("plugins");
+    fs::write(plugins.join("notes.lua"), SOURCE).unwrap();
+    fs::create_dir(plugins.join("notes.store")).unwrap();
+    fs::copy(
+        "../../plugins/notes.store/icon.png",
+        plugins.join("notes.store/icon.png"),
+    )
+    .unwrap();
     Some(files)
 }
 
@@ -376,7 +385,7 @@ island.on("step", function(delta)
   island.activity { id = "receipt" }
 end)
 "#;
-    let mut source = fs::read_to_string("../../dev/notes.lua").unwrap();
+    let mut source = SOURCE.to_owned();
     source.insert_str(
         source.find("]]").unwrap() + 2,
         &clock.replace("OFFSET", &(minutes * 60).to_string()),

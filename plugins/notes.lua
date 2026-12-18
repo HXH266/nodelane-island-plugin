@@ -3,11 +3,11 @@
 @id          notes
 @name        随手记
 @description 写便签、勾选待办，设置一次或每周提醒，把重要的一条钉在胶囊上
-@version     0.2.1
+@version     0.2.0
 @author      NodeLane
 @api         1
 @min_host    0.4.7
-@icon        Edit
+@icon        notes.store/icon.png
 ==/IslandPlugin==
 
 ==Settings==

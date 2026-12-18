@@ -23,6 +23,7 @@ $modules = [ordered]@{
     media = @('media', 'json')
     network = @('network')
     nodeseek = @('json', 'nodeseek')
+    notes = @()
     privacy = @()
     qq = @()
     quota = @('json', 'quota')

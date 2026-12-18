@@ -21,14 +21,14 @@ Copy-Item .\sdk\examples\pomodoro.lua .\target\examples\
 
 ## 随手记
 
-`dev/notes.lua` 使用宿主 0.4.7 起提供的 `ui.text_editor`。正式版可[打包后导入](../guide/publish.md)，Debug 或 `dev-tools` 构建也可监听源码：
+宿主 0.4.7 起可在插件商店搜索「随手记」，也可[导入](../guide/publish.md#本地导入) `plugins/packages/notes-0.2.0.island`。用 Debug 或 `dev-tools` 宿主联调 `ui.text_editor` 时，复制入口和图标：
 
 ```powershell
-& $cli pack .\dev\notes.lua --output .\target\notes-0.2.1.island
-& $cli verify .\target\notes-0.2.1.island
-
-# 仅源码联调时运行
-& $island --dev-plugins .\dev
+$dir = '.\target\dev\notes'
+New-Item -ItemType Directory -Force "$dir\notes.store" | Out-Null
+Copy-Item .\plugins\notes.lua "$dir\init.lua"
+Copy-Item .\plugins\notes.store\icon.png "$dir\notes.store"
+& $island --dev-plugins .\target\dev
 ```
 
 - **记录**：空列表单击或用键盘展开即可输入。点「＋」按默认类型连续新建，长按新建另一种。打开已有记录时点正文开始写，出现黄色边框和「编辑中」即表示正文已获得焦点。`Enter` 换行，`Ctrl+Enter` 保存并返回列表，`Tab`、`Esc` 或失焦也会保存。
