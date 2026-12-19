@@ -18,6 +18,7 @@ $stage = Join-Path $target ([guid]::NewGuid().ToString('N'))
 $modules = [ordered]@{
     battery = @('power')
     bilibili = @('bilibili')
+    clock = @()
     devices = @('devices')
     ime = @('ime')
     mail = @('mail', 'clipboard')
