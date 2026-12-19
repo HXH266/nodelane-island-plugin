@@ -3,7 +3,7 @@
 @id          quota
 @name        AI 额度
 @description 查看 Codex、Claude Code、Antigravity、TRAE、DeepSeek Harness 和 WorkBuddy 等平台的订阅、积分与余额，支持 Magpie 本机缓存和按账号控制同步
-@version     0.3.6
+@version     0.3.7
 @author      NodeLane
 @api         1
 @min_host    0.4.7
@@ -682,6 +682,31 @@ local function workbuddy_reading(data)
     return reading
 end
 
+local function workbuddy_end(row)
+    local until_at = epoch(row.DeductionEndTime)
+    if until_at then return until_at end
+    local day, time
+    if type(row.CycleEndTime) == "string" then
+        day, time = row.CycleEndTime:match("^(%d%d%d%d%-%d%d%-%d%d) (%d%d:%d%d:%d%d)$")
+    end
+    if day and time then return timestamp(day .. "T" .. time .. "+08:00") end
+    return epoch(row.CycleEndTime)
+end
+
+local function workbuddy_package_expiry(data, code)
+    local d = object(data.data)
+    local accounts = d.Accounts or object(object(d.Response).Data).Accounts
+    local until_at
+    for _, entry in ipairs(object(accounts)) do
+        local row = object(entry)
+        if header(row.PackageCode) == code then
+            local at = workbuddy_end(row)
+            if at and (not until_at or at > until_at) then until_at = at end
+        end
+    end
+    return until_at
+end
+
 local function workbuddy_query(done)
     local session = workbuddy_session()
     if not session then return done(nil, "missing") end
@@ -694,8 +719,27 @@ local function workbuddy_query(done)
             headers, "POST", "{}", function(data, err, status)
                 if data and number(data.code) == 0 then
                     local reading = workbuddy_reading(data)
-                    if reading then return done(reading) end
-                    return done(nil, "暂无读数")
+                    if not reading then return done(nil, "暂无读数") end
+                    local d = object(data.data)
+                    local code = header(d.SubscriptionPackageCode) or header(data.SubscriptionPackageCode)
+                    if code and (d.IsPaidUser == true or data.IsPaidUser == true) then
+                        local payload = '{"PageNumber":1,"PageSize":100,"PackageCodes":[' .. json.quote(code) .. '],"Status":[0,3]}'
+                        current.cancel = json_call(workbuddy_origin .. "/billing/meter/get-user-resource-paid-packages",
+                            headers, "POST", payload, function(list)
+                                if list and number(list.code) == 0 then
+                                    local until_at = workbuddy_package_expiry(list, code)
+                                    if until_at then
+                                        reading.expiry = os.date("%Y-%m-%d %H:%M", until_at)
+                                        for _, w in ipairs(reading.windows) do
+                                            if w.label == "积分" then w.expires = until_at end
+                                        end
+                                    end
+                                end
+                                done(reading)
+                            end)
+                        return
+                    end
+                    return done(reading)
                 end
                 -- 令牌过期时用官网返回的刷新令牌续期一次，失败才要求重新授权。
                 if not retried and s.r ~= "" and (status == 401 or status == 403) then
