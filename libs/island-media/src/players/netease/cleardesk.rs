@@ -3,6 +3,7 @@
 //! 对应 MusicAccessibility.cs、NetEaseMusic.cs 和 WindowPeek.PostClick。
 use crate::{
     media::Command,
+    runtime::Apartment,
     timeline::{TICKS_PER_SECOND, now, utc_ticks},
 };
 use std::{
@@ -16,7 +17,7 @@ use windows::{
         Globalization::{CSTR_EQUAL, CompareStringOrdinal},
         Graphics::Gdi::{ClientToScreen, ScreenToClient},
         System::{
-            Com::IDispatch,
+            Com::{COINIT_APARTMENTTHREADED, IDispatch},
             Diagnostics::ToolHelp::{
                 CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
                 TH32CS_SNAPPROCESS,
@@ -498,6 +499,37 @@ fn can_invoke(button: &Button) -> bool {
     }
 }
 
+fn warm_node(node: &IAccessible, depth: usize, visited: &mut usize) {
+    if depth > 18 || *visited >= 1200 {
+        return;
+    }
+    *visited += 1;
+    let _ = role(node);
+    let _ = name(node);
+    for child in children(node) {
+        warm_node(&child, depth + 1, visited);
+    }
+}
+
+fn warm_accessibility(host: HWND) {
+    let host_addr = host.0 as usize;
+    if let Ok(handle) = std::thread::Builder::new()
+        .name("island-media-warm".into())
+        .spawn(move || {
+            let host = HWND(host_addr as *mut _);
+            let Ok(_apartment) = Apartment::init(COINIT_APARTMENTTHREADED) else {
+                return;
+            };
+            let mut visited = 0;
+            if let Some(root) = document(host) {
+                warm_node(&root, 0, &mut visited);
+            }
+        })
+    {
+        let _ = handle.join();
+    }
+}
+
 pub(super) struct Controls {
     search: Search,
     group: IAccessible,
@@ -516,7 +548,12 @@ impl Controls {
         if !search.valid(pid) {
             return None;
         }
-        search.find_playback(pid).filter(|c| c.search.valid(pid))
+        let result = search.find_playback(pid).filter(|c| c.search.valid(pid));
+        if result.is_none() {
+            // worker 以 MTA 运行；先让 STA 客户端访问一次，促使 Chromium 异步建立可访问树。
+            warm_accessibility(host);
+        }
+        result
     }
 
     fn button(&self, command: Command) -> Option<Button> {
