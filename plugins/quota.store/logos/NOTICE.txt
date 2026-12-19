@@ -3,11 +3,12 @@ AI 额度插件图标来源
 工作台中的第三方品牌图形仅用于标识对应服务。各品牌标识归各自权利人所有。
 以下图形来自 @lobehub/icons-static-svg 1.107.0，按 96×96 渲染并加白色衬底
 https://github.com/lobehub/lobe-icons
-workbuddy, trae, qoder, minimax, modelscope, volcengine, zhipu (glm), bailian, qwen,
+workbuddy, qoder, minimax, modelscope, volcengine, zhipu (glm), bailian, qwen,
 codebuddy, gemini, kiro, openrouter, siliconcloud, hunyuan, doubao, xiaomimimo (mimo),
 cursor, githubcopilot, openai, magpie, zai
 
 其他服务图标
+TRAE CN      官方客户端 Trae CN 应用图标（白色圆角底黑色标志），按 96×96 缩放
 KK API       https://api.kksj.org/logo.png
 APIKEY.FUN   https://apikey.fun/logo.png
 AIGCDesk     https://api.aigcdesk.com/ (https://s2.loli.net/2026/02/02/FbupeqcxZNg1kvm.png)
