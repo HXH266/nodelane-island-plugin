@@ -137,6 +137,7 @@ local expected = {
     [wb .. "/v2/plugin/accounts"] = "wb_accounts",
     [wb .. "/v2/plugin/auth/token/refresh"] = "renew",
     [wb .. "/billing/meter/get-user-resource-summary"] = "billing",
+    [wb .. "/billing/meter/get-user-resource-paid-packages"] = "wb_packages",
 }
 island.on("step", function(mode)
     if mode == "idle" then
@@ -204,9 +205,29 @@ island.on("step", function(mode)
         fail_write = false
         if mode == "renew" then
             pending.billing({status=200,body=[[{"code":0,"data":{"SubscriptionPackageName":"专业版",
+                "SubscriptionPackageCode":"pkg-plan","IsPaidUser":true,
                 "CreditGroups":[{"CycleTotalCapacity":200,"CycleRemainCapacity":72}]}}]]})
+            assert(pending.wb_packages)
+            pending.wb_packages({status=200,body=[[{"code":0,"data":{"Accounts":[
+                {"PackageCode":"pkg-plan","CycleEndTime":"2027-01-15 08:00:00","DeductionEndTime":1800000000000}
+            ]}}]]})
         else
             assert(#island.secrets.list() == 3)
+        end
+        assert(not next(pending))
+    elseif mode == "expiry_string" or mode == "expiry_error" then
+        local code = [[{"code":0,"data":{"SubscriptionPackageName":"专业版",
+            "SubscriptionPackageCode":"pkg-plan","IsPaidUser":true,
+            "CreditGroups":[{"CycleTotalCapacity":200,"CycleRemainCapacity":72}]}}]]
+        pending.billing({status=200,body=code})
+        assert(pending.wb_packages)
+        if mode == "expiry_string" then
+            pending.wb_packages({status=200,body=[[{"code":0,"data":{"Accounts":[
+                {"PackageCode":"other","DeductionEndTime":1900000000000},
+                {"PackageCode":"pkg-plan","CycleEndTime":"2027-02-15 08:00:00"}
+            ]}}]]})
+        else
+            pending.wb_packages({status=500})
         end
         assert(not next(pending))
     elseif mode == "logged_out" then
@@ -331,8 +352,12 @@ return { request_async = function(opts, callback)
         elseif id == "summary" then assert(opts.proxy == "") end
     elseif id == "state" or id == "wb_token" then assert(not auth)
     elseif id == "wb_accounts" then assert(auth == "Bearer " .. ("t"):rep(2700))
-    elseif id == "billing" then
+    elseif id == "billing" or id == "wb_packages" then
         assert(opts.headers["X-User-Id"] == "person" and (auth == "Bearer " .. ("t"):rep(2700) or auth == "Bearer wb-new"))
+        if id == "wb_packages" then
+            assert(opts.method == "POST" and opts.headers["Content-Type"] == "application/json"
+                and opts.body == '{"PageNumber":1,"PageSize":100,"PackageCodes":["pkg-plan"],"Status":[0,3]}')
+        end
     elseif id == "renew" then assert(not auth and opts.headers["X-Refresh-Token"] == "wb-refresh")
     else assert(auth == (id == "glm" and id or "Bearer " .. id)) end
     if id == "desktop" then assert(opts.headers["ChatGPT-Account-Id"] == "current") end
@@ -999,7 +1024,23 @@ fn workbuddy_authorization_renews_atomically_and_logout_erases_manual_readings()
     // 写入失败没有删除旧登录，下一次刷新仍能续期。
     click(&host, &failed, "刷新额度与余额");
     let v = view_after(&host, "renew");
-    assert!(has(&v, "专业版") && has(&v, "72 / 200 积分") && has(&v, "36%"));
+    assert!(has(&v, "专业版") && has(&v, "72 / 200 积分") && has(&v, "36%") && has(&v, "到期"));
+    click(&host, &v, "查看 WorkBuddy 详情");
+    let detail = view_after(&host, "sync");
+    assert!(has(&detail, "到期 2027-01-"));
+    click(&host, &detail, "返回订阅");
+    let v = view_after(&host, "sync");
+    click(&host, &v, "刷新额度与余额");
+    let fallback = view_after(&host, "expiry_string");
+    assert!(has(&fallback, "36%") && has(&fallback, "到期"));
+    click(&host, &fallback, "查看 WorkBuddy 详情");
+    let fallback_detail = view_after(&host, "sync");
+    assert!(has(&fallback_detail, "到期 2027-02-"));
+    click(&host, &fallback_detail, "返回订阅");
+    let fallback = view_after(&host, "sync");
+    click(&host, &fallback, "刷新额度与余额");
+    let detail_failed = view_after(&host, "expiry_error");
+    assert!(has(&detail_failed, "36%") && !has(&detail_failed, "到期"));
     change(
         &mut host,
         r#"
