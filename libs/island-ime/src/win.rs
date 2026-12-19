@@ -59,6 +59,8 @@ pub const IME_CMODE_SYMBOL: u32 = 0x0400;
 
 const LANG_CHINESE: u16 = 0x04;
 const LANG_ENGLISH: u16 = 0x09;
+const CLSID_WETYPE: u128 = 0x86598fb9_66a2_463e_b9c2_aeb906d477ad;
+type TsfKey = (u128, u128, u16);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
@@ -81,9 +83,9 @@ pub struct Tracker {
     pub sink_hwnd: usize,
     /// 手动切换写入的乐观基线，供后台监听线程同步 `Notifier::last`。
     pub manual_baseline: Option<Snapshot>,
-    /// STA 监听线程维护的活跃 TSF 输入法名称，供插件线程免 COM 读取。
-    active_tsf: Option<(u16, String)>,
-    tsf_cache: HashMap<(u128, u128, u16), String>,
+    /// STA 监听线程维护的活跃 TSF 输入法，供插件线程免 COM 读取。
+    active_tsf: Option<TsfKey>,
+    tsf_cache: HashMap<TsfKey, String>,
     layout_cache: HashMap<usize, String>,
 }
 
@@ -117,6 +119,7 @@ impl TsfClient {
             return None;
         }
         let key = (p.clsid.to_u128(), p.guidProfile.to_u128(), p.langid);
+        tracker.active_tsf = Some(key);
         if let Some(hit) = tracker.tsf_cache.get(&key) {
             return Some(hit.clone());
         }
@@ -143,12 +146,13 @@ pub fn is_english_lang(lang_id: u16) -> bool {
     (lang_id & 0x03FF) == LANG_ENGLISH
 }
 
-pub fn decode_flags(
+fn decode_flags(
     lang_id: u16,
     ime_present: bool,
     ime_open: bool,
     conv: u32,
     has_zh_layout: bool,
+    clsid: Option<u128>,
 ) -> (bool, bool, bool, bool, bool) {
     let allowed = ime_present && (conv & IME_CMODE_NOCONVERSION) == 0;
     let zh_layout = is_chinese_lang(lang_id);
@@ -162,7 +166,8 @@ pub fn decode_flags(
         return (false, false, false, controllable, convertible);
     }
     (
-        zh_layout && (conv & IME_CMODE_NATIVE) != 0,
+        // 微信输入法只翻转开关，原生位可能固定为 0 或 1；微软拼音等仍须检查原生位。
+        zh_layout && (clsid == Some(CLSID_WETYPE) || conv & IME_CMODE_NATIVE != 0),
         (conv & IME_CMODE_FULLSHAPE) != 0,
         (conv & IME_CMODE_SYMBOL) != 0,
         controllable,
@@ -170,12 +175,21 @@ pub fn decode_flags(
     )
 }
 
-pub fn compute_toggled_mode(open: bool, conv: u32, want_chinese: bool) -> (bool, u32) {
+fn compute_toggled_mode(
+    open: bool,
+    conv: u32,
+    want_chinese: bool,
+    clsid: Option<u128>,
+) -> (bool, Option<u32>) {
+    // 微信输入法只写开关，保留窗口当前的转换码。
+    if clsid == Some(CLSID_WETYPE) {
+        return (want_chinese, None);
+    }
     let clean = conv & !IME_CMODE_NOCONVERSION;
     if want_chinese {
-        (true, clean | IME_CMODE_NATIVE)
+        (true, Some(clean | IME_CMODE_NATIVE))
     } else {
-        (open, clean & !IME_CMODE_NATIVE)
+        (open, Some(clean & !IME_CMODE_NATIVE))
     }
 }
 
@@ -508,11 +522,11 @@ fn resolve_name(tracker: &mut Tracker, tsf: Option<&TsfClient>, hkl: HKL, lang_i
         if let Some(client) = tsf
             && let Some(name) = client.resolve_active(tracker, lang_id)
         {
-            tracker.active_tsf = Some((lang_id, name.clone()));
             return name;
         }
-        if let Some((cached_lang, name)) = &tracker.active_tsf
-            && *cached_lang == lang_id
+        if let Some(key) = tracker.active_tsf
+            && key.2 == lang_id
+            && let Some(name) = tracker.tsf_cache.get(&key)
         {
             return name.clone();
         }
@@ -521,12 +535,26 @@ fn resolve_name(tracker: &mut Tracker, tsf: Option<&TsfClient>, hkl: HKL, lang_i
             let one_shot = TsfClient::new_in_sta().and_then(|c| c.resolve_active(tracker, lang_id));
             unsafe { CoUninitialize() };
             if let Some(name) = one_shot {
-                tracker.active_tsf = Some((lang_id, name.clone()));
                 return name;
             }
         }
     }
     resolve_layout_name(tracker, hkl, lang_id)
+}
+
+fn resolve_profile(
+    shared: &SharedState,
+    tsf: Option<&TsfClient>,
+    hkl: HKL,
+    lang_id: u16,
+) -> (String, Option<u128>) {
+    let mut tracker = shared.lock().unwrap();
+    let name = resolve_name(&mut tracker, tsf, hkl, lang_id);
+    let clsid = tracker
+        .active_tsf
+        .filter(|key| key.2 == lang_id)
+        .map(|key| key.0);
+    (name, clsid)
 }
 
 /// 在不持有 `SharedState` 锁的状态下执行跨进程 Win32 采样，随后短锁解析缓存名称。
@@ -543,12 +571,9 @@ fn sample_unlocked(
     let (ime_present, ime_open, conv) =
         ime_info.map_or((false, false, 0), |(_, o, c)| (true, o, c));
     let has_zh = is_chinese_lang(lang_id) || find_chinese_hkl().is_some();
+    let (name, clsid) = resolve_profile(shared, tsf, hkl, lang_id);
     let (chinese, full_shape, chinese_punctuation, controllable, convertible) =
-        decode_flags(lang_id, ime_present, ime_open, conv, has_zh);
-    let name = {
-        let mut tracker = shared.lock().unwrap();
-        resolve_name(&mut tracker, tsf, hkl, lang_id)
-    };
+        decode_flags(lang_id, ime_present, ime_open, conv, has_zh, clsid);
 
     Snapshot {
         chinese,
@@ -610,17 +635,20 @@ fn toggle_mode_unlocked(
 ) -> Snapshot {
     let (hkl, ime_info) = query_window_ime(target);
     let lang_id = (hkl.0 as usize & 0xFFFF) as u16;
-    let current = ime_info.is_some_and(|(_, o, c)| decode_flags(lang_id, true, o, c, true).0);
-    let want = desired.unwrap_or(!current);
-
     if is_chinese_lang(lang_id) {
         if let Some((ime_wnd, open, conv)) = ime_info
             && (conv & IME_CMODE_NOCONVERSION) == 0
         {
-            let (next_open, next_conv) = compute_toggled_mode(open, conv, want);
+            let (_, clsid) = resolve_profile(shared, None, hkl, lang_id);
+            let current = decode_flags(lang_id, true, open, conv, true, clsid).0;
+            let want = desired.unwrap_or(!current);
+            let (next_open, next_conv) = compute_toggled_mode(open, conv, want, clsid);
             if next_open != open {
                 let _ = ime_ctrl(ime_wnd, IMC_SETOPENSTATUS, usize::from(next_open));
             }
+            let Some(next_conv) = next_conv else {
+                return sample_unlocked(shared, None, target, root);
+            };
             let _ = ime_ctrl(ime_wnd, IMC_SETCONVERSIONMODE, next_conv as usize);
             if !want
                 && ime_ctrl(ime_wnd, IMC_GETCONVERSIONMODE, 0)
@@ -630,7 +658,7 @@ fn toggle_mode_unlocked(
             }
         }
         sample_unlocked(shared, None, target, root)
-    } else if want
+    } else if desired != Some(false)
         && ime_info.is_some_and(|(_, _, c)| (c & IME_CMODE_NOCONVERSION) == 0)
         && let Some(zh_hkl) = find_chinese_hkl()
     {
@@ -757,6 +785,26 @@ mod tests {
     };
 
     #[test]
+    fn wetype_follows_open_even_when_native_bit_is_stuck() {
+        // Paseo 实测开关 1 → 0 → 1，转换码始终为 0x8；其他窗口也可能残留原生位。
+        let wetype = Some(CLSID_WETYPE);
+        for conv in [IME_CMODE_FULLSHAPE, IME_CMODE_NATIVE] {
+            for open in [true, false, true] {
+                assert_eq!(decode_flags(0x0804, true, open, conv, true, wetype).0, open);
+                assert_eq!(
+                    compute_toggled_mode(open, conv, !open, wetype),
+                    (!open, None)
+                );
+            }
+        }
+        assert!(!decode_flags(0x0804, true, true, IME_CMODE_FULLSHAPE, true, None).0);
+        assert_eq!(
+            decode_flags(0x0804, true, true, IME_CMODE_NOCONVERSION, true, wetype),
+            (false, false, false, false, false)
+        );
+    }
+
+    #[test]
     fn decode_flags_separates_mode_and_conversion_and_respects_noconversion() {
         assert_eq!(
             decode_flags(
@@ -764,7 +812,8 @@ mod tests {
                 true,
                 true,
                 IME_CMODE_NATIVE | IME_CMODE_SYMBOL,
-                true
+                true,
+                None
             ),
             (true, false, true, true, true)
         );
@@ -774,20 +823,21 @@ mod tests {
                 true,
                 true,
                 IME_CMODE_NATIVE | IME_CMODE_NOCONVERSION,
-                true
+                true,
+                None
             ),
             (false, false, false, false, false)
         );
         assert_eq!(
-            decode_flags(0x0804, false, false, 0, true),
+            decode_flags(0x0804, false, false, 0, true, None),
             (false, false, false, false, false)
         );
         assert_eq!(
-            decode_flags(0x0409, true, false, 0, true),
+            decode_flags(0x0409, true, false, 0, true, None),
             (false, false, false, true, false)
         );
         assert_eq!(
-            decode_flags(0x0409, true, false, 0, false),
+            decode_flags(0x0409, true, false, 0, false, None),
             (false, false, false, false, false)
         );
     }

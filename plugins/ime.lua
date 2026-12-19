@@ -3,7 +3,7 @@
 @id          ime
 @name        输入法指示
 @description 实时显示当前输入法中英模式与大小写锁定状态，切换时轻提示并支持快捷切换
-@version     0.1.0
+@version     0.1.1
 @author      NodeLane
 @api         1
 @min_host    0.4.2

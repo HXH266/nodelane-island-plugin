@@ -16,7 +16,7 @@ island.on("unload", function() watch:cancel() end)
 
 `ime.status()` 返回当前快照表：
 
-- `chinese`：`true` 表示中文输入模式，`false` 表示英文或直接键盘输入。仅当目标线程为中文键盘布局、输入法已开启（`IMC_GETOPENSTATUS` 非零）、启用 `IME_CMODE_NATIVE` 且未设置 `IME_CMODE_NOCONVERSION` 时为 `true`。
+- `chinese`：`true` 表示中文输入模式，`false` 表示英文或直接键盘输入。中文布局下，输入法须已开启且未设置 `IME_CMODE_NOCONVERSION`。微软拼音等还须启用 `IME_CMODE_NATIVE`；微信输入法的原生位可能不随中英切换变化，因此按开关状态（`IMC_GETOPENSTATUS`）判断。
 - `caps_lock`：系统 `VK_CAPITAL` 大写锁定开关（读取前自动同步线程队列锁定态）。
 - `full_shape`、`chinese_punctuation`：全角字符（`IME_CMODE_FULLSHAPE`）与中文标点（`IME_CMODE_SYMBOL`）状态。
 - `controllable`、`convertible`：分别标识当前窗口是否支持切换中英模式，以及是否具备激活的中文输入法转换上下文（支持全半角与中英标点切换）；密码框（`IME_CMODE_NOCONVERSION`）或无 IME 窗口均为 `false`。
