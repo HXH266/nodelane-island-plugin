@@ -166,7 +166,8 @@ fn resident_plugin_samples_windows_previews_and_releases_the_dll() {
         ChannelPolicy::DEFAULT_ACTIVITY
     );
     assert_eq!(spec.settings["style"].as_str(), Some("stacked"));
-    assert_eq!(spec.settings.len(), 1);
+    assert_eq!(spec.settings["unit"].as_str(), Some("auto"));
+    assert_eq!(spec.settings.len(), 2);
     let view = expanded(&snapshot(&host));
     assert!(loaded());
     preview::check(&host, "network", "speed", "近 24 小时");
@@ -246,9 +247,9 @@ fn send(host: &PluginHost, name: &str, message: &str) {
     ));
 }
 
-fn set_style(host: &mut PluginHost, style: &str) {
+fn set_setting(host: &mut PluginHost, key: &str, value: &str) {
     let mut settings = host.plugins()[0].settings.clone();
-    settings["style"] = style.into();
+    settings[key] = value.into();
     // SAFETY: 热应用时仍只加载本仓库插件和测试夹具。
     assert_eq!(
         unsafe { host.update_settings("network", settings, None) }.unwrap(),
@@ -256,29 +257,29 @@ fn set_style(host: &mut PluginHost, style: &str) {
     );
 }
 
+// 用半角字宽区分短读数和长读数，整格的 Monospace 会把两者都撑满。
+struct HalfWidth;
+impl layout::TextMeasurer for HalfWidth {
+    fn measure(&self, text: &str, style: TextStyle, width: f32, lines: u8) -> Size {
+        let mut size = Monospace.measure(text, style, width * 2., lines);
+        size.width *= 0.5;
+        size
+    }
+}
+
 #[test]
 fn stacked_rates_stay_aligned_and_narrow_across_units_and_outages() {
-    // 用半角字宽区分短读数和长读数，整格的 Monospace 会把两者都撑满。
-    struct HalfWidth;
-    impl layout::TextMeasurer for HalfWidth {
-        fn measure(&self, text: &str, style: TextStyle, width: f32, lines: u8) -> Size {
-            let mut size = Monospace.measure(text, style, width * 2., lines);
-            size.width *= 0.5;
-            size
-        }
-    }
-
     let f = simulated();
     let mut host = f.start();
     let idle = snapshot(&host);
     // 首帧发布时可能尚未注册设置监听；收到采样回执后再热切换。
     send(&host, "sample", "1 A 192.0.2.8 4000001 999009000000");
     let active = snapshot(&host);
-    set_style(&mut host, "inline");
+    set_setting(&mut host, "style", "inline");
     let inline = snapshot(&host);
     assert_eq!(active.views.expanded, inline.views.expanded);
     assert_eq!(active.views.minimal, inline.views.minimal);
-    set_style(&mut host, "stacked");
+    set_setting(&mut host, "style", "stacked");
     assert_eq!(
         snapshot(&host).views.compact_leading,
         active.views.compact_leading
@@ -327,6 +328,149 @@ fn stacked_rates_stay_aligned_and_narrow_across_units_and_outages() {
         let down = primitive(&view, "Download:rate").rect;
         assert!(up.width < down.width && up.bottom() <= down.y);
     }
+}
+
+#[test]
+fn fixed_units_keep_precision_scope_and_constant_widths_across_scales() {
+    let f = simulated();
+    let mut host = f.start();
+    snapshot(&host);
+    present(&host, Presentation::Expanded);
+    snapshot(&host);
+
+    let segment = CompactKind::Segment {
+        first: true,
+        last: false,
+    };
+    let assert_invariant = |frames: &[ActivitySnapshot], inner_width: f32, inline: bool| {
+        for (kind, pad) in [(CompactKind::Single, 12.), (segment, 8.)] {
+            let layouts: Vec<_> = frames
+                .iter()
+                .map(|s| layout::compact(&s.views, 320., kind, None, &HalfWidth))
+                .collect();
+            let base = &layouts[0];
+            if !inline {
+                assert_eq!(base.size.width, inner_width + pad * 2.);
+            }
+            for v in &layouts {
+                assert_eq!(v.size, base.size);
+                for icon in ["Upload", "Download"] {
+                    assert_eq!(primitive(v, icon).rect, primitive(base, icon).rect);
+                    assert_eq!(
+                        primitive(v, &format!("{icon}:rate")).rect.right(),
+                        primitive(base, &format!("{icon}:rate")).rect.right()
+                    );
+                    assert_eq!(
+                        primitive(v, &format!("{icon}:unit")).rect,
+                        primitive(base, &format!("{icon}:unit")).rect
+                    );
+                }
+            }
+        }
+        let expanded_layouts: Vec<_> = frames
+            .iter()
+            .map(|s| layout::expanded(&s.views, s.views.expanded.size, 1280., &HalfWidth))
+            .collect();
+        let base = &expanded_layouts[0];
+        for v in &expanded_layouts {
+            assert_eq!(v.size, base.size);
+            for icon in ["Upload", "Download"] {
+                assert_eq!(primitive(v, icon).rect, primitive(base, icon).rect);
+                assert_eq!(
+                    primitive(v, &format!("{icon}:rate")).rect.right(),
+                    primitive(base, &format!("{icon}:rate")).rect.right()
+                );
+                assert_eq!(
+                    primitive(v, &format!("{icon}:unit")).rect,
+                    primitive(base, &format!("{icon}:unit")).rect
+                );
+            }
+        }
+    };
+
+    // 固定 MB/s：<10 保留两位小数，10..99.9 一位小数，>=100 取整，直到千兆级仍固定宽度。
+    set_setting(&mut host, "unit", "MB/s");
+    let mb_idle = snapshot(&host);
+    preview::check(&host, "network", "speed", "8.40");
+    send(&host, "sample", "1 A 192.0.2.8 4050000 18990000");
+    let mb_small = snapshot(&host);
+    send(&host, "sample", "2 A 192.0.2.8 16540000 2518990000");
+    let mb_large = snapshot(&host);
+    send(&host, "sample", "offline");
+    let mb_offline = snapshot(&host);
+
+    let mb_frames = [mb_idle, mb_small, mb_large, mb_offline];
+    assert_invariant(&mb_frames, 67., false);
+    let small_exp = expanded(&mb_frames[1]);
+    assert_eq!(reading(&small_exp, "Upload:rate", None), "0.05");
+    assert_eq!(reading(&small_exp, "Upload:unit", None), "MB/s");
+    assert_eq!(reading(&small_exp, "Download:rate", None), "9.99");
+    assert_eq!(reading(&small_exp, "Download:unit", None), "MB/s");
+    let large_exp = expanded(&mb_frames[2]);
+    assert_eq!(reading(&large_exp, "Upload:rate", None), "12.5");
+    assert_eq!(reading(&large_exp, "Download:rate", None), "2500");
+    assert_eq!(reading(&large_exp, "Upload:peak", Some(2)), "12.5 MB/s");
+    assert_eq!(reading(&large_exp, "Download:peak", Some(2)), "2500 MB/s");
+    assert_eq!(reading(&large_exp, "Upload:mean", Some(3)), "6.27 MB/s");
+    assert_eq!(reading(&large_exp, "Download:mean", Some(3)), "1255 MB/s");
+    // 总流量与网卡链路速率仍按自动档位换算。
+    assert_eq!(reading(&large_exp, "day", Some(0)), "2.5 GB");
+    assert_eq!(reading(&large_exp, "total", Some(0)), "3.3 GB");
+    assert!(has(&large_exp, "链路 1.0 Gbps"));
+
+    set_setting(&mut host, "style", "inline");
+    let mb_inline_offline = snapshot(&host);
+    send(&host, "sample", "3 A 192.0.2.8 0 0");
+    let mb_inline_zero = snapshot(&host);
+    send(&host, "sample", "4 A 192.0.2.8 50000 2500000000");
+    let mb_inline_peak = snapshot(&host);
+    assert_invariant(
+        &[mb_inline_offline, mb_inline_zero, mb_inline_peak],
+        0.,
+        true,
+    );
+
+    // 固定 KB/s：覆盖百字节到千兆满速（6 位整数），上下与左右排列均不升档、不变宽。
+    set_setting(&mut host, "style", "stacked");
+    snapshot(&host);
+    set_setting(&mut host, "unit", "KB/s");
+    let kb_prev = snapshot(&host);
+    preview::check(&host, "network", "speed", "8400");
+    send(&host, "sample", "5 A 192.0.2.8 50050 2500042600");
+    let kb_small = snapshot(&host);
+    send(&host, "sample", "6 A 192.0.2.8 125050050 3500041600");
+    let kb_gigabit = snapshot(&host);
+    send(&host, "sample", "offline");
+    let kb_offline = snapshot(&host);
+
+    let kb_frames = [kb_prev, kb_small, kb_gigabit, kb_offline];
+    assert_invariant(&kb_frames, 78., false);
+    let kb_small_exp = expanded(&kb_frames[1]);
+    assert_eq!(reading(&kb_small_exp, "Upload:rate", None), "0.05");
+    assert_eq!(reading(&kb_small_exp, "Upload:unit", None), "KB/s");
+    assert_eq!(reading(&kb_small_exp, "Download:rate", None), "42.6");
+    assert_eq!(reading(&kb_small_exp, "Download:unit", None), "KB/s");
+    let kb_gig_exp = expanded(&kb_frames[2]);
+    assert_eq!(reading(&kb_gig_exp, "Upload:rate", None), "125000");
+    assert_eq!(reading(&kb_gig_exp, "Download:rate", None), "999999");
+    assert_eq!(reading(&kb_gig_exp, "Download:unit", None), "KB/s");
+    assert_eq!(
+        reading(&kb_gig_exp, "Download:peak", Some(2)),
+        "2500000 KB/s"
+    );
+    assert_eq!(reading(&kb_gig_exp, "Upload:mean", Some(3)), "41683 KB/s");
+
+    set_setting(&mut host, "style", "inline");
+    let kb_inline_offline = snapshot(&host);
+    send(&host, "sample", "7 A 192.0.2.8 0 0");
+    let kb_inline_zero = snapshot(&host);
+    send(&host, "sample", "8 A 192.0.2.8 50 999999000");
+    let kb_inline_max = snapshot(&host);
+    assert_invariant(
+        &[kb_inline_offline, kb_inline_zero, kb_inline_max],
+        0.,
+        true,
+    );
 }
 
 fn check(s: &ActivitySnapshot, rates: [&str; 2], totals: [&str; 2]) -> Layout {

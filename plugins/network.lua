@@ -3,7 +3,7 @@
 @id          network
 @name        网络速度
 @description 主接口网速、出口 IP 与国家或地区、近 24 小时和累计流量
-@version     0.2.8
+@version     0.2.9
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -18,6 +18,16 @@ default = "stacked"
 options = [
     { value = "stacked", label = "上下排列" },
     { value = "inline", label = "左右排列" },
+]
+
+[unit]
+type = "select"
+label = "速度单位"
+default = "auto"
+options = [
+    { value = "auto", label = "自动" },
+    { value = "KB/s", label = "KB/s" },
+    { value = "MB/s", label = "MB/s" },
 ]
 ==/Settings==
 
@@ -82,6 +92,12 @@ local function refresh()
 end
 
 local units = { "", "K", "M", "G", "T", "P", "E" }
+local fixed_units = {
+    ["KB/s"] = { scale = 1000, metric = { 14, 1.5, 43.5, 27.5 }, caption = { 10, 2, 39, 25 } },
+    ["MB/s"] = { scale = 1000000, metric = { p.size.icon, 2, 30, 32 }, caption = { 10, 2, 26, 27 } },
+}
+local auto_cols = { metric = { p.size.icon, 2, 23, 32 }, caption = { 10, 2, 19.5, 27 } }
+
 local function measure(value, suffix)
     -- 十进制单位，按四舍五入后的读数升档，避免紧凑态出现四位整数。
     local n = 1
@@ -92,8 +108,25 @@ local function measure(value, suffix)
     return string.format(digits, value), units[n] .. suffix
 end
 
+local function measure_rate(value)
+    local unit = island.settings.unit
+    local fixed = fixed_units[unit]
+    if not fixed then
+        local digits, label = measure(value, "B/s")
+        return digits, label, auto_cols
+    end
+    value = value / fixed.scale
+    local fmt = value < 9.995 and "%.2f" or value < 99.95 and "%.1f" or "%.0f"
+    return string.format(fmt, value), unit, fixed
+end
+
 local function amount(n, suffix)
     local value, unit = measure(n, suffix or "B")
+    return value .. " " .. unit
+end
+
+local function rate_amount(n)
+    local value, unit = measure_rate(n)
     return value .. " " .. unit
 end
 
@@ -108,10 +141,11 @@ local function direction(icon, tint, label)
 end
 
 local function speed(icon, tint, rate)
-    local value, unit = measure(rate, "B/s")
-    -- 按「999 MB/s」分配列宽。数字和单位分别靠右，切换单位时末位不移动。
-    local function row(style, size, digits, suffix)
-        return ui.hstack { spacing = 2,
+    local value, unit, cols = measure_rate(rate)
+    -- 按所选单位档位分配固定列宽。数字和单位分别靠右，数值变化时整岛宽度与末位均不移动。
+    local function row(style, spec)
+        local size, spacing, digits, suffix = unpack(spec)
+        return ui.hstack { spacing = spacing,
             ui.symbol(icon, { key = icon, size = size, color = tint }),
             ui.zstack { align = "end", frame = { w = digits },
                 text(value, style, color.primary, icon .. ":rate") },
@@ -124,7 +158,7 @@ local function speed(icon, tint, rate)
         text(value, "caption", color.primary, icon .. ":rate"),
         text(unit:gsub("/s$", ""), "caption", tint, icon .. ":unit"),
     }
-    return row("metric", p.size.icon, 23, 32), island.settings.style == "stacked" and row("caption", 10, 19.5, 27), vertical
+    return row("metric", cols.metric), island.settings.style == "stacked" and row("caption", cols.caption), vertical
 end
 
 -- 经纬网只绘制一次，出口变化时只替换地址和位置。
@@ -226,7 +260,7 @@ local function trend(icon, label, tint, history)
     for i, v in ipairs(history) do samples[i] = v / math.max(1, peak) end
     return ui.vstack { frame = { w = "fill" }, spacing = 8, align = "start",
         direction(icon, tint, label),
-        text(amount(peak, "B/s"), "kpi", color.primary, icon .. ":peak", "fill"),
+        text(rate_amount(peak), "kpi", color.primary, icon .. ":peak", "fill"),
         ui.sparkline(samples, { key = icon .. ":trend", transition = "none",
             color = tint, frame = { w = "fill", h = 48 } }),
     }
@@ -260,7 +294,7 @@ local function connection(s)
     local function average(icon, tint, bytes)
         return ui.hstack { spacing = gap.inline, frame = { w = "fill" },
             ui.symbol(icon, { size = p.size.icon, color = tint }),
-            text(elapsed > 0 and amount(bytes / elapsed, "B/s") or "—", "title", tint, icon .. ":mean"),
+            text(elapsed > 0 and rate_amount(bytes / elapsed) or "—", "title", tint, icon .. ":mean"),
         }
     end
     -- 网卡只报告下行链路位速率。瞬时下载按字节计，不能把上传也算进来。
