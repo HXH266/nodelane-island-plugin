@@ -260,6 +260,7 @@ fn lua_wrapper_delivers_batches_validates_arguments_and_masks_callback_errors() 
         }
         callbacks.changed()
         assert(#received == 1 and received[1].added[1].id == "wxid_1")
+        assert(w.activate() == true and last_activated == nil)
         assert(w.activate("wxid_1") == true and last_activated == "wxid_1")
         activate_result = false
         assert(w.activate("wxid_2") == false and last_activated == "wxid_2")

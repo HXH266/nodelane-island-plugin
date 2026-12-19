@@ -32,7 +32,7 @@ function wechat.watch(fn)
 end
 
 function wechat.activate(id)
-  if type(id) ~= "string" or id == "" or id:find("%z") then
+  if id ~= nil and (type(id) ~= "string" or id == "" or id:find("%z")) then
     error("expected a non-empty session id", 2)
   end
   if not worker or closed then return false end

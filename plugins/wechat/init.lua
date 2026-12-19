@@ -3,7 +3,7 @@
 @id          wechat
 @name        微信消息
 @description 通过 UI Automation 读取微信 4.x 会话未读消息，分类提醒并支持点按直达或唤醒微信
-@version     0.1.7
+@version     0.1.8
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -22,7 +22,7 @@ suppress_foreground = { type = "toggle", label = "微信在前台时静默", def
 ==/Settings==
 
 ==Channels==
-inbox = { label = "积压通知", kind = "activity", resident = "on_demand" }
+inbox = { label = "积压通知", kind = "activity", resident = "on_demand", description = "按需模式下仅在有待处理消息时显示带红点的微信图标；设为始终后无消息时也常驻岛上并可一键打开微信。" }
 message = { label = "好友与普通会话", kind = "alert", level = "banner" }
 group = { label = "群消息", kind = "alert", level = "banner" }
 service = { label = "服务号通知", kind = "alert", level = "banner" }
@@ -127,16 +127,32 @@ local function format_row(item)
   }
 end
 
-local function message_view(row)
-  local heading = row.mention and ("[有人@我] " .. row.title) or row.title
-  return {
-    compact = { leading = row.photo.small, trailing = ui.text(heading) },
-    expanded = { size = "s", leading = row.photo.large, center = p.titles(heading, row.body) },
-  }
+local pending, alerts, sequence = {}, {}, 0
+local inbox, publish, dismiss_session
+
+local function close_alert(id)
+  return function()
+    if id and dismiss_session(id) then publish() end
+  end
 end
 
-local pending, alerts, sequence = {}, {}, 0
-local inbox, publish
+local function message_view(row)
+  local heading = row.mention and ("[有人@我] " .. row.title) or row.title
+  local key = row.id and ("close:" .. row.id) or "close"
+  return {
+    compact = { leading = row.photo.small, trailing = ui.text(heading) },
+    expanded = {
+      size = "s",
+      leading = row.photo.large,
+      center = p.titles(heading, row.body),
+      trailing = ui.button(
+        ui.symbol("Dismiss", { size = 14, color = p.color.secondary }),
+        close_alert(row.id),
+        { key = key, accessible_name = "关闭 " .. heading }
+      ),
+    },
+  }
+end
 
 local function remove_pending(id)
   for i, row in ipairs(pending) do
@@ -182,13 +198,34 @@ local function entry(row)
   }
 end
 
+local plain_icon = ui.zstack { key = "source", align = "end", frame = { w = "fit" }, wx.small }
 local badge = ui.zstack {
   key = "source", align = "end", frame = { w = "fit" }, wx.small,
   ui.progress(1, { color = p.color.destructive, frame = { w = 8, h = 8 } }),
 }
 
 local function inbox_view(s)
-  local count, mentions, pages = #s.rows, 0, { key = "pages" }
+  local count = #s.rows
+  if count == 0 then
+    return {
+      active = false,
+      compact = { leading = plain_icon, vertical = plain_icon },
+      minimal = plain_icon,
+      expanded = {
+        size = "s",
+        leading = ui.zstack { key = "source", wx.large },
+        center = ui.vstack {
+          align = "start", spacing = 2,
+          ui.text("微信通知", { style = "title" }),
+          ui.text("暂无待处理消息", { style = "subtitle", color = p.color.secondary }),
+        },
+        trailing = ui.button(ui.text("打开微信"), function() wechat.activate() end,
+          { key = "open_main", frame = { w = 78, h = 36 }, accessible_name = "打开微信主窗口" }),
+      },
+    }
+  end
+
+  local mentions, pages = 0, { key = "pages" }
   for _, row in ipairs(s.rows) do
     if row.mention then mentions = mentions + 1 end
   end
@@ -219,9 +256,7 @@ local function inbox_view(s)
 end
 
 publish = function()
-  if #pending == 0 then
-    if inbox then inbox:finish(); inbox = nil end
-  elseif inbox then
+  if inbox then
     inbox:set { rows = pending }
   else
     inbox = island.activity { id = "inbox", channel = "inbox", accent = green, state = { rows = pending }, view = inbox_view }
@@ -259,7 +294,7 @@ local function dismiss_alert(id)
   end
 end
 
-local function dismiss_session(id)
+dismiss_session = function(id)
   dismiss_alert(id)
   return remove_pending(id) ~= nil
 end
@@ -325,6 +360,8 @@ island.on("settings", function(next_settings)
   end
   if changed then publish() end
 end)
+
+publish()
 
 wechat.watch(function(batch)
   local changed = false

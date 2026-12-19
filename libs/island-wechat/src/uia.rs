@@ -158,57 +158,67 @@ impl Monitor {
         self.main_window.is_some()
     }
 
-    pub fn poll(&mut self, ctx: &UiaContext, now: Instant) -> Batch {
-        let Some(hwnd) = self.ensure_main_window(ctx, now, false) else {
-            return Batch::default();
+    pub fn poll(&mut self, ctx: &UiaContext, now: Instant) -> (Batch, bool) {
+        // 允许附着关闭到系统托盘的主窗口，以便提前挂载进程级 SHOW/NAMECHANGE 钩子并保持会话检测。
+        let Some(hwnd) = self.ensure_main_window(ctx, now, true) else {
+            return (Batch::default(), false);
         };
-        // SAFETY: 仅查询窗口可见性与挂起标记，不解引用句柄。
-        if unsafe {
-            (!IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool())
-                || IsHungAppWindow(hwnd).as_bool()
-        } {
+        // SAFETY: 仅查询窗口挂起标记，不解引用句柄。
+        if unsafe { IsHungAppWindow(hwnd).as_bool() } {
             self.session_list = None;
-            return Batch::default();
+            return (Batch::default(), false);
         }
 
+        let rect_before = current_window_rect(hwnd);
         let Some((list, sessions, rects)) = self.read_sessions(ctx, hwnd) else {
-            return Batch::default();
+            return (Batch::default(), false);
         };
+        let rect_after = current_window_rect(hwnd);
+
         let is_foreground = self.is_target_foreground(hwnd);
         let mut batch = self
             .detector
             .update(&sessions, now, local_clock_minutes(), is_foreground);
 
-        let urgent = batch
-            .added
-            .iter()
-            .chain(batch.updated.iter())
-            .any(|item| self.avatars.get(&item.id).is_none());
-        let rows: Vec<AvatarRow<'_>> = sessions
-            .iter()
-            .zip(rects.iter())
-            .map(|(s, &rect)| AvatarRow {
-                key: &s.key,
-                rect,
-                clean: s.unread_count() == 0,
-            })
-            .collect();
-        if self.avatars.has_candidates(&rows, now, urgent)
-            && let Ok(list_rect) = unsafe { list.CurrentBoundingRectangle() }
+        let mut need_retry = false;
+        let window_drawable =
+            unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+        if window_drawable
+            && let Some(win_rect) = rect_after
+            && rect_before == Some(win_rect)
         {
-            self.avatars
-                .refresh_from_window(hwnd, list_rect, &rows, now);
+            let urgent = batch
+                .added
+                .iter()
+                .chain(batch.updated.iter())
+                .any(|item| self.avatars.get(&item.id).is_none());
+            let rows: Vec<AvatarRow<'_>> = sessions
+                .iter()
+                .zip(rects.iter())
+                .map(|(s, &rect)| AvatarRow {
+                    key: &s.key,
+                    rect,
+                    // 免打扰或刚触发未读的红点行可能无数字计数，不能误标为 clean 固化红点角标。
+                    clean: s.unread_count() == 0 && !s.mention && !self.detector.is_active(&s.key),
+                })
+                .collect();
+            if self.avatars.has_candidates(&rows, now, urgent) {
+                let list_rect = unsafe { list.CurrentBoundingRectangle() }.unwrap_or_default();
+                need_retry = self
+                    .avatars
+                    .refresh_from_window(hwnd, win_rect, list_rect, &rows, now);
+            }
         }
 
         for item in batch.added.iter_mut().chain(batch.updated.iter_mut()) {
             item.avatar = self.avatars.get(&item.id);
         }
-        batch
+        (batch, need_retry)
     }
 
     pub fn activate(&mut self, ctx: &UiaContext, session_key: &str) -> bool {
         let now = Instant::now();
-        let Some(hwnd) = self.ensure_main_window(ctx, now, true) else {
+        let Some(hwnd) = self.ensure_main_window(ctx, now, false) else {
             return false;
         };
         if self.main_pid != 0 {
@@ -267,7 +277,7 @@ impl Monitor {
         &mut self,
         ctx: &UiaContext,
         now: Instant,
-        allow_hidden: bool,
+        respect_cooldown: bool,
     ) -> Option<HWND> {
         if let Some(hwnd) = self.main_window {
             // SAFETY: 校验缓存窗口句柄是否仍然存活。
@@ -277,7 +287,7 @@ impl Monitor {
             self.reset_window();
         }
 
-        if !allow_hidden
+        if respect_cooldown
             && self
                 .last_search
                 .is_some_and(|t| now.saturating_duration_since(t) < WINDOW_SEARCH_COOLDOWN)
@@ -299,7 +309,7 @@ impl Monitor {
                 None
             }
             TargetFilter::Weixin => {
-                let (hwnd, pid, list) = discover_weixin_main_window(ctx, allow_hidden)?;
+                let (hwnd, pid, list) = discover_weixin_main_window(ctx)?;
                 self.main_window = Some(hwnd);
                 self.main_pid = pid;
                 self.session_list = list;
@@ -744,6 +754,13 @@ fn parse_cached_items(items: &[IUIAutomationElement]) -> (Vec<ParsedSession>, Ve
     (sessions, rects)
 }
 
+fn current_window_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    // SAFETY: 读取当前窗口物理屏幕矩形，用于检测 UIA 采样期间窗口是否被拖动或缩放。
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
+}
+
 fn cached_is_selected(item: &IUIAutomationElement) -> bool {
     // SAFETY: 读取预先通过 CacheRequest 拉回本地的布尔属性。
     unsafe { item.GetCachedPropertyValue(UIA_SelectionItemIsSelectedPropertyId) }
@@ -778,22 +795,15 @@ fn contains_ascii_ignore_case_u16(haystack: &[u16], needle: &[u8]) -> bool {
 
 fn discover_weixin_main_window(
     ctx: &UiaContext,
-    allow_hidden: bool,
 ) -> Option<(HWND, u32, Option<IUIAutomationElement>)> {
     struct ScanContext {
-        allow_hidden: bool,
         pids: HashMap<u32, bool>,
         candidates: Vec<(HWND, u32)>,
     }
 
     unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        // SAFETY: lparam 指向当前栈帧上的 ScanContext。先过滤可见性与类名，最后才调用 OpenProcess。
+        // SAFETY: lparam 指向当前栈帧上的 ScanContext。先过滤类名，最后才调用 OpenProcess。
         let scan = unsafe { &mut *(lparam.0 as *mut ScanContext) };
-        unsafe {
-            if !scan.allow_hidden && !IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
-                return BOOL(1);
-            }
-        }
         if !window_looks_like_qt_or_mmui(hwnd) {
             return BOOL(1);
         }
@@ -811,14 +821,20 @@ fn discover_weixin_main_window(
     }
 
     let mut scan = ScanContext {
-        allow_hidden,
         pids: HashMap::new(),
         candidates: Vec::new(),
     };
     // SAFETY: 同步枚举顶层窗口。
     let _ = unsafe { EnumWindows(Some(enum_window), LPARAM((&raw mut scan) as isize)) };
 
-    let mut fallback: Option<(HWND, u32, Option<IUIAutomationElement>)> = None;
+    type FallbackCandidate = ((bool, bool, bool), HWND, u32, Option<IUIAutomationElement>);
+    let mut fallback: Option<FallbackCandidate> = None;
+    let mut consider_fallback =
+        |rank: (bool, bool, bool), hwnd: HWND, pid: u32, list: Option<IUIAutomationElement>| {
+            if fallback.as_ref().is_none_or(|(best, ..)| rank > *best) {
+                fallback = Some((rank, hwnd, pid, list));
+            }
+        };
     for (hwnd, pid) in scan.candidates {
         if is_window_cloaked(hwnd) || unsafe { IsHungAppWindow(hwnd).as_bool() } {
             continue;
@@ -827,7 +843,7 @@ fn discover_weixin_main_window(
             unsafe { IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() };
         let large_shell = normal_window_size(hwnd).is_some_and(|(w, h)| w >= 500 && h >= 350);
 
-        if visible_or_iconic {
+        if visible_or_iconic || large_shell {
             poke_qt_accessibility(hwnd);
             if let Ok(root) = unsafe { ctx.uia.ElementFromHandle(hwnd) } {
                 let uia_class = bstr(unsafe { root.CurrentClassName() });
@@ -836,15 +852,20 @@ fn discover_weixin_main_window(
                     return Some((hwnd, pid, list));
                 }
                 let non_main_mmui = uia_class.starts_with("mmui::");
-                if !non_main_mmui && (large_shell || list.is_some()) && fallback.is_none() {
-                    fallback = Some((hwnd, pid, list));
+                if !non_main_mmui && (large_shell || list.is_some()) {
+                    consider_fallback(
+                        (list.is_some(), visible_or_iconic, large_shell),
+                        hwnd,
+                        pid,
+                        list,
+                    );
                 }
+            } else if large_shell {
+                consider_fallback((false, visible_or_iconic, true), hwnd, pid, None);
             }
-        } else if large_shell && fallback.is_none() {
-            fallback = Some((hwnd, pid, None));
         }
     }
-    fallback
+    fallback.map(|(_, hwnd, pid, list)| (hwnd, pid, list))
 }
 
 fn is_weixin_process(pid: u32) -> bool {
@@ -874,7 +895,7 @@ fn is_weixin_process(pid: u32) -> bool {
     }
 }
 
-fn is_window_cloaked(hwnd: HWND) -> bool {
+pub(crate) fn is_window_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
     // SAFETY: 读取 DWM 4 字节整数属性。
     unsafe {
@@ -1030,7 +1051,7 @@ mod tests {
         let mut monitor = Monitor::new(TargetFilter::Window(shell));
         let t0 = Instant::now();
 
-        assert!(monitor.poll(&ctx, t0).is_empty());
+        assert!(monitor.poll(&ctx, t0).0.is_empty());
 
         let updated = encode_wide("小林\n[2条]\n明天一起去骑车吗？\n10:42");
         unsafe {
@@ -1042,7 +1063,7 @@ mod tests {
                 Some(LPARAM(updated.as_ptr() as isize)),
             );
         }
-        let b1 = monitor.poll(&ctx, t0 + Duration::from_secs(1));
+        let (b1, _) = monitor.poll(&ctx, t0 + Duration::from_secs(1));
         assert_eq!(b1.added.len(), 1);
         assert_eq!(b1.added[0].id, "小林");
         assert_eq!(b1.added[0].body, "明天一起去骑车吗？");

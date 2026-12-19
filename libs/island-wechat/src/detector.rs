@@ -127,6 +127,10 @@ impl SessionDetector {
         self.recent_new.remove(id);
     }
 
+    pub fn is_active(&self, id: &str) -> bool {
+        self.sessions.get(id).is_some_and(|entry| entry.active)
+    }
+
     pub fn update(
         &mut self,
         current: &[ParsedSession],

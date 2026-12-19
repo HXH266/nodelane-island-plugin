@@ -100,10 +100,14 @@ extern "C-unwind" fn poll(lua: Lua) -> c_int {
 }
 
 extern "C-unwind" fn activate(lua: Lua) -> c_int {
-    let id = match lua.text(2) {
-        Ok(id) if !id.is_empty() => id,
-        Ok(_) => return lua.finish(Err(c"expected a non-empty session id")),
-        Err(err) => return lua.finish(Err(err)),
+    let id = if lua.kind(2) <= 0 {
+        String::new()
+    } else {
+        match lua.text(2) {
+            Ok(id) if !id.is_empty() => id,
+            Ok(_) => return lua.finish(Err(c"expected a non-empty session id")),
+            Err(err) => return lua.finish(Err(err)),
+        }
     };
     let ok = {
         let _busy = BusyGuard::enter(lua);

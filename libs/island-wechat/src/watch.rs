@@ -30,10 +30,9 @@ use windows::{
 const ATTACHED_POLL_MS: u32 = 1200;
 const DETACHED_POLL_MS: u32 = 2500;
 const DEBOUNCE_MS: u32 = 80;
-const MIN_POLL_GAP: Duration = Duration::from_millis(80);
+const AVATAR_RETRY_MS: u32 = 250;
+const MAX_AVATAR_RETRIES: u8 = 3;
 const ACTIVATE_TIMEOUT: Duration = Duration::from_millis(1200);
-const TIMER_PERIODIC: usize = 1;
-const TIMER_DEBOUNCE: usize = 2;
 
 #[derive(Default)]
 struct Shared {
@@ -64,8 +63,8 @@ unsafe extern "system" fn on_win_event(
     _: HWINEVENTHOOK,
     event: u32,
     window: HWND,
-    _: i32,
-    _: i32,
+    id_object: i32,
+    id_child: i32,
     _: u32,
     _: u32,
 ) {
@@ -74,12 +73,20 @@ unsafe extern "system" fn on_win_event(
             return;
         };
         let attached_pid = target.pid.load(Ordering::Relaxed);
-        if event == EVENT_SYSTEM_FOREGROUND {
+        if event == EVENT_OBJECT_SHOW {
+            // 仅响应顶层 Qt/mmui 窗口显示，忽略光标闪烁、气泡与列表子项引发的高频子对象 SHOW。
+            if id_object != OBJID_WINDOW.0
+                || id_child != CHILDID_SELF as i32
+                || window.is_invalid()
+                || !window_looks_like_qt_or_mmui(window)
+            {
+                return;
+            }
+        } else if event == EVENT_SYSTEM_FOREGROUND {
             if window.is_invalid() {
                 return;
             }
             if attached_pid == 0 {
-                // 未附着时仅在新前台窗口属于 Qt/mmui 类名时才尝试即时附着，忽略普通软件切窗。
                 if !window_looks_like_qt_or_mmui(window) {
                     return;
                 }
@@ -239,19 +246,18 @@ fn run_loop(
 
     let mut msg = MSG::default();
     let mut periodic_ms = DETACHED_POLL_MS;
-    // SAFETY: 先创建消息队列并挂载低频兜底定时器，再公布线程号。
+    // SAFETY: 先创建消息队列并公布线程号，再按 hWnd=NULL 规范（nIDEvent=0）挂载低频兜底定时器。
     let mut periodic_timer = unsafe {
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-        let id = SetTimer(None, TIMER_PERIODIC, periodic_ms, None);
         ready.send(GetCurrentThreadId()).ok()?;
-        id
+        SetTimer(None, 0, periodic_ms, None)
     };
     let mut debounce_timer: usize = 0;
+    let mut avatar_retries: u8 = 0;
 
     let mut monitor = Monitor::new(TargetFilter::Weixin);
-    let mut last_poll = Instant::now();
     {
-        let _ = monitor.poll(&ctx, last_poll);
+        let _ = monitor.poll(&ctx, Instant::now());
         let pid = monitor.attached_pid();
         pid_atom.store(pid, Ordering::Relaxed);
         ProcessHooks::sync(&mut proc_hooks, pid);
@@ -259,19 +265,24 @@ fn run_loop(
 
     // SAFETY: 本线程独占消息循环，退出前清理定时器、卸钩并释放 COM 对象。
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-        let mut timer_fired = msg.message == WM_TIMER;
-        let mut debounce_fired = msg.message == WM_TIMER && msg.wParam.0 == debounce_timer;
+        let mut periodic_fired =
+            msg.message == WM_TIMER && periodic_timer != 0 && msg.wParam.0 == periodic_timer;
+        let mut debounce_fired =
+            msg.message == WM_TIMER && debounce_timer != 0 && msg.wParam.0 == debounce_timer;
         unsafe { DispatchMessageW(&msg) };
 
         unsafe {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
-                    cleanup_timers(periodic_timer, debounce_timer);
+                    disarm_thread_timer(&mut periodic_timer);
+                    disarm_thread_timer(&mut debounce_timer);
                     return Some(());
                 }
                 if msg.message == WM_TIMER {
-                    timer_fired = true;
-                    if msg.wParam.0 == debounce_timer {
+                    if periodic_timer != 0 && msg.wParam.0 == periodic_timer {
+                        periodic_fired = true;
+                    }
+                    if debounce_timer != 0 && msg.wParam.0 == debounce_timer {
                         debounce_fired = true;
                     }
                 }
@@ -300,32 +311,22 @@ fn run_loop(
             let pid = monitor.attached_pid();
             pid_atom.store(pid, Ordering::Relaxed);
             ProcessHooks::sync(&mut proc_hooks, pid);
-            // 先立即回传结果释放 Lua 线程，再通过防抖定时器异步补刷状态与头像缓存。
             let _ = tx.send(ok);
             woke_window = ok;
         }
 
-        if debounce_fired && debounce_timer != 0 {
-            unsafe {
-                let _ = KillTimer(None, debounce_timer);
-            }
-            debounce_timer = 0;
+        if debounce_fired {
+            disarm_thread_timer(&mut debounce_timer);
         }
 
-        let now = Instant::now();
-        let mut should_poll = debounce_fired || (timer_fired && debounce_timer == 0);
-        if dirty || woke_window {
-            if now.saturating_duration_since(last_poll) >= MIN_POLL_GAP && debounce_timer == 0 {
-                should_poll = true;
-            } else if debounce_timer == 0 {
-                // 合并 80ms 内的连续界面重绘/滚动事件，杜绝高频跨进程 UIA 查询风暴。
-                debounce_timer = unsafe { SetTimer(None, TIMER_DEBOUNCE, DEBOUNCE_MS, None) };
-            }
+        let should_poll = debounce_fired || (periodic_fired && debounce_timer == 0);
+        if (dirty || woke_window) && debounce_timer == 0 && !should_poll {
+            // 经过 80ms 合并窗口再采样，既消除高频 UIA 风暴，又确保 Qt 已完成新会话行 VSync 提交。
+            arm_thread_timer(&mut debounce_timer, DEBOUNCE_MS);
         }
 
         if should_poll {
-            last_poll = Instant::now();
-            let batch = monitor.poll(&ctx, last_poll);
+            let (batch, need_avatar_retry) = monitor.poll(&ctx, Instant::now());
             let pid = monitor.attached_pid();
             pid_atom.store(pid, Ordering::Relaxed);
             ProcessHooks::sync(&mut proc_hooks, pid);
@@ -343,30 +344,45 @@ fn run_loop(
                 }
             }
 
+            // 窗口刚从托盘/最小化恢复尚未完成首帧渲染时，最多补采 3 次。
+            if need_avatar_retry && avatar_retries < MAX_AVATAR_RETRIES {
+                avatar_retries += 1;
+                if debounce_timer == 0 {
+                    arm_thread_timer(&mut debounce_timer, AVATAR_RETRY_MS);
+                }
+            } else if !need_avatar_retry {
+                avatar_retries = 0;
+            }
+
             let desired_ms = if monitor.is_attached() {
                 ATTACHED_POLL_MS
             } else {
                 DETACHED_POLL_MS
             };
-            if desired_ms != periodic_ms {
+            if desired_ms != periodic_ms || periodic_timer == 0 {
                 periodic_ms = desired_ms;
-                periodic_timer = unsafe { SetTimer(None, periodic_timer, periodic_ms, None) };
+                arm_thread_timer(&mut periodic_timer, periodic_ms);
             }
         }
     }
 
-    cleanup_timers(periodic_timer, debounce_timer);
+    disarm_thread_timer(&mut periodic_timer);
+    disarm_thread_timer(&mut debounce_timer);
     Some(())
 }
 
-fn cleanup_timers(periodic: usize, debounce: usize) {
-    // SAFETY: 仅销毁当前线程创建的消息队列定时器。
-    unsafe {
-        if periodic != 0 {
-            let _ = KillTimer(None, periodic);
+fn arm_thread_timer(slot: &mut usize, delay_ms: u32) {
+    disarm_thread_timer(slot);
+    // SAFETY: hWnd=NULL 时传 nIDEvent=0 创建新定时器，避免 ID 碰撞或旧句柄泄漏。
+    *slot = unsafe { SetTimer(None, 0, delay_ms, None) };
+}
+
+fn disarm_thread_timer(slot: &mut usize) {
+    if *slot != 0 {
+        // SAFETY: 仅销毁当前线程创建的定时器。
+        unsafe {
+            let _ = KillTimer(None, *slot);
         }
-        if debounce != 0 {
-            let _ = KillTimer(None, debounce);
-        }
+        *slot = 0;
     }
 }

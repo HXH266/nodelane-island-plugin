@@ -29,9 +29,9 @@ local wechat = {}
 function wechat.watch(callback) end
 
 ---唤醒并直达微信 4.x 目标会话（单次点击只置前一个窗口，不移动系统鼠标光标）：
----若目标会话已作为独立聊天小窗打开，则仅还原并置前该独立聊天窗；
----否则还原并置前微信主窗口，若目标会话在左侧首屏可见列表中，则通过 UIA 选中或基于 UIA 行坐标发送无光标客户区点击直接切到该会话；若已滚出首屏则仅唤醒主窗口。
----@param id string # `WeChatMessage.id` 非空会话标识。
+---省略 `id` 时仅还原并置前微信主窗口；传入 `id` 时，若目标会话已作为独立聊天小窗打开则仅置前该小窗，
+---否则置前主窗口并在左侧首屏可见列表中切到该会话（已滚出首屏则仅唤醒主窗口）。
+---@param id? string # 可选的非空 `WeChatMessage.id` 会话标识；省略时仅唤醒微信主窗口。
 ---@return boolean ok # 成功置前目标独立聊天窗或微信主窗口时返回 true，微信未运行或无主窗口时返回 false。
 function wechat.activate(id) end
 
