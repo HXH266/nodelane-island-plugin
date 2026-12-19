@@ -52,4 +52,6 @@ Copy-Item .\plugins\notes.store\icon.png "$dir\notes.store"
 
 `lua_c/` 和 `native_counter/` 需要先[编译原生示例](native.md)。不要直接监听整个 `sdk/examples/`。
 
+[网易邮箱大师](netease-mailmaster.md) 通过本地索引显示未读邮件，在客户端中回复，可选用 IMAP 同步单封已读。
+
 [开发指南](../index.md) · [发行插件](plugins.md)
