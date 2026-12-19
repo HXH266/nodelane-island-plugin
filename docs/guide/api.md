@@ -28,6 +28,7 @@
 - 事件更新状态，`view` 只构建视图。同一对象和操作保持 Key，切换目标时换 Key。动效交给宿主。
 - 宿主 `0.4.4` 起，`ui.pager` 可用 `on_change(page, key)` 接收用户翻页后的页码和页根 Key。首次展开和刷新不通知。见[正在播放](../examples/plugins.md#正在播放)。
 - 宿主 `0.4.7` 起，`ui.pager` 可用 `initial_page` 指定首显页，页码从 1 开始。按页根 Key 找到对应页码即可恢复位置，无需重排；命中 `open_from` 时优先直达。见 [AI 额度](../examples/quota.md#切换与刷新)。
+- 宿主 `0.4.9` 起，`ui.canvas` 可用 `on_hover(x, y)` 接收指针在可见画布内的归一化坐标（`0..1`），移出、翻页或收起时回传 `nil, nil`。见[股票与期货](../examples/stocks.md)。
 - `island.preview(fn)` 复用同一构建函数。请求从入队起限时 300 ms，可能早于偏好页挂载。不要发请求或执行动作，未实现的渠道返回 `nil`。
 
 ## 编辑偏好

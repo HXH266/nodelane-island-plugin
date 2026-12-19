@@ -20,7 +20,7 @@ use island_core::{
     arbiter::Owner,
     layout::{self, CompactKind, Layout, Monospace, Paint, Slot},
     prefs::SettingValue,
-    stage::StageEvent,
+    stage::{CanvasHover, StageEvent},
     view::{CanvasOp, ViewKind},
 };
 use island_script::{PluginEvent, PluginHost, UnloadResult};
@@ -171,6 +171,23 @@ fn has(v: &Layout, text: &str) -> bool {
         .any(|p| matches!(&p.paint, Paint::Text(t) if t.text.content.contains(text)))
 }
 
+fn hover_chart(host: &PluginHost, v: &Layout, point: Option<(f32, f32)>) {
+    let canvas = v
+        .primitives
+        .iter()
+        .find(|p| {
+            p.path.slot == Slot::Bottom
+                && matches!(&p.paint, Paint::Canvas(c) if (c.width, c.height) == (320., 118.))
+        })
+        .expect("缺少详情分时画布");
+    assert!(host.route(StageEvent::CanvasHover(CanvasHover {
+        owner: Owner::Activity(activity_id()),
+        node: canvas.id.clone(),
+        path: canvas.path.clone(),
+        point,
+    })));
+}
+
 fn triggered(host: &PluginHost, prices: &str) -> AlertSnapshot {
     step(host, "tick");
     assert!(host.send(
@@ -238,10 +255,17 @@ fn quotes_selection_minute_cancellation_and_unload() {
     assert!(has(&compact, "平安银行") && has(&compact, "+1.00%"));
     step(&host, "expect sz000001,sh510300,sh000001,bj920001");
     present(&host, Some(Presentation::Expanded));
-    let v = view_after(&host, "expect sz000001");
-    click(&host, &v, "关注沪深300ETF");
+    // 首屏九宫格热力砖块一次容纳最多 9 只自选，不预先发分时请求；4 只标的同屏直接可见。
+    let ov = view_after(&host, "no_min");
+    assert!(
+        has(&ov, "自选总览") && has(&ov, "涨 2") && has(&ov, "BJ920001") && has(&ov, "暂无报价")
+    );
+    click(&host, &ov, "查看平安银行");
+    let bank = view_after(&host, "expect sz000001");
+    // 详情页内无需退回总览，直接点下一只自选切换到沪深300ETF 并撤回上一只分时请求。
+    click(&host, &bank, "下一只自选");
     let fund = view_after(&host, "expect sh510300");
-    assert!(has(&fund, "4.030") && has(&fund, "SH510300"));
+    assert!(has(&fund, "4.030") && has(&fund, "SH510300") && has(&fund, "2/4"));
     assert!(step(&host, "late {}").is_none());
     let v = view_after(
         &host,
@@ -252,15 +276,21 @@ fn quotes_selection_minute_cancellation_and_unload() {
             .iter()
             .any(|p| p.path.slot == Slot::Bottom && matches!(p.paint, Paint::Canvas(_)))
     );
-    click(&host, &v, "下一组自选");
-    let missing = view_after(&host, "expect sh510300");
+    click(&host, &v, "返回自选总览");
+    let ov = view_after(&host, "no_min");
+    click(&host, &ov, "查看BJ920001");
+    let missing = view_after(&host, "no_min");
     assert!(has(&missing, "BJ920001") && has(&missing, "暂无报价"));
-    click(&host, &missing, "上一组自选");
+    click(&host, &missing, "返回自选总览");
+    let ov = view_after(&host, "no_min");
+    click(&host, &ov, "查看平安银行");
     view_after(&host, "expect sz000001");
     present(&host, None);
     assert!(step(&host, "late {}").is_none());
+    // 重新展开回到首屏自选总览。
     present(&host, Some(Presentation::Expanded));
-    let v = view_after(&host, "expect sz000001");
+    let v = view_after(&host, "no_min");
+    assert!(has(&v, "自选总览"));
     click(&host, &v, "刷新行情");
     step(&host, "expect sz000001,sh510300,sh000001,bj920001");
     // 设置清空同时撤回两种请求和计时器。再次启用，在请求中直接卸载。
@@ -280,17 +310,23 @@ fn empty_minutes_survive_switching_away_and_back() {
     let mut host = f.start();
     step(&host, "quotes 10.10 4.030");
     present(&host, Some(Presentation::Expanded));
+    let ov = view_after(&host, "no_min");
+    click(&host, &ov, "查看平安银行");
     assert!(has(&view_after(&host, "expect sz000001"), "正在获取分时"));
     let empty = view_after(
         &host,
         r#"minutes {"code":0,"data":{"sz000001":{"data":{"date":"20261217","data":[]}}}}"#,
     );
     assert!(has(&empty, "暂无分时"));
-    click(&host, &empty, "关注沪深300ETF");
+    click(&host, &empty, "返回自选总览");
+    let ov = view_after(&host, "no_min");
+    click(&host, &ov, "查看沪深300ETF");
     let fund = view_after(&host, "expect sh510300");
-    click(&host, &fund, "关注平安银行");
+    click(&host, &fund, "返回自选总览");
+    let ov = view_after(&host, "no_min");
+    click(&host, &ov, "查看平安银行");
     // 一分钟内切回不重发请求，仍应显示空态。
-    assert!(has(&view_after(&host, "expect sh510300"), "暂无分时"));
+    assert!(has(&view_after(&host, "no_min"), "暂无分时"));
     assert_eq!(host.unload("stocks"), UnloadResult::Exited);
 }
 
@@ -307,15 +343,17 @@ watchlist = [
     let mut host = f.start();
     step(&host, "expect r_hk00700,r_usBRK.B,sz000001");
     let v = view_after(&host, "quotes mixed");
-    assert!(has(&v, "00700.HK") && has(&v, "HKD") && has(&v, "10.150"));
+    assert!(has(&v, "腾讯控股") && has(&v, "HKD") && has(&v, "10.150") && has(&v, "伯克希尔B"));
     present(&host, Some(Presentation::Expanded));
+    let ov = view_after(&host, "no_min");
+    click(&host, &ov, "查看腾讯控股");
     step(&host, "expect hk00700");
     let v = view_after(
         &host,
         r#"minutes {"code":0,"data":{"hk00700":{"data":{"date":"20261217","data":["0930 10 1","1200 10.1 2","1300 10.1 2","1600 10.15 3"]}}}}"#,
     );
-    assert!(has(&v, "12:00 / 13:00") && has(&v, "16:00"));
-    click(&host, &v, "关注伯克希尔B");
+    assert!(has(&v, "00700.HK") && has(&v, "12:00 / 13:00") && has(&v, "16:00"));
+    click(&host, &v, "下一只自选");
     let v = view_after(&host, "expect usBRK.B");
     assert!(has(&v, "BRK.B.US") && has(&v, "USD") && has(&v, "16:04 ET") && has(&v, "收盘"));
     // 391 个点含正午与收盘；复用 A 股的午休或长度上限都会让整张图消失。
@@ -329,7 +367,9 @@ watchlist = [
             .replace("LINES", &lines),
     );
     assert!(has(&v, "美东时间") && has(&v, "16:00"));
-    // 北京 11:45 只有港股还在交易，不能把其他市场当缺报，也不应重拉美股分时。
+    // 返回总览：北京 11:45 只有港股还在交易，不能把其他市场当缺报，也不应重拉美股分时。
+    click(&host, &v, "返回自选总览");
+    let _ = view_after(&host, "no_min");
     step(&host, "tick 1797479100");
     step(&host, "expect r_hk00700");
     let v = view_after(&host, "quotes hk 10.200 2026/12/17 11:45:00");
@@ -359,7 +399,9 @@ fn us_alerts_survive_beijing_midnight_and_expire_at_eastern_midnight() {
     let mut host = f.start();
     step(&host, "quotes us 10.00 2026-12-16 16:04:26");
     step(&host, "tick 1797523185");
-    let v = view_after(&host, "quotes us 10.00 2026-12-17 10:59:45");
+    let ov = view_after(&host, "quotes us 10.00 2026-12-17 10:59:45");
+    click(&host, &ov, "查看伯克希尔B");
+    let v = view_after(&host, "no_min");
     click(&host, &v, "今日盯住涨跌幅 3%");
     let a = triggered(&host, "us 10.31 2026-12-17 11:00:00");
     let v = banner(&a);
@@ -367,7 +409,8 @@ fn us_alerts_survive_beijing_midnight_and_expire_at_eastern_midnight() {
     step(&host, "tick 1797541320");
     step(&host, "lunch");
     let v = view_after(&host, "tick 1797570000");
-    assert!(has(&v, "±3%") && has(&v, "盘前"));
+    let _ = button(&v, "今日盯住涨跌幅 3%");
+    assert!(has(&v, "盯盘") && has(&v, "盘前"));
     assert_eq!(host.unload("stocks"), UnloadResult::Exited);
 }
 
@@ -403,7 +446,7 @@ fn threshold_edges_grouping_quiet_day_and_recovery() {
     let f = fixture(WATCH);
     let mut host = f.start();
     let v = view_after(&host, "quotes 10.30 4.000");
-    click(&host, &v, "关注沪深300ETF");
+    click(&host, &v, "查看沪深300ETF");
     let v = view_after(&host, "tick");
     click(&host, &v, "今日盯住涨跌幅 3%");
     view_after(&host, "quotes 10.00 4.000");
@@ -415,7 +458,7 @@ fn threshold_edges_grouping_quiet_day_and_recovery() {
         AlertEndReason::Activated
     )));
     let v = view_after(&host, "tick");
-    assert!(has(&v, "SZ000001"));
+    assert!(has(&v, "SZ000001") && has(&v, "总览"));
     step(&host, "quotes 10.00 4.000");
     step(&host, "tick");
     step(&host, "quotes 10.21 4.130");
@@ -442,7 +485,7 @@ fn threshold_edges_grouping_quiet_day_and_recovery() {
         toggle: None,
     }));
     let lunch = view_after(&host, "tick 1797478500");
-    assert!(has(&lunch, "午休") && has(&lunch, "已静音"));
+    assert!(has(&lunch, "午休") && has(&lunch, "静音"));
     step(&host, "lunch");
     step(&host, "delay 5100");
     step(&host, "tick 1797559200");
@@ -454,7 +497,7 @@ fn threshold_edges_grouping_quiet_day_and_recovery() {
     assert!(has(&future, "上次报价") && !has(&future, "10.60"));
     step(&host, "tick");
     let v = view_after(&host, "quotes 10.00 4.000");
-    assert!(has(&v, "提醒中"));
+    assert!(has(&v, "提醒"));
     let a = triggered(&host, "10.25 4.150");
     let v = banner(&a);
     assert!(has(&v, "平安银行") && has(&v, "涨至 10.2") && has(&v, "涨幅达 2%"));
@@ -579,7 +622,7 @@ fn chart_paths(v: &Layout) -> usize {
         .iter()
         .find_map(|p| match &p.paint {
             Paint::Canvas(c)
-                if p.path.slot == Slot::Bottom && (c.width, c.height) == (320., 74.) =>
+                if p.path.slot == Slot::Bottom && (c.width, c.height) == (320., 118.) =>
             {
                 Some(
                     c.ops
@@ -631,6 +674,9 @@ watchlist = [
     assert!(matches!(next(&host), HostCommand::Upsert(r) if r.id.id.as_ref() == "receipt"));
 
     present(&host, Some(Presentation::Expanded));
+    let ov = view_after(&host, "no_min");
+    assert!(has(&ov, "自选总览") && has(&ov, "涨 5") && has(&ov, "IF2701"));
+    click(&host, &ov, "查看平安银行");
     let _ = view_after(&host, "expect sz000001");
     // 股票分时含填充面 + 价格单线（2 个 Path），期货另叠画均价线（3 个 Path）。
     let v = view_after(
@@ -640,8 +686,8 @@ watchlist = [
     assert_eq!(chart_paths(&v), 2);
     assert!(has(&v, "昨收"));
 
-    // 切到沪金主连：验证昨结标签、+0.44%、CNY、提醒中铃铛，以及分时填充 + 均价线 + 价格线（3 个 Path）。
-    click(&host, &v, "关注沪金主连");
+    // 详情页直接点下一只自选切到沪金主连：验证昨结标签、+0.44%、CNY、提醒铃铛，以及分时填充 + 均价线 + 价格线（3 个 Path）。
+    click(&host, &v, "下一只自选");
     let v = view_after(&host, "expect AU0");
     assert!(
         has(&v, "沪金主连")
@@ -649,7 +695,8 @@ watchlist = [
             && has(&v, "CNY")
             && has(&v, "昨结")
             && has(&v, "+0.44%")
-            && has(&v, "提醒中")
+            && has(&v, "提醒")
+            && has(&v, "2/5")
     );
     let v = view_after(
         &host,
@@ -658,10 +705,11 @@ watchlist = [
     assert_eq!(chart_paths(&v), 3);
     assert!(has(&v, "21:00") && has(&v, "02:30 / 09:00") && has(&v, "15:00"));
 
-    // 切到 10年国债主连：验证三位小数、±0.5% 快捷档位与 15:15 收盘轴。
-    click(&host, &v, "关注10年国债主连");
+    // 详情页直接点下一只自选切到 10年国债主连：验证三位小数、±0.5% 快捷档位与 15:15 收盘轴。
+    click(&host, &v, "下一只自选");
     let v = view_after(&host, "expect T0");
-    assert!(has(&v, "110.615") && has(&v, "±0.5%"));
+    let _ = button(&v, "今日盯住涨跌幅 0.5%");
+    assert!(has(&v, "110.615") && has(&v, "3/5"));
     let v = view_after(
         &host,
         r#"minutes [["09:30","110.580","110.590","50","1000","110.795","2026-12-17"],["10:00","110.615","110.602","60","1000"]]"#,
@@ -670,17 +718,12 @@ watchlist = [
     assert!(has(&v, "15:15"));
     click(&host, &v, "今日盯住涨跌幅 0.5%");
 
-    // 下一组：WTI原油（CL.F + USD + ±2% 快捷档位 + 外盘双线分时）与 IF2701（避免数字粘连为 3002701）。
+    // 详情页继续点下一只自选切到 WTI原油（CL.F + USD + ±2% 快捷档位 + 外盘双线分时）。
     let v = view_after(&host, "delay 15");
-    click(&host, &v, "下一组自选");
+    click(&host, &v, "下一只自选");
     let v = view_after(&host, "expect CL");
-    assert!(
-        has(&v, "WTI原油")
-            && has(&v, "CL.F")
-            && has(&v, "USD")
-            && has(&v, "±2%")
-            && has(&v, "IF2701")
-    );
+    let _ = button(&v, "今日盯住涨跌幅 2%");
+    assert!(has(&v, "WTI原油") && has(&v, "CL.F") && has(&v, "USD") && has(&v, "4/5"));
     let v = view_after(
         &host,
         r#"minutes {"minLine_1d":[["2026-12-17","80.00","cme","","07:00","80.20","0","0","80.20","2026-12-17 07:00:00"],["10:00","80.50","0","0","80.35","2026-12-17 10:00:00"]]}"#,
@@ -756,6 +799,8 @@ watchlist = [{id="gold", code="AU0"}, {id="bond", code="T0"}, {id="bank", code="
     let _ = next(&host);
 
     // 开启 ±2% 快捷提醒，在 23:50:15 涨至 816（+2.00%）触发提醒。
+    click(&host, &v, "查看沪金主连");
+    let v = view_after(&host, "no_min");
     click(&host, &v, "今日盯住涨跌幅 2%");
     let _ = next(&host);
     step(&host, "tick 1797609015");
@@ -771,6 +816,8 @@ watchlist = [{id="gold", code="AU0"}, {id="bond", code="T0"}, {id="bank", code="
     // 跨过北京零点到周六 00:15:00（UTC 1797610500），模拟新浪夜盘日期仍停在周五 2026-12-18、时间变为 001500。
     // 须识别为新鲜夜盘报价（00:15），且同一交易节内涨回并再次超过 +2% 不会重复弹窗。
     present(&host, Some(Presentation::Expanded));
+    let ov = view_after(&host, "no_min");
+    click(&host, &ov, "查看沪金主连");
     let _ = view_after(&host, "expect AU0");
     // 周五夜盘分时首项交易日为下周一 2026-12-21。
     let v = view_after(
@@ -790,10 +837,10 @@ watchlist = [{id="gold", code="AU0"}, {id="bond", code="T0"}, {id="bank", code="
         s.active
             && has(&expanded(&s), "夜盘")
             && has(&expanded(&s), "00:15")
-            && has(&expanded(&s), "提醒中")
+            && has(&expanded(&s), "提醒")
     );
     assert!(matches!(next(&host), HostCommand::Upsert(r) if r.id.id.as_ref() == "receipt"));
-    // 超过 60 秒后展开态自动刷新分时；收起面板即取消该分时请求。
+    // 超过 60 秒后详情态自动刷新分时；收起面板即取消该分时请求。
     step(&host, "expect AU0");
     present(&host, None);
 
@@ -803,7 +850,8 @@ watchlist = [{id="gold", code="AU0"}, {id="bond", code="T0"}, {id="bank", code="
 
     // 周一 18:05（UTC 1797847500）：切入下一交易节，临时 ±2% 盯盘自动清空并显示待夜盘。
     let v = view_after(&host, "tick 1797847500");
-    assert!(has(&v, "±2%") && has(&v, "待夜盘"));
+    let _ = button(&v, "今日盯住涨跌幅 2%");
+    assert!(has(&v, "盯盘") && has(&v, "待夜盘"));
     assert_eq!(host.unload("stocks"), UnloadResult::Exited);
 }
 
@@ -833,12 +881,30 @@ watchlist = [{id="bank", code="000001"}, {id="gold", code="AU0"}, {id="bond", co
     let _ = next(&host);
 
     present(&host, Some(Presentation::Expanded));
+    let ov = view_after(&host, "no_min");
+    assert!(
+        has(&ov, "自选总览")
+            && has(&ov, "平安银行")
+            && has(&ov, "沪金主连")
+            && has(&ov, "10年国债主连")
+            && has(&ov, "均795.40")
+    );
+    for p in &ov.primitives {
+        if p.path.slot == Slot::Bottom {
+            assert!(
+                p.rect.x >= 19.5 && p.rect.right() <= 460.5 && p.rect.bottom() <= 240.5,
+                "总览图元越界: {:?}",
+                p.rect
+            );
+        }
+    }
+    click(&host, &ov, "查看平安银行");
     let _ = view_after(&host, "expect sz000001");
     let stock_v = view_after(
         &host,
         r#"minutes {"code":0,"data":{"sz000001":{"data":{"date":"20261217","data":["0930 10.02 10","0945 10.06 12","1000 10.10 15"]}}}}"#,
     );
-    // 仅保留两页看板（第 1 页走势与切换、第 2 页盘面深度），所有图元严格位于 480×260 展开卡片内容区内。
+    // 详情仅含两页（第 1 页高幅交互分时图、第 2 页盘面深度），所有图元严格位于 480×260 展开卡片内容区内。
     assert!(
         stock_v
             .primitives
@@ -870,7 +936,9 @@ watchlist = [{id="bank", code="000001"}, {id="gold", code="AU0"}, {id="bond", co
         assert!(has_on_page(&stock_v, 1, expected), "缺少 {expected}");
     }
 
-    click(&host, &stock_v, "关注沪金主连");
+    click(&host, &stock_v, "返回自选总览");
+    let ov = view_after(&host, "no_min");
+    click(&host, &ov, "查看沪金主连");
     let _ = view_after(&host, "expect AU0");
     let gold_v = view_after(
         &host,
@@ -889,7 +957,47 @@ watchlist = [{id="bank", code="000001"}, {id="gold", code="AU0"}, {id="bond", co
             && has_on_page(&gold_v, 1, "委比 +23%")
     );
 
-    click(&host, &gold_v, "关注10年国债主连");
+    // 验证画布 on_hover(x, y) 十字准星查价：移入首点显示 21:00 / 792.00 / 均 791.80；同一分钟内微移不重复推送；移出恢复实时价 798.52。
+    hover_chart(&host, &gold_v, Some((0.02, 0.4)));
+    let HostCommand::Upsert(h1) = next(&host) else {
+        panic!("缺少悬停更新")
+    };
+    let hv1 = expanded(&h1);
+    assert!(
+        has(&hv1, "分时 21:00")
+            && has(&hv1, "792.00")
+            && has(&hv1, "+0.18%")
+            && has(&hv1, "+1.40")
+            && has(&hv1, "均 791.80")
+    );
+    hover_chart(&host, &hv1, Some((0.025, 0.7)));
+    assert!(host.try_recv().is_none(), "同分时点微移不应重复触发重绘");
+    hover_chart(&host, &hv1, Some((0.62, 0.5)));
+    let HostCommand::Upsert(h2) = next(&host) else {
+        panic!("缺少第二处悬停更新")
+    };
+    let hv2 = expanded(&h2);
+    assert!(
+        has(&hv2, "分时 09:00")
+            && has(&hv2, "796.10")
+            && has(&hv2, "+0.70%")
+            && has(&hv2, "均 794.00")
+    );
+    hover_chart(&host, &hv2, None);
+    let HostCommand::Upsert(h_exit) = next(&host) else {
+        panic!("缺少移出恢复更新")
+    };
+    let hv_exit = expanded(&h_exit);
+    assert!(
+        !has(&hv_exit, "分时 09:00")
+            && has(&hv_exit, "798.52")
+            && has(&hv_exit, "+1.00%")
+            && has(&hv_exit, "均 795.40")
+    );
+
+    click(&host, &hv_exit, "返回自选总览");
+    let ov = view_after(&host, "no_min");
+    click(&host, &ov, "查看10年国债主连");
     let bond_v = view_after(&host, "expect T0");
     assert!(
         has_on_page(&bond_v, 1, "日增仓")
@@ -955,11 +1063,14 @@ watchlist = [
     };
     let _ = next(&host);
     let v = expanded(&s);
-    assert!(has(&v, "10.200") && has(&v, "+0.200"));
+    assert!(has(&v, "10.200") && has(&v, "+2.00%"));
 
-    // 展开态下优先拉取新浪 A 股分时；若新浪分时超时，自动回退腾讯分时并保持三位小数不回退。
+    // 展开首屏查看九宫格全表，点击进入详情态优先拉取新浪 A 股分时；若新浪分时超时，自动回退腾讯分时并保持三位小数不回退。
     present(&host, Some(Presentation::Expanded));
-    let _ = view_after(&host, "expect sz000001");
+    let ov = view_after(&host, "no_min");
+    click(&host, &ov, "查看平安银行");
+    let bank_detail = view_after(&host, "expect sz000001");
+    assert!(has(&bank_detail, "10.200") && has(&bank_detail, "+0.200"));
     assert!(step(&host, "fail_minutes").is_none());
     step(&host, "expect sz000001");
     let v = view_after(
@@ -968,8 +1079,8 @@ watchlist = [
     );
     assert_eq!(chart_paths(&v), 2);
 
-    // 切到腾讯控股验证新浪港股分时（含 16:08 收市竞价点与 avg_p 均价）及 HKD 深度。
-    click(&host, &v, "关注腾讯控股");
+    // 详情内直接点下一只自选切到腾讯控股验证新浪港股分时及 HKD 深度。
+    click(&host, &v, "下一只自选");
     let _ = view_after(&host, "expect 00700");
     let hk_v = view_after(
         &host,
@@ -978,8 +1089,8 @@ watchlist = [
     assert_eq!(chart_paths(&hk_v), 2);
     assert!(has(&hk_v, "HKD") && has_on_page(&hk_v, 1, "342.100"));
 
-    // 切到伯克希尔B验证新浪美股北京时间快照已换算为美东 16:00 ET，且第 2 页含总市值与市盈率。
-    click(&host, &hk_v, "关注伯克希尔B");
+    // 详情内继续点下一只自选切到伯克希尔B验证新浪美股北京时间快照已换算为美东 16:00 ET，且第 2 页含总市值与市盈率。
+    click(&host, &hk_v, "下一只自选");
     let _ = view_after(&host, "expect brk.b");
     let us_v = view_after(
         &host,
@@ -993,8 +1104,8 @@ watchlist = [
             && has_on_page(&us_v, 1, "16.15")
     );
 
-    // 下一组切到标普500指数：验证 30 列快照、type=5 五分钟线及美股休市/盘前回退展示上一交易日分时；主备分时皆失败时不锁死 60 秒缓存。
-    click(&host, &us_v, "下一组自选");
+    // 详情内继续点下一只自选切到标普500指数：验证 30 列快照、type=5 五分钟线及美股休市/盘前回退展示上一交易日分时；主备分时皆失败时不锁死 60 秒缓存。
+    click(&host, &us_v, "下一只自选");
     let _ = view_after(&host, "expect .inx");
     assert!(step(&host, "fail_minutes").is_none());
     step(&host, "expect us.INX");
@@ -1002,13 +1113,15 @@ watchlist = [
     assert!(has(&spx_fail, "暂无分时") && has(&spx_fail, "7310.63"));
     present(&host, None);
     present(&host, Some(Presentation::Expanded));
+    let ov = view_after(&host, "no_min");
+    click(&host, &ov, "查看标普500指数");
     let _ = view_after(&host, "expect .inx");
     let spx_v = view_after(
         &host,
         r#"minutes [{"d":"2026-12-15 09:30:00","c":"7199.2600"},{"d":"2026-12-15 16:00:00","c":"7310.6299"}]"#,
     );
     assert_eq!(chart_paths(&spx_v), 2);
-    click(&host, &spx_v, "上一组自选");
+    click(&host, &spx_v, "返回自选总览");
     let _ = next(&host);
 
     // 动态调整刷新间隔为 5 秒，且当新浪快照整体超时时，所有股票自动回退腾讯恢复报价。
@@ -1062,8 +1175,10 @@ watchlist = [
     let _ = next(&host);
     let _ = next(&host);
 
-    // 展开验证涨停单边盘口（买 11.00 / 委比 +100% / 卖 —）。
+    // 展开首屏点击进入详情验证涨停单边盘口（买 11.00 / 委比 +100% / 卖 —）。
     present(&host, Some(Presentation::Expanded));
+    let ov = view_after(&host, "no_min");
+    click(&host, &ov, "查看平安银行");
     let _ = view_after(&host, "expect sz000001");
     let limit_up_v = view_after(
         &host,
@@ -1075,9 +1190,11 @@ watchlist = [
             && has_on_page(&limit_up_v, 1, "卖 —")
     );
 
-    // 2. 切到 WTI 原油：{"minLine_1d":[]} 合法空分时应保持 60 秒节流（2 秒轮询不风暴重试）；
+    // 2. 返回总览切到 WTI 原油：{"minLine_1d":[]} 合法空分时应保持 60 秒节流（2 秒轮询不风暴重试）；
     //    60 秒后拿到有效分时，再过 60 秒遇到临时网络超时时保留已有分时曲线不闪空，并在下一次轮询立即重试。
-    click(&host, &limit_up_v, "关注WTI原油");
+    click(&host, &limit_up_v, "返回自选总览");
+    let ov = view_after(&host, "no_min");
+    click(&host, &ov, "查看WTI原油");
     let _ = view_after(&host, "expect CL");
     let empty_hf = view_after(&host, r#"minutes {"minLine_1d":[]}"#);
     assert!(has(&empty_hf, "暂无分时"));
@@ -1143,8 +1260,8 @@ watchlist = [
     let _ = next(&host);
     let _ = next(&host);
     present(&host, Some(Presentation::Expanded));
-    let cur_v = view_after(&host, "expect CL");
-    click(&host, &cur_v, "关注恒生指数");
+    let cur_v = view_after(&host, "no_min");
+    click(&host, &cur_v, "查看恒生指数");
     let _ = view_after(&host, "expect hkHSI");
     let hsi_v = view_after(
         &host,
@@ -1206,5 +1323,86 @@ watchlist = [
     let _ = next(&host);
     step(&host, "expect sz000001,r_hkHSI");
     assert!(step(&host, "quotes 10.15 4.000 20261217150000").is_some());
+    assert_eq!(host.unload("stocks"), UnloadResult::Exited);
+}
+
+#[test]
+fn overview_pager_restoration_alert_jump_and_hover_cleanup_on_collapse() {
+    let f = fixture(
+        r#"[plugins.stocks.settings]
+provider = "tencent"
+watchlist = [
+    {id = "s1", code = "000001", upper = "10.20"},
+    {id = "s2", code = "510300"},
+    {id = "s3", code = "sh000001"},
+    {id = "s4", code = "600519"},
+    {id = "s5", code = "601318"},
+    {id = "s6", code = "000858"},
+    {id = "s7", code = "300750"},
+    {id = "s8", code = "600036"},
+    {id = "s9", code = "002594"},
+    {id = "s10", code = "920001"},
+]"#,
+    );
+    let mut host = f.start();
+    step(&host, "quotes 10.10 4.030");
+
+    // 1. 九宫格每页 9 只：第 10 只标的（BJ920001）位于第 2 页；在详情页首尾循环切换上一只/下一只，点返回记住回到第 2 页（initial_page == 1）。
+    present(&host, Some(Presentation::Expanded));
+    let ov = view_after(&host, "no_min");
+    assert!(has_on_page(&ov, 0, "SH600519") && has_on_page(&ov, 1, "BJ920001"));
+    click(&host, &ov, "查看BJ920001");
+    let detail_10 = view_after(&host, "no_min");
+    assert!(has(&detail_10, "10/10"));
+    click(&host, &detail_10, "下一只自选");
+    let detail_1 = view_after(&host, "expect sz000001");
+    assert!(has(&detail_1, "1/10"));
+    click(&host, &detail_1, "上一只自选");
+    let detail_back_10 = view_after(&host, "no_min");
+    assert!(has(&detail_back_10, "10/10"));
+    click(&host, &detail_back_10, "返回自选总览");
+    let restored = step(&host, "no_min").expect("缺少返回总览快照");
+    assert!(matches!(
+        &restored.views.expanded.bottom.as_ref().unwrap().kind,
+        ViewKind::Pager {
+            initial_page: 1,
+            ..
+        }
+    ));
+
+    // 2. 在详情悬停查价期间收起面板，重新展开时须清空悬停读数并回到首屏总览。
+    let ov2 = expanded(&restored);
+    click(&host, &ov2, "查看平安银行");
+    let _ = view_after(&host, "expect sz000001");
+    let bank_v = view_after(
+        &host,
+        r#"minutes {"code":0,"data":{"sz000001":{"data":{"date":"20261217","data":["0930 10.02 10","1000 10.10 15"]}}}}"#,
+    );
+    hover_chart(&host, &bank_v, Some((0.02, 0.5)));
+    let HostCommand::Upsert(hovered) = next(&host) else {
+        panic!("缺少悬停快照")
+    };
+    assert!(has(&expanded(&hovered), "分时 09:30") && has(&expanded(&hovered), "10.02"));
+    present(&host, None);
+    present(&host, Some(Presentation::Expanded));
+    let re_ov = view_after(&host, "no_min");
+    assert!(has(&re_ov, "自选总览") && !has(&re_ov, "分时 09:30"));
+    click(&host, &re_ov, "查看平安银行");
+    let re_bank = view_after(&host, "no_min");
+    assert!(!has(&re_bank, "分时 09:30") && has(&re_bank, "10.10"));
+
+    // 3. 收起状态下触发提醒横幅并点击激活，随后展开面板须直达触发标的详情页并拉取分时。
+    present(&host, None);
+    let a = triggered(&host, "10.25 4.030");
+    assert!(host.route(StageEvent::AlertEnded(
+        a.id,
+        a.revision,
+        AlertEndReason::Activated
+    )));
+    let _ = next(&host);
+    present(&host, Some(Presentation::Expanded));
+    // 平安银行分时在 60 秒内已缓存，直达详情页应直接看到昨收与分时画布，而非首屏总览。
+    let jumped = view_after(&host, "no_min");
+    assert!(!has(&jumped, "自选总览") && has(&jumped, "昨收") && chart_paths(&jumped) == 2);
     assert_eq!(host.unload("stocks"), UnloadResult::Exited);
 }

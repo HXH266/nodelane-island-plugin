@@ -2,11 +2,11 @@
 ==IslandPlugin==
 @id          stocks
 @name        股票与期货
-@description A 股、港股、美股与国内外期货自选行情，查看分时均价与盘口深度，设置到价和涨跌幅提醒
-@version     0.3.1
+@description A 股、港股、美股与国内外期货自选总览，点击查看交互式分时均价与盘口深度，设置到价和涨跌幅提醒
+@version     0.4.0
 @author      NodeLane
 @api         1
-@min_host    0.4.2
+@min_host    0.4.9
 @icon        stocks.store/icon.png
 @tags        A股 港股 美股 期货 盯盘 自选 行情
 ==/IslandPlugin==
@@ -60,7 +60,8 @@ local ui, p, f = island.ui, require "island.presentation", require "island.forms
 local http, json = require "island.http", require "island.json"
 local red, green, blue, amber, amber_text, gray = "#FF626D", "#36D69B", "#6AB6FF", "#F6C85FA8", "#F6C85FE0", p.color.secondary
 local rows, focus, poll_sec, stock_src, mode, act, alert = {}, 1, 15, "sina"
-local pending_qt, pending_sina, minutes, timer, refresh, select_stock
+local detail, detail_page, hover_idx, overview_page, alert_jump = false, 1, false, 1, false
+local pending_qt, pending_sina, minutes, timer, refresh, open_detail, step_detail, cancel_minutes
 
 ffi.cdef [[
     int __stdcall MultiByteToWideChar(uint32_t page, uint32_t flags, const char *bytes, int count,
@@ -888,7 +889,7 @@ local function stock_series(reply, row)
         if not h or m > "59" or not n then return end
         local x = map_segment_x(segs, false, h * 60 + m, true)
         if not x or (i > 1 and x < points[i - 1][1]) then return end
-        points[i] = { x, n }
+        points[i] = { x, n, false, h .. ":" .. m .. (row.market == us and " ET" or "") }
     end
     if #points > 0 then return points, true end
 end
@@ -912,7 +913,7 @@ local function sina_cn_hk_series(reply, row)
                 if row.market == hk and hm > 960 and hm <= 970 then hm = 960 end
                 local x = map_segment_x(segs, false, hm, false)
                 if x and (#points == 0 or x >= points[#points][1]) then
-                    points[#points + 1], last_hm = { x, n, avg }, hm
+                    points[#points + 1], last_hm = { x, n, avg or false, h .. ":" .. mi }, hm
                 end
             end
         end
@@ -940,7 +941,7 @@ local function sina_us_series(reply, row)
                     if n and mi <= "59" then
                         local x = map_segment_x(segs, false, h * 60 + mi, false)
                         if x and (#points == 0 or x >= points[#points][1]) then
-                            points[#points + 1] = { x, n }
+                            points[#points + 1] = { x, n, false, h .. ":" .. mi .. " ET" }
                         end
                     end
                 end
@@ -992,7 +993,7 @@ local function nf_series(reply, row)
         if h and mi <= "59" and n then
             local x = map_segment_x(market.segs, market.night, h * 60 + mi, false)
             if x and (#points == 0 or x >= points[#points][1]) then
-                points[#points + 1] = { x, n, avg }
+                points[#points + 1] = { x, n, avg or false, h .. ":" .. mi }
             end
         end
     end
@@ -1029,7 +1030,7 @@ local function hf_series(reply, row)
                 x = map_segment_x(market.segs, market.night, h * 60 + mi, false)
             end
             if x and (#points == 0 or x >= points[#points][1]) then
-                points[#points + 1] = { x, n, avg }
+                points[#points + 1] = { x, n, avg or false, ("%02d:%02d"):format(h, mi) }
                 last_ts = bj_ts
             end
         end
@@ -1058,27 +1059,44 @@ end
 
 local function live_vwap(row)
     local q, pts = row.q, row.points
-    return q and (q.avg or (pts and pts[#pts] and pts[#pts][3]))
+    return q and (q.avg or (pts and pts[#pts] and pts[#pts][3]) or nil)
 end
 
-local function chart(row, color)
+local function clamp01(t)
+    return t < 0 and 0 or t > 1 and 1 or t
+end
+
+local function nearest_point(points, tx)
+    local lo, hi = 1, #points
+    while lo < hi do
+        local mid = math.floor((lo + hi) / 2)
+        if points[mid][1] < tx then lo = mid + 1 else hi = mid end
+    end
+    if lo > 1 and tx - points[lo - 1][1] <= points[lo][1] - tx then lo = lo - 1 end
+    return lo
+end
+
+local function chart(row, color, h_idx)
     local q, points = row.q, row.points
     if not q or not points then
-        return ui.hstack { frame = { w = "fill", h = 92 }, spacing = 8,
+        return ui.hstack { frame = { w = "fill", h = 136 }, spacing = 8,
             -- 加载结束后用 nil 省略控件，布局不能接收 false。
             row.loading and ui.spinner { size = 16 } or nil,
             text(row.loading and "正在获取分时…" or q and "暂无分时" or row.failed and "暂无报价，请检查代码或网络" or "正在获取行情…", "subtitle", gray) }
     end
     local show_vwap = row.market.kind ~= "stock"
-    local plot = ui.canvas(320, 74, function(g)
+    local active_idx = h_idx and math.min(h_idx, #points) or nil
+    local h_pt = active_idx and points[active_idx] or nil
+    local plot = ui.canvas(320, 118, function(g)
         local high, low = math.max(q.high, q.prev), math.min(q.low, q.prev)
         for _, pt in ipairs(points) do
             high, low = math.max(high, pt[2]), math.min(low, pt[2])
             if show_vwap and pt[3] then high, low = math.max(high, pt[3]), math.min(low, pt[3]) end
         end
-        local function y(n) return high == low and 37 or 6 + (high - n) / (high - low) * 62 end
+        local function y(n) return high == low and 59 or 8 + (high - n) / (high - low) * 102 end
         local base, line, avg = y(q.prev), {}, {}
-        for x = 4, 316, 78 do g:line(x, 3, x, 71, { color = "#FFFFFF14" }) end
+        for x = 4, 316, 78 do g:line(x, 4, x, 114, { color = "#FFFFFF14" }) end
+        g:line(4, 59, 316, 59, { color = "#FFFFFF0C" })
         for x = 4, 312, 8 do g:line(x, base, x + 4, base, { color = "#FFFFFF65" }) end
         for i, pt in ipairs(points) do
             local px = 4 + pt[1] * 312
@@ -1089,45 +1107,80 @@ local function chart(row, color)
         if #line > 1 then
             local fill = {}
             for i, pt in ipairs(line) do fill[i] = pt end
-            fill[#fill + 1] = { last[1], 74 }
-            fill[#fill + 1] = { line[1][1], 74 }
-            g:fill(fill, { color = g:linear_gradient(0, 0, 0, 74, {{0, color .. "60"}, {1, color .. "00"}}) })
+            fill[#fill + 1] = { last[1], 118 }
+            fill[#fill + 1] = { line[1][1], 118 }
+            g:fill(fill, { color = g:linear_gradient(0, 0, 0, 118, {{0, color .. "60"}, {1, color .. "00"}}) })
             if show_vwap and #avg > 1 then
                 g:path(avg, { color = amber, width = 1.25 })
             end
             g:path(line, { color = color, width = 1.75 })
         end
-        g:rect(last[1] - 6, last[2] - 6, 12, 12, { color = color .. "45", corner = 6 })
-        g:rect(last[1] - 3, last[2] - 3, 6, 6, { color = color, corner = 3 })
-    end, { key = "chart:" .. row.code, transition = "none", frame = { w = "fill" } })
+        if active_idx then
+            local hp = line[active_idx]
+            local h_col = h_pt[2] > q.prev and red or h_pt[2] < q.prev and green or "#CAD2DF"
+            g:rect(last[1] - 2, last[2] - 2, 4, 4, { color = color .. "90", corner = 2 })
+            g:line(hp[1], 3, hp[1], 115, { color = "#FFFFFF68", width = 1 })
+            g:line(4, hp[2], 316, hp[2], { color = h_col .. "48", width = 1 })
+            if show_vwap and h_pt[3] then
+                local ay = y(h_pt[3])
+                g:rect(hp[1] - 3, ay - 3, 6, 6, { color = amber_text, corner = 3 })
+            end
+            g:rect(hp[1] - 7, hp[2] - 7, 14, 14, { color = h_col .. "45", corner = 7 })
+            g:rect(hp[1] - 4, hp[2] - 4, 8, 8, { color = "#FFFFFF", corner = 4 })
+            g:rect(hp[1] - 2.5, hp[2] - 2.5, 5, 5, { color = h_col, corner = 2.5 })
+        else
+            g:rect(last[1] - 6, last[2] - 6, 12, 12, { color = color .. "45", corner = 6 })
+            g:rect(last[1] - 3, last[2] - 3, 6, 6, { color = color, corner = 3 })
+        end
+    end, {
+        key = "chart:" .. row.code, transition = "none", frame = { w = "fill" },
+        on_hover = function(hx)
+            if not detail or rows[focus] ~= row then return end
+            local pts = row.points
+            local next_idx = hx and pts and #pts > 0 and nearest_point(pts, clamp01((hx * 320 - 4) / 312)) or false
+            if hover_idx ~= next_idx then
+                hover_idx = next_idx
+                act:set { hover = hover_idx }
+            end
+        end,
+    })
     local l1, l2, l3 = axis_labels(row)
-    return ui.vstack { align = "start", spacing = 3, frame = { w = "fill" }, plot,
-        ui.hstack { text(l1, "caption", gray), ui.spacer(), text(l2, "caption", gray),
-            ui.spacer(), text(l3, "caption", gray) } }
+    local mid_node
+    if h_pt then
+        local h_pct = (h_pt[2] - q.prev) / q.prev * 100
+        local h_pct_s = string.format(h_pct == 0 and "%.2f%%" or "%+.2f%%", h_pct)
+        local scrub = (h_pt[4] or "") .. "  " .. amount(q, h_pt[2]) .. " (" .. h_pct_s .. ")"
+        mid_node = ui.text(scrub, { key = "scrub:" .. row.code, style = "caption", color = blue,
+            transition = "none", layout_priority = 1 })
+    else
+        mid_node = text(l2, "caption", gray)
+    end
+    return ui.vstack { align = "start", spacing = 4, frame = { w = "fill" }, plot,
+        ui.hstack { text(l1, "caption", gray), ui.spacer(4), mid_node,
+            ui.spacer(4), text(l3, "caption", gray) } }
 end
 
-local function clamp01(t)
-    return t < 0 and 0 or t > 1 and 1 or t
-end
-
-local function position_bar(key, lo, hi, base, cur, bar_color)
-    return ui.canvas(212, 10, function(g)
-        g:rect(0, 3, 212, 4, { color = "#FFFFFF16", corner = 2 })
+local function position_bar(key, w, h, lo, hi, base, cur, bar_color)
+    local track_y, track_h = math.floor((h - 4) / 2), 4
+    local pad, dot_r = math.max(3, h / 2), h / 2
+    local inner = w - pad * 2
+    return ui.canvas(w, h, function(g)
+        g:rect(0, track_y, w, track_h, { color = "#FFFFFF16", corner = 2 })
         local span = hi - lo
         local cur_t = span > 0 and clamp01((cur - lo) / span) or 0.5
-        local cur_x = 4 + cur_t * 204
+        local cur_x = pad + cur_t * inner
         if base then
             local base_t = span > 0 and clamp01((base - lo) / span) or 0.5
-            local base_x = 4 + base_t * 204
+            local base_x = pad + base_t * inner
             local sx, sw = math.min(base_x, cur_x), math.abs(cur_x - base_x)
-            if sw >= 1 then g:rect(sx, 3, sw, 4, { color = bar_color .. "B8", corner = 2 }) end
+            if sw >= 1 then g:rect(sx, track_y, sw, track_h, { color = bar_color .. "B8", corner = 2 }) end
             local inside = base >= lo and base <= hi
-            g:rect(base_x - 1, 1, 2, 8, { color = inside and "#FFFFFFA8" or "#FFFFFF45", corner = 1 })
-        elseif cur_x > 4 then
-            g:rect(4, 3, cur_x - 4, 4, { color = bar_color .. "A8", corner = 2 })
+            g:rect(base_x - 1, 1, 2, h - 2, { color = inside and "#FFFFFFA8" or "#FFFFFF45", corner = 1 })
+        elseif cur_x > pad then
+            g:rect(pad, track_y, cur_x - pad, track_h, { color = bar_color .. "A8", corner = 2 })
         end
-        g:rect(cur_x - 5, 0, 10, 10, { color = bar_color .. "45", corner = 5 })
-        g:rect(cur_x - 2.5, 2.5, 5, 5, { color = bar_color, corner = 2.5 })
+        g:rect(cur_x - dot_r, 0, h, h, { color = bar_color .. "45", corner = dot_r })
+        g:rect(cur_x - dot_r * 0.5, dot_r * 0.5, dot_r, dot_r, { color = bar_color, corner = dot_r * 0.5 })
     end, { key = key, transition = "none" })
 end
 
@@ -1145,7 +1198,7 @@ local function depth_page(row, color, vwap)
         gauge_head("低 " .. amount(q, q.low), gray,
             string.format("振幅 %.2f%%", q.amp or 0), "#CAD2DF",
             "高 " .. amount(q, q.high), gray),
-        position_bar("range-bar:" .. code, q.low, q.high, q.prev, q.last, color) }
+        position_bar("range-bar:" .. code, 210, 10, q.low, q.high, q.prev, q.last, color) }
 
     local book_gauge
     local total = (q.book_b or 0) + (q.book_a or 0)
@@ -1159,10 +1212,10 @@ local function depth_page(row, color, vwap)
             mid_lbl, mid_col = "价差 " .. amount(q, math.max(0, q.ask - q.bid)), "#CAD2DF"
         end
         local ratio = total > 0 and math.max(0.08, math.min(0.92, (q.book_b or 0) / total)) or 0.5
-        local bar = ui.canvas(212, 10, function(g)
-            local sx = math.floor(4 + ratio * 204 + 0.5)
+        local bar = ui.canvas(210, 10, function(g)
+            local sx = math.floor(4 + ratio * 202 + 0.5)
             g:rect(0, 3, math.max(4, sx - 1), 4, { color = red .. "C8", corner = 2 })
-            g:rect(math.min(208, sx + 1), 3, math.max(4, 211 - sx), 4, { color = green .. "C8", corner = 2 })
+            g:rect(math.min(206, sx + 1), 3, math.max(4, 209 - sx), 4, { color = green .. "C8", corner = 2 })
             g:rect(sx - 1, 1, 2, 8, { color = "#FFFFFFB8", corner = 1 })
         end, { key = "book-bar:" .. code, transition = "none" })
         local bid_lbl = q.bid and ("买 " .. amount(q, q.bid)) or "买 —"
@@ -1175,7 +1228,7 @@ local function depth_page(row, color, vwap)
         book_gauge = ui.vstack { spacing = 5, frame = { w = "fill" },
             gauge_head("52周 " .. amount(q, q.wk52_l), gray,
                 string.format("位置 %.0f%%", pos), blue, amount(q, q.wk52_h), gray),
-            position_bar("book-bar:" .. code, q.wk52_l, q.wk52_h, nil, q.last, blue) }
+            position_bar("book-bar:" .. code, 210, 10, q.wk52_l, q.wk52_h, nil, q.last, blue) }
     else
         local base_lbl = is_stock and "昨 " or "结 "
         local lo, hi = math.min(q.prev, q.open, q.last), math.max(q.prev, q.open, q.last)
@@ -1184,7 +1237,7 @@ local function depth_page(row, color, vwap)
             gauge_head(base_lbl .. amount(q, q.prev), gray,
                 "涨跌 " .. (diff > 0 and "+" or "") .. amount(q, diff), color,
                 "开 " .. amount(q, q.open), gray),
-            position_bar("book-bar:" .. code, lo, hi, q.prev, q.last, color) }
+            position_bar("book-bar:" .. code, 210, 10, lo, hi, q.prev, q.last, color) }
     end
 
     local cells = {}
@@ -1195,7 +1248,7 @@ local function depth_page(row, color, vwap)
                 key = "dt" .. idx .. ":" .. code, transition = "numeric", layout_priority = 1 }),
         } or text(label, "caption", gray)
         cells[idx] = ui.vstack { align = "start", spacing = 2, padding = { x = 8, y = 5 },
-            frame = { w = 142, h = 42 }, head,
+            frame = { w = 140, h = 42 }, head,
             text(value, "metric", val_color, "d" .. idx .. ":" .. code) }
     end
 
@@ -1254,59 +1307,217 @@ local function depth_page(row, color, vwap)
         else add(6, "昨收盘", amount(q, q.prev)) end
     end
 
-    local bento_bg = ui.canvas(440, 92, function(g)
+    local bento_bg = ui.canvas(432, 92, function(g)
         for r = 0, 1 do
             for c = 0, 2 do
-                g:rect(c * 149, r * 50, 142, 42, { color = "#FFFFFF0B", corner = 8 })
+                g:rect(c * 146, r * 50, 140, 42, { color = "#FFFFFF0B", corner = 8 })
             end
         end
     end, { key = "bento-bg:" .. code, transition = "none" })
     local grid = ui.zstack { frame = { w = "fill", h = 92 }, bento_bg,
         ui.vstack { spacing = 8, frame = { w = "fill" },
-            ui.hstack { spacing = 7, cells[1], cells[2], cells[3] },
-            ui.hstack { spacing = 7, cells[4], cells[5], cells[6] } } }
+            ui.hstack { spacing = 6, cells[1], cells[2], cells[3] },
+            ui.hstack { spacing = 6, cells[4], cells[5], cells[6] } } }
 
     return ui.vstack { key = "depth", spacing = 11,
-        ui.hstack { spacing = 16, frame = { w = "fill" }, range_gauge, book_gauge }, grid }
+        ui.hstack { spacing = 12, frame = { w = "fill" }, range_gauge, book_gauge }, grid }
 end
 
-local function dashboard(s, row, color)
+local function row_status(entry)
+    local q, now = entry.q, entry.now
+    local stale = entry.failed or now.live and not current(q, now)
+    local status = entry.failed and (q and "上次报价" or "暂无报价") or not q and "更新中"
+        or now.live and q.ts < now.seg_start and "休市或未更新" or stale and "延迟" or now.label
+    local stamp = q and ((q.day ~= now.day and q.day:sub(5,6) .. "/" .. q.day:sub(7) .. " " or "") .. q.time) or ""
+    return stale, status, stamp
+end
+
+local function chart_page(row, color, h_idx)
     local q, stats = row.q, nil
     if q then
         local function stat(label, value)
-            return ui.hstack { text(label, "subtitle", gray), ui.spacer(6),
+            return ui.hstack { text(label, "caption", gray), ui.spacer(6),
                 text(amount(q, value), "metric", value > q.prev and red or value < q.prev and green or gray) }
         end
         local base_label = row.market.kind == "stock" and "昨收" or "昨结"
-        -- 六位数报价按实测宽度向左扩展，避免高价品种的价格和标签同时被截断。
-        stats = ui.vstack { spacing = 6, frame = { w = "fit", min_w = 88 },
-            stat("最高", q.high), stat("今开", q.open), stat(base_label, q.prev), stat("最低", q.low) }
+        stats = ui.vstack { spacing = 9, frame = { w = "fit", min_w = 90 },
+            stat("最高", q.high), stat("今开", q.open), stat(base_label, q.prev), stat("最低", q.low),
+            ui.hstack { text("振幅", "caption", gray), ui.spacer(6),
+                text(string.format("%.2f%%", q.amp or 0), "metric", "#CAD2DF") } }
     end
-    local start = math.floor((s.focus - 1) / 3) * 3 + 1
-    local function arrow(icon, label, target)
-        return ui.button(ui.symbol(icon, { size = 14 }), function() select_stock(target) end,
-            { key = icon .. ":" .. s.rows[target].code, accessible_name = label, frame = { w = 32, h = 32 } })
-    end
-    local strip = { spacing = 6, frame = { w = "fill" } }
+    return ui.hstack { key = "chart-page", spacing = 16, frame = { w = "fill" }, chart(row, color, h_idx), stats }
+end
+
+local function overview_screen(s, trailing)
     local count = #s.rows
-    if count > 3 then
-        strip[1] = arrow("ChevronLeft", "上一组自选", start == 1 and math.floor((count - 1) / 3) * 3 + 1 or start - 3)
+    local up_cnt, down_cnt, flat_cnt, live_cnt, watch_cnt = 0, 0, 0, 0, 0
+    for _, entry in ipairs(s.rows) do
+        if entry.now and entry.now.live then live_cnt = live_cnt + 1 end
+        if enabled(entry) then watch_cnt = watch_cnt + 1 end
+        local q = entry.q
+        if q and q.pct > 0 then up_cnt = up_cnt + 1
+        elseif q and q.pct < 0 then down_cnt = down_cnt + 1
+        else flat_cnt = flat_cnt + 1 end
     end
-    for i = start, math.min(start + 2, count) do
-        local entry = s.rows[i]
-        local v = entry.q
-        local name = v and v.name or display(entry.code)
-        local stale = entry.failed or entry.now.live and not current(v, entry.now)
-        strip[#strip + 1] = ui.button(ui.hstack { spacing = 4, padding = { x = 6 },
-            text(name, "label"), ui.text(stale and "—" or percent(v), { style = count > 3 and "caption" or "metric", color = stale and gray or tint(v),
-                key = "pct:" .. entry.code, transition = "numeric", shrink = false }) },
-            function() select_stock(i) end, { key = "focus:" .. entry.code, selected = i == s.focus,
-                accessible_name = "关注" .. name, frame = { w = "fill", h = 36 } })
+
+    local ring = ui.zstack { frame = { w = 56, h = 56 },
+        ui.canvas(56, 56, function(g)
+            g:arc(28, 28, 23, -90, 360, { width = 4.5, color = "#FFFFFF16" })
+            local angle = -90
+            local function seg(n, col)
+                if n <= 0 then return end
+                local sweep = n / count * 360
+                g:arc(28, 28, 23, angle, sweep, { width = 4.5, color = col })
+                angle = angle + sweep
+            end
+            seg(up_cnt, red)
+            seg(down_cnt, green)
+            seg(flat_cnt, "#8A94A6")
+        end, { key = "breadth-ring", transition = "none" }),
+        ui.vstack { spacing = 0, text(tostring(count), "metric"), text("自选", "caption", gray) },
+    }
+
+    local head = ui.vstack { align = "start", spacing = 5,
+        ui.hstack { spacing = 8,
+            ui.text("自选总览", { style = "title", frame = { w = "fill" } }),
+            text(live_cnt > 0 and (live_cnt .. " 盘中") or "休市", "caption", live_cnt > 0 and blue or gray) },
+        ui.hstack { spacing = 10,
+            text("涨 " .. up_cnt, "metric", up_cnt > 0 and red or gray, "ov:up"),
+            text("平 " .. flat_cnt, "metric", gray, "ov:flat"),
+            text("跌 " .. down_cnt, "metric", down_cnt > 0 and green or gray, "ov:down"),
+            ui.spacer(),
+            text(watch_cnt > 0 and ("盯盘 " .. watch_cnt) or "点按查详情", "caption", watch_cnt > 0 and blue or gray) },
+    }
+
+    local pages = {}
+    for page_start = 1, count, 9 do
+        local page_end = math.min(page_start + 8, count)
+        local tiles_bg = ui.canvas(432, 140, function(g)
+            for idx = page_start, page_end do
+                local rel = idx - page_start
+                local x, y = (rel % 3) * 146, math.floor(rel / 3) * 48
+                local entry = s.rows[idx]
+                local v = entry.q
+                local stale = row_status(entry)
+                local focused = idx == s.focus
+                if not stale and v and v.pct and v.pct ~= 0 then
+                    local base_hex = v.pct > 0 and red or green
+                    local t = math.min(1, math.abs(v.pct) / 3.0)
+                    local fill = string.format("%s%02X", base_hex, math.floor(22 + t * 52 + 0.5))
+                    if focused then
+                        g:rect(x, y, 140, 44, { corner = 8.5, color = base_hex .. "98" })
+                        g:rect(x + 1.2, y + 1.2, 137.6, 41.6, { corner = 7.3, color = "#0E121B" })
+                        g:rect(x + 1.2, y + 1.2, 137.6, 41.6, { corner = 7.3, color = fill })
+                    else
+                        g:rect(x, y, 140, 44, { corner = 8.5, color = fill })
+                    end
+                    g:rect(x + 4, y + 9, 2.5, 26, { corner = 1.25, color = base_hex .. (focused and "F0" or "C8") })
+                else
+                    if focused then
+                        g:rect(x, y, 140, 44, { corner = 8.5, color = "#FFFFFF55" })
+                        g:rect(x + 1.2, y + 1.2, 137.6, 41.6, { corner = 7.3, color = "#141924" })
+                    else
+                        g:rect(x, y, 140, 44, { corner = 8.5, color = "#FFFFFF0B" })
+                    end
+                    g:rect(x + 4, y + 9, 2.5, 26, { corner = 1.25, color = "#FFFFFF36" })
+                end
+            end
+        end, { key = "ov-bg:" .. page_start, transition = "none" })
+
+        local grid_rows = { align = "start", spacing = 4, frame = { w = "fill" } }
+        for r_start = page_start, page_end, 3 do
+            local row_cells = { spacing = 6, frame = { w = "fill" } }
+            local cols = 0
+            for i = r_start, math.min(r_start + 2, count) do
+                cols = cols + 1
+                local entry = s.rows[i]
+                local v, ecode = entry.q, entry.code
+                local stale, status, stamp = row_status(entry)
+                local rcol = stale and "#ACB5C6" or tint(v)
+                local rname = v and v.name or display(ecode)
+                local on = enabled(entry)
+                local badge = on and ui.symbol("Bell", { size = 10, color = blue, shrink = false })
+                    or entry.muted and ui.symbol("QuietHours", { size = 10, color = gray, shrink = false }) or nil
+
+                local tile_body
+                if v then
+                    local tag, tag_col
+                    if stale then
+                        tag, tag_col = status, p.color.warning
+                    elseif status == "夜盘" and stamp ~= "" then
+                        tag, tag_col = "夜盘 " .. stamp, gray
+                    elseif status ~= "盘中" then
+                        tag, tag_col = status, gray
+                    elseif entry.market.kind ~= "stock" and v.avg and v.avg < 10000 then
+                        tag, tag_col = "均" .. amount(v, v.avg), amber_text
+                    else
+                        tag, tag_col = v.unit or "盘中", gray
+                    end
+                    tile_body = ui.vstack { align = "start", spacing = 2,
+                        padding = { left = 10, right = 7, top = 4, bottom = 4 }, frame = { w = "fill" },
+                        ui.hstack { spacing = 3, frame = { w = "fill" },
+                            ui.text(rname, { style = "label", frame = { w = "fill", min_w = 32 } }),
+                            badge,
+                            ui.text(stale and "—" or percent(v), {
+                                key = "lpct:" .. ecode, style = "caption",
+                                color = stale and gray or rcol, transition = "numeric", shrink = false }) },
+                        ui.hstack { spacing = 3, frame = { w = "fill" },
+                            ui.text(amount(v, v.last), {
+                                key = "lp:" .. ecode, style = "metric",
+                                color = stale and "#CDD4E0" or nil, transition = "numeric", shrink = false }),
+                            ui.spacer(2),
+                            text(tag, "caption", tag_col) } }
+                else
+                    tile_body = ui.vstack { align = "start", spacing = 2,
+                        padding = { left = 10, right = 7, top = 4, bottom = 4 }, frame = { w = "fill" },
+                        ui.hstack { spacing = 3, frame = { w = "fill" },
+                            ui.text(rname, { style = "label", frame = { w = "fill" } }), badge },
+                        text(status, "caption", entry.failed and p.color.warning or gray) }
+                end
+
+                row_cells[#row_cells + 1] = ui.button(tile_body, function() open_detail(i) end, {
+                    key = "item:" .. ecode,
+                    accent = "#00000000",
+                    accessible_name = "查看" .. rname,
+                    frame = { w = 140, h = 44 },
+                    shrink = false,
+                })
+            end
+            if cols < 3 then row_cells[#row_cells + 1] = ui.spacer(0) end
+            grid_rows[#grid_rows + 1] = ui.hstack(row_cells)
+        end
+        pages[#pages + 1] = ui.zstack { key = "ov-page:" .. page_start, align = "start",
+            frame = { w = 432, h = 140 }, tiles_bg, ui.vstack(grid_rows) }
     end
-    if count > 3 then
-        strip[#strip + 1] = arrow("ChevronRight", "下一组自选", start + 3 > count and 1 or start + 3)
+
+    local bottom
+    if #pages > 1 then
+        local init_p = math.max(1, math.min(#pages, s.overview_page or 1))
+        pages.key = "watchlist"
+        pages.initial_page = init_p
+        pages.on_change = function(pg)
+            overview_page = pg
+            act:set { overview_page = pg }
+        end
+        bottom = ui.pager(pages)
+    else
+        bottom = pages[1]
     end
-    return ui.vstack { key = "overview", spacing = 10, ui.hstack { spacing = 20, chart(row, color), stats }, ui.hstack(strip) }
+
+    local dom_color = up_cnt > down_cnt and red or down_cnt > up_cnt and green or blue
+    return {
+        size = "xl", leading = ring, center = head, trailing = trailing, bottom = bottom,
+        background = ui.canvas(480, 260, function(g)
+            g:rect(0, 0, 480, 260, { color = g:radial_gradient(150, 0, 340, {{0, dom_color .. "24"}, {1, "#080B11"}}) })
+        end),
+    }
+end
+
+local function close_detail()
+    if not detail then return end
+    cancel_minutes()
+    detail, detail_page, hover_idx = false, 1, false
+    act:set { detail = false, detail_page = 1, hover = false, overview_page = overview_page }
 end
 
 local function view(s)
@@ -1319,12 +1530,9 @@ local function view(s)
                 center = p.titles("还没有自选", "点右侧设置添加股票或期货"), trailing = settings } }
     end
     local q, code, now = row.q, row.code, row.now
-    local stale = row.failed or now.live and not current(q, now)
+    local stale, status, stamp = row_status(row)
     local color = stale and "#ACB5C6" or tint(q)
     local name = q and q.name or display(code)
-    local status = row.failed and (q and "上次报价" or "暂无报价") or not q and "更新中"
-        or now.live and q.ts < now.seg_start and "休市或未更新" or stale and "延迟" or now.label
-    local stamp = q and ((q.day ~= now.day and q.day:sub(5,6) .. "/" .. q.day:sub(7) .. " " or "") .. q.time) or ""
     local price_text = q and amount(q, q.last) or "—"
     local function pct() return text(percent(q), "metric", color, code .. ":pct") end
     local mark = stale and ui.symbol("History", { key = code .. ":old", size = 16, color = gray }) or direction(q, color, code)
@@ -1334,43 +1542,111 @@ local function view(s)
     if s.discreet then compact = { leading = ui.hstack { frame = { w = "fit" }, spacing = 4, mark, pct() } } end
     compact.vertical = vertical(row, mark, color, stale)
 
+    local trailing = ui.hstack { spacing = 6,
+        ui.button(ui.symbol("Refresh", { size = 16 }), function() refresh("manual") end,
+            { key = "refresh", accessible_name = "刷新行情", loading = s.busy }),
+        settings }
+
+    if not s.detail then
+        return {
+            active = not not s.active, compact = compact, minimal = mark,
+            expanded = overview_screen(s, trailing),
+        }
+    end
+
+    local count = #s.rows
+    local detail_trailing = count > 1 and ui.vstack { spacing = 6,
+        ui.hstack { spacing = 4,
+            ui.button(ui.symbol("ChevronLeft", { size = 13 }), function() step_detail(-1) end,
+                { key = "prev-item", accessible_name = "上一只自选", frame = { w = 34, h = 28 } }),
+            ui.button(ui.symbol("ChevronRight", { size = 13 }), function() step_detail(1) end,
+                { key = "next-item", accessible_name = "下一只自选", frame = { w = 34, h = 28 } }) },
+        ui.hstack { spacing = 4,
+            ui.button(ui.symbol("Refresh", { size = 14 }), function() refresh("manual") end,
+                { key = "refresh", accessible_name = "刷新行情", loading = s.busy, frame = { w = 34, h = 28 } }),
+            ui.button(ui.symbol("Settings", { size = 14 }), island.open_settings,
+                { key = "settings", accessible_name = "管理自选与提醒", frame = { w = 34, h = 28 } }) },
+    } or trailing
+
     local configured = row.upper or row.lower or row.swing
     local on = enabled(row)
     local qval = row.market.quick
     local label = on and "今日静音" or row.muted and "恢复提醒" or ("今日盯住涨跌幅 " .. qval .. "%")
-    local bell = ui.button(ui.vstack { spacing = 3,
-        ui.symbol(row.muted and "QuietHours" or "Bell", { size = 20, color = on and blue or gray }),
-        text(row.muted and "已静音" or on and "提醒中" or ("±" .. qval .. "%"), "caption", on and blue or gray) },
-        function()
-            if on then row.muted = true
-            else
-                row.muted = false
-                if not configured then row.quick = true end
-            end
-            act:set {}
-        end, { key = code .. ":" .. label, accessible_name = label, selected = not not on, frame = { w = 58, h = 58 } })
-    local vwap = live_vwap(row)
-    local show_avg = q and vwap and row.market.kind ~= "stock" and not stale
-    local title = ui.vstack { align = "start", spacing = 4,
-        ui.hstack { spacing = 7,
-            ui.text(name, { key = code .. ":name", style = "title", frame = { w = "fill" } }),
-            text(price_text, "kpi", color, code .. ":price"), mark, pct() },
-        ui.hstack { spacing = 8, text(display(code) .. (q and q.unit and "  " .. q.unit or ""), "caption", gray),
-            text(status, "subtitle", stale and p.color.warning or gray),
-            text(stamp, "caption", gray),
-            show_avg and text("均 " .. amount(q, vwap), "caption", amber_text, code .. ":avg") or nil,
-            ui.spacer(),
-            q and text((q.last > q.prev and "+" or "") .. amount(q, q.last - q.prev), "metric", color, code .. ":diff") },
+    local leading = ui.vstack { spacing = 6,
+        ui.button(ui.hstack { spacing = 3, ui.symbol("ChevronLeft", { size = 12 }), text("总览", "caption") },
+            close_detail, { key = "back", accessible_name = "返回自选总览", frame = { w = 62, h = 28 } }),
+        ui.button(ui.hstack { spacing = 3,
+            ui.symbol(row.muted and "QuietHours" or "Bell", { size = 12, color = on and blue or gray }),
+            text(row.muted and "静音" or on and "提醒" or "盯盘", "caption", on and blue or gray) },
+            function()
+                if on then row.muted = true
+                else
+                    row.muted = false
+                    if not configured then row.quick = true end
+                end
+                act:set {}
+            end, { key = code .. ":" .. label, accessible_name = label, selected = not not on, frame = { w = 62, h = 28 } }),
     }
-    local overview = dashboard(s, row, color)
-    local bottom = q and ui.pager { key = "pages", overview, depth_page(row, color, vwap) } or overview
+
+    local vwap = live_vwap(row)
+    local show_avg = q and row.market.kind ~= "stock" and not stale
+    local pts = row.points
+    local h_pt = (q and s.hover and pts and #pts > 0) and pts[math.min(s.hover, #pts)] or nil
+    local title
+    if h_pt then
+        local h_diff = h_pt[2] - q.prev
+        local h_pct = h_diff / q.prev * 100
+        local h_col = h_diff > 0 and red or h_diff < 0 and green or "#CAD2DF"
+        local h_pct_s = string.format(h_pct == 0 and "%.2f%%" or "%+.2f%%", h_pct)
+        local h_avg = show_avg and h_pt[3] or nil
+        local sub = { spacing = 8,
+            text(display(code) .. (q.unit and "  " .. q.unit or ""), "caption", gray),
+            ui.text("分时 " .. (h_pt[4] or ""), { key = code .. ":htime", style = "caption", color = blue, transition = "none" }) }
+        if h_avg then
+            sub[#sub + 1] = ui.text("均 " .. amount(q, h_avg), { key = code .. ":avg", style = "caption", color = amber_text, transition = "none" })
+        end
+        sub[#sub + 1] = ui.spacer()
+        sub[#sub + 1] = ui.text((h_diff > 0 and "+" or "") .. amount(q, h_diff), { key = code .. ":diff", style = "metric", color = h_col, transition = "none" })
+        title = ui.vstack { align = "start", spacing = 4,
+            ui.hstack { spacing = 7,
+                ui.text(name, { key = code .. ":name", style = "title", frame = { w = "fill", min_w = 48 } }),
+                ui.text(amount(q, h_pt[2]), { key = code .. ":price", style = "kpi", color = h_col, transition = "none" }),
+                mark,
+                ui.text(h_pct_s, { key = code .. ":pct", style = "metric", color = h_col, transition = "none" }) },
+            ui.hstack(sub),
+        }
+    else
+        local sub = { spacing = 7, text(display(code) .. (q and q.unit and " " .. q.unit or ""), "caption", gray) }
+        if count > 1 then sub[#sub + 1] = text(s.focus .. "/" .. count, "caption", gray) end
+        sub[#sub + 1] = text(status, "subtitle", stale and p.color.warning or gray)
+        if stamp ~= "" then sub[#sub + 1] = text(stamp, "caption", gray) end
+        if show_avg and vwap then
+            sub[#sub + 1] = text("均 " .. amount(q, vwap), "caption", amber_text, code .. ":avg")
+        end
+        sub[#sub + 1] = ui.spacer()
+        if q then
+            sub[#sub + 1] = text((q.last > q.prev and "+" or "") .. amount(q, q.last - q.prev), "metric", color, code .. ":diff")
+        end
+        title = ui.vstack { align = "start", spacing = 4,
+            ui.hstack { spacing = 7,
+                ui.text(name, { key = code .. ":name", style = "title", frame = { w = "fill", min_w = 48 } }),
+                text(price_text, "kpi", color, code .. ":price"), mark, pct() },
+            ui.hstack(sub),
+        }
+    end
+    local c_page = chart_page(row, color, s.hover)
+    local init_dp = math.max(1, math.min(2, s.detail_page or 1))
+    local bottom = q and ui.pager {
+        key = "detail:" .. code, initial_page = init_dp,
+        on_change = function(pg)
+            detail_page = pg
+            act:set { detail_page = pg }
+        end,
+        c_page, depth_page(row, color, vwap),
+    } or c_page
     return {
         active = not not s.active, compact = compact, minimal = mark,
-        expanded = { size = "xl", leading = bell, center = title,
-            trailing = ui.hstack { spacing = 6,
-                ui.button(ui.symbol("Refresh", { size = 16 }), function() refresh("manual") end,
-                    { key = "refresh", accessible_name = "刷新行情", loading = s.busy }),
-                settings },
+        expanded = { size = "xl", leading = leading, center = title, trailing = detail_trailing,
             bottom = bottom,
             background = ui.canvas(480, 260, function(g)
                 g:rect(0, 0, 480, 260, { color = g:radial_gradient(150, 0, 340, {{0, color .. "28"}, {1, "#080B11"}}) })
@@ -1379,7 +1655,7 @@ local function view(s)
     }
 end
 
-local function cancel_minutes()
+cancel_minutes = function()
     if minutes then minutes(); minutes = nil end
     if rows[focus] and rows[focus].loading then rows[focus].loading, rows[focus].fetched = false, nil end
 end
@@ -1416,7 +1692,7 @@ end
 
 local function load_minutes(force)
     local row = rows[focus]
-    if mode ~= "expanded" or minutes or not row or not row.q or row.failed then return end
+    if mode ~= "expanded" or not detail or minutes or not row or not row.q or row.failed then return end
     if not force and row.fetched and os.time() - row.fetched < 60 then return end
     row.fetched = os.time()
     local kind = row.market.kind
@@ -1457,12 +1733,24 @@ local function load_minutes(force)
     end
 end
 
-select_stock = function(index)
-    if index == focus or not rows[index] then return end
-    cancel_minutes()
-    focus = index
+open_detail = function(index)
+    if not rows[index] then return end
+    if index ~= focus then cancel_minutes() end
+    focus, detail, detail_page, hover_idx = index, true, 1, false
+    overview_page = math.floor((index - 1) / 9) + 1
     load_minutes()
-    act:set { focus = focus }
+    act:set { focus = focus, detail = true, detail_page = 1, hover = false, overview_page = overview_page }
+end
+
+step_detail = function(delta)
+    local n = #rows
+    if n <= 1 then return end
+    local idx = ((focus - 1 + delta) % n) + 1
+    cancel_minutes()
+    focus, detail, hover_idx = idx, true, false
+    overview_page = math.floor((idx - 1) / 9) + 1
+    load_minutes()
+    act:set { focus = focus, detail = true, detail_page = detail_page, hover = false, overview_page = overview_page }
 end
 
 local function update_clocks()
@@ -1519,7 +1807,10 @@ local function apply_quotes(batch, parse, round)
             local reasons = crossed(row, q, now)
             if reasons then round.hits[#round.hits + 1] = { row = row, index = i, reasons = reasons } end
             if old and q.session ~= old.session then
-                if i == focus then cancel_minutes() end
+                if i == focus then
+                    cancel_minutes()
+                    hover_idx = false
+                end
                 row.points, row.fetched = nil, nil
             end
             row.q = q
@@ -1534,11 +1825,14 @@ local function finish_round(round)
     if round.left > 0 then return end
     table.sort(round.hits, function(a, b) return a.index < b.index end)
     schedule(round.active)
-    act:set { active = round.active, busy = false }
+    act:set { active = round.active, busy = false, hover = hover_idx }
     if #round.hits > 0 then
         alert = island.alert { id = "threshold", channel = "threshold", duration = 5,
             accent = tint(round.hits[1].row.q), view = notice(round.hits, island.settings.discreet),
-            on_click = function() select_stock(round.hits[1].index) end,
+            on_click = function()
+                alert_jump = mode ~= "expanded"
+                open_detail(round.hits[1].index)
+            end,
             on_end = function() alert = nil end }
     end
 end
@@ -1700,8 +1994,14 @@ local function configure(settings)
             if selected and code == selected.code then focus = #rows end
         end
     end
+    if not rows[focus] or not selected or rows[focus].code ~= selected.code then
+        detail, detail_page, hover_idx = false, 1, false
+    end
+    local max_page = math.max(1, math.ceil(#rows / 9))
+    overview_page = math.min(overview_page, max_page)
     update_clocks()
-    local state = { rows = rows, focus = focus, discreet = settings.discreet, active = false, busy = false }
+    local state = { rows = rows, focus = focus, detail = detail, detail_page = detail_page, hover = hover_idx,
+        overview_page = overview_page, discreet = settings.discreet, active = false, busy = false }
     if act then act:set(state)
     else act = island.activity { id = "quotes", channel = "quotes", priority = 35, accent = blue, view = view, state = state } end
     refresh()
@@ -1710,32 +2010,38 @@ end
 island.preview(function(request)
     local ts = civil_ts(2026, 12, 18, 14, 27, 0)
     local q = { name = "沪金主连", last = 798.52, prev = 790.60, high = 800.40, open = 792.20,
-        low = 789.80, pct = 1.00, amp = (800.40 - 789.80) / 790.60 * 100,
+        low = 789.80, pct = 1.00, amp = 1.34,
         vol = 267185, oi = 168580, avg = 795.40,
         bid = 798.50, ask = 798.54, bid_vol = 18, ask_vol = 11, book_b = 86, book_a = 54,
         day = "20261218", session = "20261218", ts = ts,
         time = "14:27", digits = 2, unit = "CNY" }
     local now = { live = true, day = q.day, session = q.session, ts = ts,
         seg_start = ts - 57 * 60, label = "盘中" }
+    local closed_us = { live = false, day = q.day, session = q.session, ts = ts,
+        seg_start = ts, label = "收盘" }
     local sample = { code = "nf_AU0", market = cn_0230, def = nf_defs.AU, now = now, q = q, swing = 1, points = {} }
     if request.kind == "alert" and request.channel == "threshold" then
         return { accent = red, view = notice({ { row = sample, reasons = { "涨幅达 1%" } } }, island.settings.discreet) }
     elseif request.kind == "activity" and request.channel == "quotes" then
-        local sum = 0
-        for i, n in ipairs { 2.20,1.60,2.10,0.90,-0.80,0.30,1.40,1.90,1.10,2.80,2.30,3.20,2.70,3.60,4.10,3.40,
-            4.30,3.80,4.50,3.90,3.50,4.20,3.10,3.60,2.90,3.80,4.90,5.40,4.70,5.80,5.30,6.40,6.00,6.90,6.20,
-            7.40,7.10,6.50,7.20,7.80,7.10,6.80,7.50,6.90,7.40,8.20,7.90,8.80,8.40,9.10,9.80,9.20,8.60,8.10,
-            8.70,8.30,7.92 } do
-            local val = 790.60 + n
-            sum = sum + val
-            sample.points[i] = { (i - 1) * 522 / (56 * 555), val, sum / i }
+        local function mk(code, mkt, def, st, name, last, prev, pct, digits, unit, avg, swing)
+            return { code = code, market = mkt, def = def, now = st, swing = swing,
+                q = { name = name, last = last, prev = prev, high = last, open = prev, low = prev,
+                    pct = pct, avg = avg, day = q.day, session = q.session, ts = ts,
+                    time = "14:27", digits = digits or 2, unit = unit } }
         end
-        return { accent = blue, view = view { active = true, focus = 1, discreet = island.settings.discreet,
-            rows = { sample,
-                { code = "sh000001", market = cn, now = now,
-                    q = { name = "上证指数", pct = 1.26, day = q.day, ts = ts, seg_start = now.seg_start } },
-                { code = "hf_GC", market = hf_cme, def = hf_defs.GC, now = now,
-                    q = { name = "纽约黄金", pct = -0.52, day = q.day, ts = ts, seg_start = now.seg_start } } } } }
+        return { accent = blue, view = view { active = true, focus = 1, detail = false, detail_page = 1,
+            hover = false, overview_page = 1, discreet = island.settings.discreet,
+            rows = {
+                sample,
+                mk("sh000001", cn, nil, now, "上证指数", 3428.60, 3385.94, 1.26, 2),
+                mk("hkHSI", hk, nil, now, "恒生指数", 22006.64, 21872.67, 0.61, 2),
+                mk("hk00700", hk, nil, now, "腾讯控股", 341.000, 342.000, -0.29, 3, "HKD"),
+                mk("nf_T0", cffex_bond, nf_defs.T, now, "10年国债", 110.615, 110.500, 0.10, 3, "CNY", 110.646),
+                mk("hf_CL", hf_cme, hf_defs.CL, now, "WTI原油", 81.48, 80.00, 1.85, 2, "USD"),
+                mk("us.IXIC", us, nil, closed_us, "纳斯达克", 20184.50, 19901.89, 1.42, 2),
+                mk("nf_RB0", cn_23, nf_defs.RB, now, "螺纹钢主连", 3352.00, 3391.00, -1.15, 2, "CNY", 3366.00),
+                mk("hf_GC", hf_cme, hf_defs.GC, now, "纽约黄金", 2652.40, 2666.30, -0.52, 2, "USD"),
+            } } }
     end
 end)
 
@@ -1743,9 +2049,17 @@ island.on("presentation", function(id, next_mode)
     if id ~= "quotes" then return end
     mode = next_mode
     if mode == "expanded" then
-        load_minutes()
-        act:set {}
-    else cancel_minutes() end
+        if alert_jump then
+            alert_jump = false
+            load_minutes()
+        else
+            detail, detail_page, hover_idx = false, 1, false
+        end
+        act:set { detail = detail, detail_page = detail_page, hover = hover_idx }
+    else
+        alert_jump, hover_idx = false, false
+        cancel_minutes()
+    end
 end)
 island.on("settings", configure)
 island.on("unload", function()
