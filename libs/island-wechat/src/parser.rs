@@ -43,6 +43,7 @@ impl ParsedSession {
 
 const SESSION_PREFIX: &str = "session_item_";
 const SERVICE_LABEL: &str = "服务号";
+const SERVICE_NOTIFY_LABEL: &str = "服务通知";
 const OFFICIAL_LABEL: &str = "公众号";
 const SUBSCRIPTION_LABEL: &str = "订阅号";
 const SUBSCRIPTION_BOX: &str = "订阅号消息";
@@ -72,15 +73,13 @@ pub fn parse_session(
 
     let auto_id = automation_id.map(str::trim).unwrap_or("");
     let key = resolve_key(title, auto_id);
+    let personal = is_personal_id(&key);
 
     let mut unread: Option<u32> = None;
     let mut muted = false;
     let mut mention = false;
-    let mut has_service_label = title == SERVICE_LABEL;
-    let mut has_official_label = matches!(
-        title,
-        OFFICIAL_LABEL | SUBSCRIPTION_LABEL | SUBSCRIPTION_BOX
-    );
+    let mut has_service_label = !personal && is_service_title(title);
+    let mut has_official_label = !personal && is_official_title(title);
     let mut has_group_label = false;
     let mut timestamp = "";
     let mut timestamp_idx = lines.len();
@@ -95,10 +94,10 @@ pub fn parse_session(
         if matches!(line, "有人@我" | "@我" | "[有人@我]") {
             mention = true;
         }
-        if line == SERVICE_LABEL {
+        if matches!(line, SERVICE_LABEL | SERVICE_NOTIFY_LABEL) {
             has_service_label = true;
         }
-        if matches!(line, OFFICIAL_LABEL | SUBSCRIPTION_LABEL) {
+        if matches!(line, OFFICIAL_LABEL | SUBSCRIPTION_LABEL | SUBSCRIPTION_BOX) {
             has_official_label = true;
         }
         if line == GROUP_LABEL {
@@ -110,17 +109,23 @@ pub fn parse_session(
         }
     }
 
-    let is_service_aggregate =
-        title == SERVICE_LABEL || lines.get(1).copied() == Some(SERVICE_LABEL);
+    let is_service_aggregate = !personal
+        && (matches!(title, SERVICE_LABEL | SERVICE_NOTIFY_LABEL)
+            || matches!(
+                lines.get(1).copied(),
+                Some(SERVICE_LABEL | SERVICE_NOTIFY_LABEL)
+            ));
+    let is_aggregate_tag =
+        |line: &str| is_service_aggregate && matches!(line, SERVICE_LABEL | SERVICE_NOTIFY_LABEL);
     let mut preview_parts = Vec::new();
     for &line in &lines[1..timestamp_idx] {
-        if !is_presentation_only(line) && line != SERVICE_LABEL {
+        if !is_presentation_only(line) && !is_aggregate_tag(line) {
             preview_parts.push(line);
         }
     }
     if preview_parts.is_empty() && timestamp_idx < lines.len() {
         for &line in &lines[timestamp_idx + 1..] {
-            if !is_presentation_only(line) && line != SERVICE_LABEL && !is_timestamp(line) {
+            if !is_presentation_only(line) && !is_aggregate_tag(line) && !is_timestamp(line) {
                 preview_parts.push(line);
             }
         }
@@ -129,7 +134,7 @@ pub fn parse_session(
     let raw_preview = if preview_parts.is_empty() {
         ""
     } else if is_service_aggregate {
-        // 服务号聚合行按最新在前排列多条摘要，必须取首条。
+        // 服务号与服务通知聚合行按最新在前排列多条摘要，必须取首条。
         preview_parts[0]
     } else {
         preview_parts[preview_parts.len() - 1]
@@ -147,6 +152,7 @@ pub fn parse_session(
         title,
         &key,
         auto_id,
+        personal,
         has_service_label,
         has_official_label,
         has_group_label,
@@ -192,44 +198,112 @@ fn resolve_key(title: &str, auto_id: &str) -> String {
     title.to_owned()
 }
 
+fn strip_session_prefix(value: &str) -> &str {
+    let trimmed = value.trim();
+    trimmed.strip_prefix(SESSION_PREFIX).unwrap_or(trimmed)
+}
+
+fn is_personal_id(value: &str) -> bool {
+    let id = strip_session_prefix(value);
+    id.get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case("wxid_"))
+        || id
+            .get(id.len().saturating_sub(7)..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case("@openim"))
+}
+
+fn is_service_title(title: &str) -> bool {
+    matches!(
+        title,
+        SERVICE_LABEL
+            | SERVICE_NOTIFY_LABEL
+            | "服务号通知"
+            | "小程序客服消息"
+            | "微信支付"
+            | "微信团队"
+            | "公众平台安全助手"
+            | "QQ邮箱提醒"
+    )
+}
+
+fn is_official_title(title: &str) -> bool {
+    matches!(
+        title,
+        OFFICIAL_LABEL
+            | SUBSCRIPTION_LABEL
+            | SUBSCRIPTION_BOX
+            | "腾讯新闻"
+            | "微信运动"
+            | "微信游戏"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn classify_session(
     title: &str,
     key: &str,
     auto_id: &str,
+    personal: bool,
     has_service_label: bool,
     has_official_label: bool,
     has_group_label: bool,
     mention: bool,
 ) -> SessionKind {
-    if has_service_label {
+    if has_service_label || is_service_id(key) || is_service_id(auto_id) {
         return SessionKind::Service;
     }
     if has_official_label || is_official_id(key) || is_official_id(auto_id) {
         return SessionKind::Official;
     }
     if has_group_label
-        || mention
         || is_group_id(key)
         || is_group_id(auto_id)
-        || title.contains('群')
+        || (!personal && (mention || title.contains('群')))
     {
         return SessionKind::Group;
     }
     SessionKind::Message
 }
 
+fn is_service_id(value: &str) -> bool {
+    const SERVICE_IDS: &[&str] = &[
+        "notifymessage",
+        "brandsessionholder",
+        "brandservicesessionholder",
+        "service_notification",
+        "service_box",
+        "appbrandcustomerservicemsg",
+        "appbrand_notify_message",
+        "weixinpay",
+        "gh_3dfda90e39d6",
+        "weixin",
+        "mphelper",
+        "qqmail",
+    ];
+    let id = strip_session_prefix(value);
+    SERVICE_IDS.iter().any(|cand| id.eq_ignore_ascii_case(cand))
+}
+
 fn is_official_id(value: &str) -> bool {
-    let normalized = value
-        .trim()
-        .strip_prefix(SESSION_PREFIX)
-        .unwrap_or(value.trim());
-    normalized
-        .get(..3)
+    const OFFICIAL_IDS: &[&str] = &[
+        "officialaccounts",
+        "brand_timeline",
+        "subscription_messages",
+        "newsapp",
+        "werun-wechat",
+        "wechat_game",
+    ];
+    let id = strip_session_prefix(value);
+    id.get(..3)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("gh_"))
+        || OFFICIAL_IDS
+            .iter()
+            .any(|cand| id.eq_ignore_ascii_case(cand))
 }
 
 fn is_group_id(value: &str) -> bool {
-    value.to_ascii_lowercase().contains("@chatroom")
+    let lower = strip_session_prefix(value).to_ascii_lowercase();
+    lower.contains("@chatroom") || lower.contains("@im.chatroom")
 }
 
 fn parse_unread_line(line: &str) -> Option<u32> {
@@ -495,7 +569,58 @@ mod tests {
         .unwrap();
         assert_eq!(official.kind, SessionKind::Official);
 
-        assert!(parse_session("折叠的聊天\n某群: 消息\n10:00", 4, None).is_none());
+        let notify = parse_session(
+            "服务通知\n[1条]\n顺丰速运：快件已派送\n10:36",
+            4,
+            Some("session_item_notifymessage"),
+        )
+        .unwrap();
+        assert_eq!(notify.kind, SessionKind::Service);
+        assert_eq!(notify.sender.as_deref(), Some("顺丰速运"));
+        assert_eq!(notify.body, "快件已派送");
+
+        let pay = parse_session(
+            "微信支付\n收款到账通知\n10:35",
+            5,
+            Some("session_item_gh_3dfda90e39d6"),
+        )
+        .unwrap();
+        assert_eq!(pay.kind, SessionKind::Service);
+
+        let news = parse_session(
+            "腾讯新闻\n早间要闻速览\n09:00",
+            6,
+            Some("session_item_newsapp"),
+        )
+        .unwrap();
+        assert_eq!(news.kind, SessionKind::Official);
+
+        let wecom_group = parse_session(
+            "项目协同\n小王: 下午两点评审\n10:30",
+            7,
+            Some("session_item_8899@im.chatroom"),
+        )
+        .unwrap();
+        assert_eq!(wecom_group.kind, SessionKind::Group);
+        assert_eq!(wecom_group.sender.as_deref(), Some("小王"));
+
+        let personal_qun = parse_session(
+            "张群\n晚上一起吃饭\n10:20",
+            8,
+            Some("session_item_wxid_zhangqun"),
+        )
+        .unwrap();
+        assert_eq!(personal_qun.kind, SessionKind::Message);
+
+        let openim_friend = parse_session(
+            "腾讯新闻\n这是外部联系人昵称\n10:15",
+            9,
+            Some("session_item_alice@openim"),
+        )
+        .unwrap();
+        assert_eq!(openim_friend.kind, SessionKind::Message);
+
+        assert!(parse_session("折叠的聊天\n某群: 消息\n10:00", 10, None).is_none());
     }
 
     #[test]

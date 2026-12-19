@@ -1,4 +1,4 @@
-//! 验证微信消息插件的分类提醒、免打扰/前台静默实时设置、已读联动撤回、点击直达重试、预览与真实 DLL 卸载。
+//! 验证微信消息插件的类型开关（服务号与公众号默认静默）、免打扰/前台静默实时设置、已读联动撤回、点击直达重试、预览与真实 DLL 卸载。
 #[path = "common/cdylib.rs"]
 mod cdylib;
 #[allow(dead_code)]
@@ -48,25 +48,51 @@ function M.watch(fn)
         updated = {},
         removed = {},
       }
-    elseif cmd == "update_and_read" then
+    elseif cmd == "service_and_official" then
       _G.__mock_time = "10:42"
       listener {
+        added = {
+          { id = "notify_msg", kind = "service", title = "服务通知", sender = "顺丰速运", body = "您的快件已签收", unread = 1, muted = false, mention = false, foreground = false },
+          { id = "gh_weekly", kind = "official", title = "技术周刊", body = "第 42 期已发布", unread = 1, muted = false, mention = true, foreground = false },
+        },
+        updated = {},
+        removed = {},
+      }
+    elseif cmd == "update_in_flight" then
+      _G.__mock_time = "10:43"
+      listener {
         added = {},
-        removed = { "service_box" },
+        removed = {},
         updated = {
           { id = "xiaolin", kind = "message", title = "小林", body = "记得带头盔", unread = 2, muted = false, mention = false, foreground = false, avatar = png },
           { id = "gh_weekly", kind = "official", title = "技术周刊", body = "勘误更新", unread = 2, muted = false, mention = false, foreground = false },
         },
       }
-    elseif cmd == "muted_allowed_and_fg" then
-      _G.__mock_time = "10:43"
+    elseif cmd == "group_and_fg_filter" then
+      _G.__mock_time = "10:44"
       listener {
         added = {
-          { id = "noisy@chatroom", kind = "group", title = "闲聊大群", sender = "路人", body = "免打扰放行测试", unread = 3, muted = true, mention = false, foreground = false },
+          { id = "unmuted@chatroom", kind = "group", title = "项目讨论组", sender = "小王", body = "普通群聊消息", unread = 1, muted = false, mention = false, foreground = false },
+          { id = "at_me@chatroom", kind = "group", title = "项目讨论组", sender = "小王", body = "请确认排期", unread = 1, muted = false, mention = true, foreground = false },
           { id = "fg_friend", kind = "message", title = "前台好友", body = "前台静默时不弹窗", unread = 1, muted = false, mention = false, foreground = true },
         },
         updated = {},
         removed = {},
+      }
+    elseif cmd == "muted_allowed" then
+      _G.__mock_time = "10:45"
+      listener {
+        added = {
+          { id = "noisy@chatroom", kind = "group", title = "闲聊大群", sender = "路人", body = "免打扰放行测试", unread = 3, muted = true, mention = false, foreground = false },
+        },
+        updated = {},
+        removed = {},
+      }
+    elseif cmd == "read_xiaolin" then
+      listener {
+        added = {},
+        updated = {},
+        removed = { "xiaolin" },
       }
     end
     island.activity { id = "receipt" }
@@ -102,21 +128,51 @@ fn labels(view: &Layout) -> Vec<&str> {
         .collect()
 }
 
-fn apply_settings(
-    host: &mut PluginHost,
+#[derive(Clone, Copy)]
+struct WeChatPrefs {
+    message: bool,
+    group: bool,
+    mention: bool,
+    service: bool,
+    official: bool,
     alert_duration: i64,
     ignore_muted: bool,
     suppress_foreground: bool,
-) {
+}
+
+impl Default for WeChatPrefs {
+    fn default() -> Self {
+        Self {
+            message: true,
+            group: true,
+            mention: true,
+            service: false,
+            official: false,
+            alert_duration: 15,
+            ignore_muted: true,
+            suppress_foreground: false,
+        }
+    }
+}
+
+fn apply_settings(host: &mut PluginHost, prefs: WeChatPrefs) {
     let settings = [
+        ("message".into(), toml::Value::Boolean(prefs.message)),
+        ("group".into(), toml::Value::Boolean(prefs.group)),
+        ("mention".into(), toml::Value::Boolean(prefs.mention)),
+        ("service".into(), toml::Value::Boolean(prefs.service)),
+        ("official".into(), toml::Value::Boolean(prefs.official)),
         (
             "alert_duration".into(),
-            toml::Value::Integer(alert_duration),
+            toml::Value::Integer(prefs.alert_duration),
         ),
-        ("ignore_muted".into(), toml::Value::Boolean(ignore_muted)),
+        (
+            "ignore_muted".into(),
+            toml::Value::Boolean(prefs.ignore_muted),
+        ),
         (
             "suppress_foreground".into(),
-            toml::Value::Boolean(suppress_foreground),
+            toml::Value::Boolean(prefs.suppress_foreground),
         ),
     ]
     .into_iter()
@@ -147,10 +203,17 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
     .unwrap();
 
     let mut host = files.start();
+    let loaded = &host.plugins()[0].settings;
+    assert_eq!(loaded.get("message"), Some(&toml::Value::Boolean(true)));
+    assert_eq!(loaded.get("group"), Some(&toml::Value::Boolean(true)));
+    assert_eq!(loaded.get("mention"), Some(&toml::Value::Boolean(true)));
+    assert_eq!(loaded.get("service"), Some(&toml::Value::Boolean(false)));
+    assert_eq!(loaded.get("official"), Some(&toml::Value::Boolean(false)));
     assert_eq!(
-        host.plugins()[0].settings.get("alert_duration"),
+        loaded.get("alert_duration"),
         Some(&toml::Value::Integer(15))
     );
+
     let inbox_id = ActivityId::new("wechat", "inbox");
     let channels = host.plugins()[0].policy.channels.clone();
     assert_eq!(
@@ -163,7 +226,7 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
         assert_eq!(channels[ch], ChannelPolicy::DEFAULT_ALERT);
     }
 
-    // 校验全部 5 个 Channel 在各打扰等级与停靠方向下的预览输出。
+    // 即使服务号与公众号默认关闭，全部 5 个 Channel 在各打扰等级与停靠方向下的预览仍须正常返回。
     preview::check(&host, "wechat", "inbox", "微信通知");
     preview::check(&host, "wechat", "message", "小林");
     preview::check(&host, "wechat", "group", "周末骑行群");
@@ -202,9 +265,10 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
         (**a).clone()
     };
 
-    // 首轮：默认提示时长 15 秒；免打扰且无 @我 的 noisy@chatroom 被默认过滤，带 @我 的免打扰群正常提醒。
+    // 首轮：服务号与公众号默认关闭不提示，免打扰且无 @我 的 noisy@chatroom 默认过滤；
+    // 仅好友消息与带 @我 的群消息弹出提醒。
     let initial = step(&host, "initial");
-    assert_eq!(initial.len(), 4);
+    assert_eq!(initial.len(), 2);
     let a_friend = check_alert(
         &initial[0],
         "xiaolin",
@@ -221,22 +285,6 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
         "[2条] 明早八点集合",
         15,
     );
-    let a_service = check_alert(
-        &initial[2],
-        "service_box",
-        "service",
-        "顺丰速运",
-        "您的快件已签收",
-        15,
-    );
-    let a_official = check_alert(
-        &initial[3],
-        "gh_weekly",
-        "official",
-        "技术周刊",
-        "第 42 期已发布",
-        15,
-    );
 
     let finish = |host: &PluginHost, a: &AlertSnapshot, reason| {
         assert!(host.route(StageEvent::AlertEnded(a.id.clone(), a.revision, reason)));
@@ -249,12 +297,9 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
         s
     };
 
-    let _ = &a_official;
     finish(&host, &a_friend, Timeout);
     assert!(expect_activity(&host, "inbox").active);
     finish(&host, &a_group, Preempted);
-    expect_activity(&host, "inbox");
-    finish(&host, &a_service, Expired);
     let snap = expect_activity(&host, "inbox");
 
     let folded = compact(&snap.views, None);
@@ -270,13 +315,44 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
     let text = labels(&list);
     assert_eq!(
         &text[..3],
-        ["微信通知", "3 条待处理 · 1 条提到我", "全部忽略"]
+        ["微信通知", "2 条待处理 · 1 条提到我", "全部忽略"]
     );
 
-    // 微信内已读 service_box 自动从积压移除；
+    // 手动开启服务号通知和公众号与订阅号后，新到达的通知正常弹窗；
+    // 且公众号即便携带伪造的 mention 标记也不会展示「[有人@我]」前缀。
+    apply_settings(
+        &mut host,
+        WeChatPrefs {
+            service: true,
+            official: true,
+            ..Default::default()
+        },
+    );
+    let enabled_batch = step(&host, "service_and_official");
+    assert_eq!(enabled_batch.len(), 2);
+    let a_service = check_alert(
+        &enabled_batch[0],
+        "notify_msg",
+        "service",
+        "顺丰速运",
+        "您的快件已签收",
+        15,
+    );
+    let a_official = check_alert(
+        &enabled_batch[1],
+        "gh_weekly",
+        "official",
+        "技术周刊",
+        "第 42 期已发布",
+        15,
+    );
+    finish(&host, &a_service, Expired);
+    let with_service = expanded(&expect_activity(&host, "inbox").views);
+    assert_eq!(labels(&with_service)[1], "3 条待处理 · 1 条提到我");
+
     // 已进入积压列表的 xiaolin 收到第 2 条消息时以稳定 ID "xiaolin" 再次弹出新横幅；
-    // 仍在途的 gh_weekly 横幅同样以稳定 ID "gh_weekly" 原位更新（不发前置 Dismiss，保证同 Owner::Alert 下头像零闪烁）。
-    let rev = step(&host, "update_and_read");
+    // 仍在途的 gh_weekly 横幅同样以稳定 ID "gh_weekly" 原位更新（不发前置 Dismiss，保证头像零闪烁）。
+    let rev = step(&host, "update_in_flight");
     let xiaolin_alert = rev
         .iter()
         .find_map(|c| match c {
@@ -302,12 +378,27 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
         .expect("在途 gh_weekly 横幅应以同一稳定 ID 原位更新");
     assert_eq!(gh_updated.id, a_official.id);
 
-    // 第 2 条 xiaolin 横幅同样自然超时后，回到积压顶部且不产生重复会话行。
+    // 第 2 条 xiaolin 横幅自然超时后，回到积压顶部且不产生重复会话行。
     finish(&host, &xiaolin_alert, Timeout);
-    let updated_inbox = expanded(&expect_activity(&host, "inbox").views);
+    let before_disable = expanded(&expect_activity(&host, "inbox").views);
+    assert_eq!(labels(&before_disable)[1], "3 条待处理 · 1 条提到我");
+
+    // 再次关闭服务号与公众号开关时，在途 gh_weekly 横幅立即撤回，积压中的 notify_msg 同步移除。
+    apply_settings(&mut host, WeChatPrefs::default());
+    let mut saw_dismiss = false;
+    let mut updated_inbox = None;
+    for _ in 0..2 {
+        match next(&host) {
+            HostCommand::Dismiss(id) if &*id.id == "gh_weekly" => saw_dismiss = true,
+            HostCommand::Upsert(s) if s.id == inbox_id => updated_inbox = Some(expanded(&s.views)),
+            other => panic!("关闭服务号与公众号后收到意外指令: {other:?}"),
+        }
+    }
+    assert!(saw_dismiss, "关闭公众号开关应立即撤回在途 gh_weekly 横幅");
+    let updated_inbox = updated_inbox.expect("关闭服务号开关应同步清理积压列表");
     let rev_text = labels(&updated_inbox);
     assert_eq!(rev_text[1], "2 条待处理 · 1 条提到我");
-    assert_eq!(&rev_text[3..6], ["小林", "[2条] 记得带头盔", "10:42"]);
+    assert_eq!(&rev_text[3..6], ["小林", "[2条] 记得带头盔", "10:43"]);
     assert_eq!(
         &rev_text[6..],
         ["阿远 · 周末骑行群", "@我", "[2条] 明早八点集合", "10:41"]
@@ -321,30 +412,73 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
     let single = expanded(&expect_activity(&host, "inbox").views);
     assert_eq!(labels(&single)[1], "1 条待处理");
 
-    // 动态修改设置：提示时长调为 3 秒 + 放行免打扰会话 + 开启微信前台静默（Applied 不重载）。
-    apply_settings(&mut host, 3, false, true);
-    let batch2 = step(&host, "muted_allowed_and_fg");
-    assert_eq!(batch2.len(), 1);
+    // 关闭常规群消息但保留「群聊 @我」，提示时长调为 3 秒并开启前台静默：
+    // 未免打扰的普通群聊与前台好友均静默，仅 @我 的群聊弹窗。
+    apply_settings(
+        &mut host,
+        WeChatPrefs {
+            group: false,
+            mention: true,
+            alert_duration: 3,
+            suppress_foreground: true,
+            ..Default::default()
+        },
+    );
+    let group_filtered = step(&host, "group_and_fg_filter");
+    assert_eq!(group_filtered.len(), 1);
+    let a_mention = check_alert(
+        &group_filtered[0],
+        "at_me@chatroom",
+        "group",
+        "[有人@我] 小王 · 项目讨论组",
+        "请确认排期",
+        3,
+    );
+    finish(&host, &a_mention, Timeout);
+    let with_mention = expanded(&expect_activity(&host, "inbox").views);
+    assert_eq!(labels(&with_mention)[1], "2 条待处理 · 1 条提到我");
+
+    // 同时关闭「群消息」与「群聊 @我」后，积压中的 @我 群聊立即清理。
+    apply_settings(
+        &mut host,
+        WeChatPrefs {
+            group: false,
+            mention: false,
+            ..Default::default()
+        },
+    );
+    let after_mention_off = expanded(&expect_activity(&host, "inbox").views);
+    assert_eq!(labels(&after_mention_off)[1], "1 条待处理");
+
+    // 恢复群消息并关闭「忽略免打扰会话」，免打扰群正常进入积压；重新开启忽略免打扰后立即清理。
+    apply_settings(
+        &mut host,
+        WeChatPrefs {
+            ignore_muted: false,
+            ..Default::default()
+        },
+    );
+    let muted_batch = step(&host, "muted_allowed");
+    assert_eq!(muted_batch.len(), 1);
     let a_muted = check_alert(
-        &batch2[0],
+        &muted_batch[0],
         "noisy@chatroom",
         "group",
         "路人 · 闲聊大群",
         "[3条] 免打扰放行测试",
-        3,
+        15,
     );
     finish(&host, &a_muted, Timeout);
     let two_rows = expanded(&expect_activity(&host, "inbox").views);
     assert_eq!(labels(&two_rows)[1], "2 条待处理");
 
-    // 重新开启忽略免打扰会话时，积压列表中的非 @我 免打扰项立即清理。
-    apply_settings(&mut host, 15, true, false);
+    apply_settings(&mut host, WeChatPrefs::default());
     let cleaned = expanded(&expect_activity(&host, "inbox").views);
     assert_eq!(labels(&cleaned)[1], "1 条待处理");
 
-    // 忽略最后一条后积压角标自动结束。
-    click(&host, &cleaned, "ignore:xiaolin");
-    assert_eq!(next(&host), HostCommand::End(inbox_id));
+    // 微信内读掉最后一条好友消息后，积压角标自动结束。
+    let read_cmds = step(&host, "read_xiaolin");
+    assert_eq!(read_cmds, [HostCommand::End(inbox_id)]);
 
     assert_eq!(host.unload("wechat"), UnloadResult::Exited);
 }
@@ -369,40 +503,18 @@ fn wechat_plugin_loads_previews_and_unloads_with_real_native_dll() {
     ] {
         preview::check(&host, "wechat", ch, expected);
     }
-    apply_settings(&mut host, 8, false, true);
+    apply_settings(
+        &mut host,
+        WeChatPrefs {
+            service: true,
+            alert_duration: 8,
+            ignore_muted: false,
+            suppress_foreground: true,
+            ..Default::default()
+        },
+    );
 
     let start = std::time::Instant::now();
     assert_eq!(host.unload("wechat"), UnloadResult::Exited);
     assert!(start.elapsed() < Duration::from_millis(500));
-}
-
-#[test]
-fn wechat_subscription_messages_dismiss_host_alerts() {
-    let lua = mlua::Lua::new();
-    let wrapper = include_str!("../../../libs/island-wechat/src/wechat.lua");
-    let script = r#"
-        local dismissed, callbacks, batch = {}, {}, nil
-        island = {
-            on = function(name, fn) callbacks[name] = fn end,
-            dismiss_alert = function(id) table.insert(dismissed, id) end,
-        }
-        local native = {
-            start = function() return {} end,
-            cancel = function() end,
-            poll = function() local value = batch; batch = nil; return value end,
-            activate = function(_, id) return id == "opened" end,
-        }
-        local wechat = assert((function(...) __WRAPPER__ end)(native, "island.wechat.changed"))
-        local seen = {}
-        wechat.watch(function(b) table.insert(seen, #b.removed) end)
-        batch = {removed = {"removed"}, added = {}, updated = {}}
-        callbacks["island.wechat.changed"]()
-        assert(wechat.activate("opened") == true)
-        assert(wechat.activate("missing") == false)
-        return table.concat(dismissed, ","), table.concat(seen, ",")
-    "#
-    .replace("__WRAPPER__", wrapper);
-    let (dismissed, seen): (String, String) = lua.load(script).eval().unwrap();
-    assert_eq!(dismissed, "removed,opened");
-    assert_eq!(seen, "1");
 }

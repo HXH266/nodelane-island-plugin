@@ -219,9 +219,11 @@ fn lua_wrapper_delivers_batches_validates_arguments_and_masks_callback_errors() 
     lua.load(
         r#"
         local callbacks = {}
-        island = {
+        island = setmetatable({
           on = function(ev, fn) callbacks[ev] = fn end,
-        }
+        }, {
+          __index = function(_, key) error("unexpected island." .. tostring(key)) end,
+        })
         local started, stopped, last_activated = 0, 0, nil
         local next_batch, activate_result = nil, true
         local w = (...)({

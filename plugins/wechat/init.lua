@@ -3,7 +3,7 @@
 @id          wechat
 @name        微信消息
 @description 通过 UI Automation 读取微信 4.x 会话未读消息，分类提醒并支持点按直达或唤醒微信
-@version     0.1.6
+@version     0.1.7
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -11,8 +11,13 @@
 ==/IslandPlugin==
 
 ==Settings==
+message = { type = "toggle", label = "好友与普通会话", default = true, description = "接收好友、企业微信联系人与文件传输助手等会话提醒。" }
+group = { type = "toggle", label = "群消息", default = true, description = "接收微信群与企业微信互通群的常规消息提醒。" }
+mention = { type = "toggle", label = "群聊 @我", default = true, description = "群聊中有人 @我 时提醒；即使关闭「群消息」或开启「忽略免打扰会话」仍会生效。" }
+service = { type = "toggle", label = "服务号通知", default = false, description = "接收服务号、服务通知、微信支付与小程序客服等通知。" }
+official = { type = "toggle", label = "公众号与订阅号", default = false, description = "接收公众号、订阅号消息与腾讯新闻等资讯推送。" }
 alert_duration = { type = "slider", label = "消息提示时长", default = 15, min = 1, max = 30, step = 1, unit = "秒", description = "控制新消息横幅与强提醒的停留时间（轻提示固定为 1.5 秒）；调整后立即对后续提醒生效。" }
-ignore_muted = { type = "toggle", label = "忽略免打扰会话", default = true, description = "跳过微信中设为「消息免打扰」的会话；有人 @我 时仍会提醒。" }
+ignore_muted = { type = "toggle", label = "忽略免打扰会话", default = true, description = "跳过微信中设为「消息免打扰」的会话；开启「群聊 @我」时，被提及仍会提醒。" }
 suppress_foreground = { type = "toggle", label = "微信在前台时静默", default = false, description = "正在使用微信窗口时不弹出新提醒；当前选中的聊天始终不重复提醒。" }
 ==/Settings==
 
@@ -50,11 +55,43 @@ local function avatar_for(bytes)
 end
 
 local channels = { message = true, group = true, service = true, official = true }
-local aggregate_titles = { ["服务号"] = true, ["公众号"] = true, ["订阅号"] = true, ["订阅号消息"] = true }
-local settings = island.settings or {}
-local alert_duration = tonumber(settings.alert_duration) or 15
-local ignore_muted = settings.ignore_muted ~= false
-local suppress_foreground = settings.suppress_foreground == true
+local aggregate_titles = {
+  ["服务号"] = true, ["服务通知"] = true, ["服务号通知"] = true,
+  ["公众号"] = true, ["订阅号"] = true, ["订阅号消息"] = true,
+}
+local type_enabled = {
+  message = true,
+  group = true,
+  mention = true,
+  service = false,
+  official = false,
+}
+local alert_duration = 15
+local ignore_muted = true
+local suppress_foreground = false
+
+local function sync_settings(s)
+  if type(s) ~= "table" then return end
+  type_enabled.message = s.message ~= false
+  type_enabled.group = s.group ~= false
+  type_enabled.mention = s.mention ~= false
+  type_enabled.service = s.service == true
+  type_enabled.official = s.official == true
+  alert_duration = tonumber(s.alert_duration) or 15
+  ignore_muted = s.ignore_muted ~= false
+  suppress_foreground = s.suppress_foreground == true
+end
+
+sync_settings(island.settings)
+
+local function is_allowed(row)
+  if row.channel == "group" and row.mention and type_enabled.mention then
+    return true
+  end
+  if not type_enabled[row.channel] then return false end
+  if ignore_muted and row.muted then return false end
+  return true
+end
 
 local function format_row(item)
   local channel = channels[item.kind] and item.kind or "message"
@@ -83,7 +120,7 @@ local function format_row(item)
     channel = channel,
     title = title,
     body = body,
-    mention = item.mention == true,
+    mention = channel == "group" and item.mention == true,
     muted = item.muted == true,
     activate = activate,
     photo = avatar_for(item.avatar),
@@ -231,11 +268,11 @@ local function show(item)
   local id = item.id
   if not id or id == "" then return false end
 
-  if ignore_muted and item.muted and not item.mention then
+  local row = format_row(item)
+  if not is_allowed(row) then
     return dismiss_session(id)
   end
 
-  local row = format_row(item)
   sequence = sequence + 1
   row.sequence, row.time = sequence, os.date("%H:%M")
 
@@ -257,34 +294,36 @@ local function show(item)
         alerts[id] = nil
       end
       if reason == "timeout" or reason == "expired" or reason == "preempted" then
-        if ignore_muted and row.muted and not row.mention then return end
+        if not is_allowed(row) then return end
         insert_pending(row)
         publish()
       end
     end,
   }
-  alerts[id] = { sequence = row.sequence, muted = row.muted, mention = row.mention, handle = handle }
+  alerts[id] = {
+    sequence = row.sequence,
+    channel = row.channel,
+    muted = row.muted,
+    mention = row.mention,
+    handle = handle,
+  }
   return had_pending
 end
 
 island.on("settings", function(next_settings)
   if type(next_settings) ~= "table" then return end
-  alert_duration = tonumber(next_settings.alert_duration) or 15
-  ignore_muted = next_settings.ignore_muted ~= false
-  suppress_foreground = next_settings.suppress_foreground == true
-  if ignore_muted then
-    for id, active in pairs(alerts) do
-      if active.muted and not active.mention then dismiss_alert(id) end
-    end
-    local changed = false
-    for i = #pending, 1, -1 do
-      if pending[i].muted and not pending[i].mention then
-        table.remove(pending, i)
-        changed = true
-      end
-    end
-    if changed then publish() end
+  sync_settings(next_settings)
+  for id, active in pairs(alerts) do
+    if not is_allowed(active) then dismiss_alert(id) end
   end
+  local changed = false
+  for i = #pending, 1, -1 do
+    if not is_allowed(pending[i]) then
+      table.remove(pending, i)
+      changed = true
+    end
+  end
+  if changed then publish() end
 end)
 
 wechat.watch(function(batch)
