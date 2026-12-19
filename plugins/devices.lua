@@ -3,7 +3,7 @@
 @id          devices
 @name        显示与设备
 @description 显示蓝牙与 2.4G 无线鼠标、键盘、耳机、手柄等设备电量，并提示无线外设连接、断开
-@version     0.4.0
+@version     0.4.1
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -21,6 +21,24 @@ type = "toggle"
 label = "显示数字"
 description = "在收起时的电量圆环旁显示百分比；关闭后只显示圆环。"
 default = true
+
+[auto_refresh]
+type = "toggle"
+label = "自动刷新"
+description = "按刷新间隔定时读取蓝牙和 2.4G 无线设备电量；关闭后仅在设备接入、断开或手动刷新时更新。"
+default = true
+
+[refresh_interval]
+type = "select"
+label = "自动刷新间隔"
+description = "仅在开启自动刷新时生效。"
+default = 30
+options = [
+    { value = 15, label = "15 秒" },
+    { value = 30, label = "30 秒" },
+    { value = 60, label = "1 分钟" },
+    { value = 300, label = "5 分钟" },
+]
 
 [warning]
 type = "slider"
@@ -455,10 +473,17 @@ local function sample_items()
 end
 
 local known, pending, alerts = {}, {}, {}
-local battery_act, page, save_failed, refreshing, refresh_timeout = nil, nil, nil, false, nil
+local battery_act, battery_timer, page, save_failed, refreshing, refresh_timeout = nil, nil, nil, nil, false, nil
 local last_rows, last_items
 local low_state, low_alerts = {}, {}
 local have_baseline = false
+
+local function set_refreshing(value)
+  if refreshing == value then return end
+  refreshing = value
+  if battery_act then battery_act:set { refreshing = refreshing } end
+  if page and page:is_open() then page:set {} end
+end
 
 local function dismiss_low_alert(id)
   local entry = low_alerts[id]
@@ -531,12 +556,12 @@ local function sync_battery(rows, force, quiet)
   local changed = not last_items or not same_battery(last_items, list)
   last_items, last_rows = list, rows
   if changed and page and page:is_open() then page:set {} end
-  if not changed and not force then return end
+  if not changed and not force then return false end
   update_low_alerts(list, quiet)
   local active = active_items(list)
   if #active == 0 then
     if battery_act then battery_act:finish(); battery_act = nil end
-    return
+    return changed
   end
   local state = { devices = active, refreshing = refreshing }
   if battery_act then
@@ -547,6 +572,7 @@ local function sync_battery(rows, force, quiet)
       state = state, view = battery_views,
     }
   end
+  return true
 end
 
 island.preview(function(request)
@@ -585,28 +611,26 @@ local function snapshot(settling_id, cached)
     end
     have_baseline = true
   end
-  sync_battery(rows)
-  return rows
+  return rows, sync_battery(rows)
 end
 
 refresh_devices = function()
   if refreshing then return end
   refreshing = true
+  local rows, changed = snapshot()
+  if not rows then
+    refreshing = false
+    return
+  end
+  if not changed then
+    if battery_act then battery_act:set { refreshing = true } end
+    if page and page:is_open() then page:set {} end
+  end
   if refresh_timeout then refresh_timeout:cancel() end
   refresh_timeout = island.after(8000, function()
     refresh_timeout = nil
-    if not refreshing then return end
-    refreshing = false
-    if last_rows then sync_battery(last_rows, true, true) end
+    set_refreshing(false)
   end)
-  local rows = snapshot()
-  if rows then
-    sync_battery(rows, true, true)
-  else
-    refreshing = false
-    if refresh_timeout then refresh_timeout:cancel(); refresh_timeout = nil end
-    if last_rows then sync_battery(last_rows, true, true) end
-  end
 end
 
 local function settle(event)
@@ -661,8 +685,11 @@ island.on("island.devices.battery", function()
   local was_refreshing = refreshing
   refreshing = false
   if refresh_timeout then refresh_timeout:cancel(); refresh_timeout = nil end
-  local rows = snapshot(nil, true)
-  if was_refreshing and rows then sync_battery(rows, true, true) end
+  local _, changed = snapshot(nil, true)
+  if was_refreshing and not changed then
+    if battery_act then battery_act:set { refreshing = false } end
+    if page and page:is_open() then page:set {} end
+  end
 end)
 snapshot()
 local subscription = island.on("island.devices", function()
@@ -684,21 +711,40 @@ if not watch then
 end
 
 -- 连接事件不可用时，仍可按周期刷新电量、修改设置并正常卸载。
-local battery_timer = island.every(30000, function() snapshot() end)
+local function refresh_seconds()
+  local seconds = tonumber(cfg.refresh_interval)
+  return (seconds == 15 or seconds == 30 or seconds == 60 or seconds == 300) and seconds or 30
+end
+
+local function schedule_battery_timer()
+  if battery_timer then battery_timer:cancel(); battery_timer = nil end
+  if cfg.auto_refresh == false then return end
+  battery_timer = island.every(refresh_seconds() * 1000, function()
+    if not refreshing then snapshot() end
+  end)
+end
+schedule_battery_timer()
 
 island.on("settings", function(settings)
-  local previous_accent = cfg.accent
+  local previous_accent, previous_auto, previous_interval = cfg.accent, cfg.auto_refresh, cfg.refresh_interval
   -- 旧阈值的滞回区不适用于新阈值，按当前电量静默重建基线。
   if cfg.warning ~= settings.warning or cfg.critical ~= settings.critical then
     for id in pairs(low_alerts) do dismiss_low_alert(id) end
     low_state = {}
   end
   configure(settings)
+  if cfg.auto_refresh ~= previous_auto or cfg.refresh_interval ~= previous_interval then
+    schedule_battery_timer()
+  end
   if battery_act and previous_accent ~= cfg.accent then
     battery_act:finish()
     battery_act = nil
   end
-  if last_rows then sync_battery(last_rows, true, true) end
+  local _, refreshed = false, false
+  if previous_auto == false and cfg.auto_refresh ~= false and not refreshing then
+    _, refreshed = snapshot()
+  end
+  if not refreshed and last_rows then sync_battery(last_rows, true, true) end
 end)
 
 local function update_device_option(id, show)
@@ -755,9 +801,24 @@ local function device_section(ctx)
   }
 end
 
+local function refresh_section(ctx)
+  page = ctx.session
+  return prefs.section {
+    title = "刷新",
+    description = "自动刷新按间隔读取设备电量；关闭后仍会响应设备接入、断开，也可随时手动刷新。",
+    actions = { prefs.action { label = "立即刷新", icon = "Refresh", loading = refreshing,
+      on_click = function() refresh_devices() end } },
+    children = {
+      prefs.setting { key = "auto_refresh" },
+      prefs.setting { key = "refresh_interval" },
+    },
+  }
+end
+
 island.preferences { mount = forms.page { tabs = { {
   id = "devices", title = "显示与设备", children = {
     device_section,
+    refresh_section,
     prefs.settings_section { title = "电量显示", keys = { "show_numbers" } },
     prefs.settings_section {
       title = "电量阈值与颜色",
@@ -772,7 +833,7 @@ island.preferences { mount = forms.page { tabs = { {
 } } } }
 
 island.on("unload", function()
-  battery_timer:cancel()
+  if battery_timer then battery_timer:cancel() end
   if refresh_timeout then refresh_timeout:cancel() end
   if watch then watch:cancel() end
   for _, timer in pairs(pending) do timer:cancel() end
