@@ -60,16 +60,24 @@ pub(crate) fn named_device_kind(name: &str) -> Option<Kind> {
         match words.next() {
             Some(
                 "viper" | "basilisk" | "deathadder" | "naga" | "orochi" | "cobra" | "mamba"
-                | "lancehead" | "atheris" | "ouroboros",
+                | "lancehead" | "atheris" | "ouroboros" | "hyperpolling",
             ) => return Some(Kind::Mouse),
             Some("blackshark" | "barracuda" | "kraken" | "nari") => return Some(Kind::Headphones),
             Some("blackwidow" | "deathstalker" | "huntsman") => return Some(Kind::Keyboard),
             _ => {}
         }
     }
-    if normalized.contains("毒蝰") || normalized.contains("蝰蛇") || normalized.contains("巴塞利斯")
+    if normalized.contains("毒蝰")
+        || normalized.contains("蝰蛇")
+        || normalized.contains("巴塞利斯")
+        || normalized.contains("那伽梵蛇")
+        || normalized.contains("八岐大蛇")
+        || normalized.contains("pro click")
     {
         return Some(Kind::Mouse);
+    }
+    if normalized.contains("pro type") {
+        return Some(Kind::Keyboard);
     }
     if normalized.contains("旋风黑鲨")
         || normalized.contains("梭鱼")
@@ -255,5 +263,17 @@ mod tests {
             identify_receiver(0x046D, 0xC548, || None, || false, || Some(Kind::Mouse)).unwrap();
         assert!(bolt.contains("Bolt"));
         assert_eq!(bolt_kind, Kind::Wireless);
+
+        for pid in [
+            0x009F, 0x00A8, 0x00B3, 0x00B4, 0x00B8, 0x00C1, 0x00C3, 0x00C5, 0x00D1, 0x00D4, 0x00DB,
+            0x00DF, 0x00E0,
+        ] {
+            let (_, kind) = identify_receiver(0x1532, pid, || None, || false, || None)
+                .unwrap_or_else(|| panic!("missing Razer PID {pid:04X}"));
+            assert_eq!(kind, Kind::Mouse, "PID {pid:04X}");
+        }
+        let (_, pro_type_kind) =
+            identify_receiver(0x1532, 0x027B, || None, || false, || None).unwrap();
+        assert_eq!(pro_type_kind, Kind::Keyboard);
     }
 }

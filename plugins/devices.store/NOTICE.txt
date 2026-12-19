@@ -21,6 +21,8 @@ Third-party open-source notices for Display & Devices (devices / island.devices)
    - xm2we-linux (Endgame Gear XM2we): https://github.com/fanelia/xm2we-linux — Copyright (c) 2025 fanelia
    - HyperHeadset (HyperX Cloud Alpha): https://github.com/thefone/HyperHeadset — Copyright (c) 2023-2026 thefone
    - aminf-cli (Angry Miao AM Infinity wire spec): https://github.com/TheMasterDingo/aminf-cli — Copyright (c) 2025 TheMasterDingo
+   - freenapse (Razer HyperPolling / Viper V3 Pro HID protocol notes): https://github.com/MatthewSaintBull/freenapse — Copyright (c) 2026 MatthewSaintbull
+   - viper-tray (Razer Viper V3 Pro Windows HID battery timing): https://github.com/damianyoko/viper-tray — Copyright (c) 2026 Damian Yoko
 
 MIT License
 

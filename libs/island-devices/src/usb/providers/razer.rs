@@ -39,10 +39,13 @@ const OPENRAZER_REPORT_LEN: usize = 91; // 1-byte report ID + 90-byte payload
 const OPENRAZER_CLASS_POWER: u8 = 0x07;
 const OPENRAZER_CMD_BATTERY: u8 = 0x80;
 const OPENRAZER_CMD_CHARGING: u8 = 0x84;
+const OPENRAZER_STATUS_NEW: u8 = 0x00;
 const OPENRAZER_STATUS_BUSY: u8 = 0x01;
 const OPENRAZER_STATUS_OK: u8 = 0x02;
 const OPENRAZER_STATUS_TIMEOUT: u8 = 0x04;
-const OPENRAZER_MAX_SENDS: usize = 3;
+const OPENRAZER_ATTEMPT_WAITS_MS: [u64; 3] = [80, 150, 220];
+const OPENRAZER_POLL_STEP: Duration = Duration::from_millis(35);
+const OPENRAZER_POLLS_PER_SEND: usize = 4;
 const OPENRAZER_DEAD_BACKOFF: Duration = Duration::from_secs(300);
 
 const TRANSACTION_IDS: &[u8] = &[0x1F, 0x3F, 0xFF, 0x9F, 0x08];
@@ -521,6 +524,20 @@ const KNOWN_OPENRAZER: &[KnownOpenRazer] = &[
         multi_device: true,
     },
     KnownOpenRazer {
+        pid: 0x00DA,
+        name: "Razer Cobra HyperSpeed",
+        tx_id: 0x1F,
+        kind: Kind::Mouse,
+        multi_device: false,
+    },
+    KnownOpenRazer {
+        pid: 0x00DB,
+        name: "Razer Cobra HyperSpeed",
+        tx_id: 0x1F,
+        kind: Kind::Mouse,
+        multi_device: true,
+    },
+    KnownOpenRazer {
         pid: 0x00DE,
         name: "Razer Viper V3 Pro SE",
         tx_id: 0x1F,
@@ -533,6 +550,13 @@ const KNOWN_OPENRAZER: &[KnownOpenRazer] = &[
         tx_id: 0x1F,
         kind: Kind::Mouse,
         multi_device: false,
+    },
+    KnownOpenRazer {
+        pid: 0x00E0,
+        name: "Razer Orochi V2",
+        tx_id: 0x1F,
+        kind: Kind::Mouse,
+        multi_device: true,
     },
     KnownOpenRazer {
         pid: 0x00E2,
@@ -910,14 +934,42 @@ enum OpenRazerOutcome {
     Foreign,
 }
 
+fn resolve_openrazer_report_id(
+    feature_len: usize,
+    supports_zero: bool,
+    first_nonzero: Option<u8>,
+    constant_only_feature: bool,
+) -> Option<u8> {
+    if feature_len < OPENRAZER_REPORT_LEN {
+        return None;
+    }
+    if supports_zero {
+        return Some(0x00);
+    }
+    if let Some(id) = first_nonzero {
+        return Some(id);
+    }
+    // Razer mice (such as Viper V3 Pro `1532:00C1` / `00C0`) declare the 90-byte OpenRazer
+    // Feature Report on `MI_00` (`0x0001:0x0002`) with `95 5A B1 01` (`Feature (Constant)`),
+    // which yields zero Feature Value/Button caps in `hidparse.sys` so `HidP_InitializeReportForID`
+    // rejects every ID even though `FeatureReportByteLength == 91` with unnumbered Report ID 0x00.
+    constant_only_feature.then_some(0x00)
+}
+
 fn openrazer_feature_report_id(col: &Collection) -> Option<u8> {
     if col.feature_len < OPENRAZER_REPORT_LEN {
         return None;
     }
-    if col.supports_feature(0x00) {
-        return Some(0x00);
-    }
-    (1u8..=u8::MAX).find(|&id| col.supports_feature(id))
+    let supports_zero = col.supports_feature(0x00);
+    let first_nonzero = (!supports_zero)
+        .then(|| (1u8..=u8::MAX).find(|&id| col.supports_feature(id)))
+        .flatten();
+    resolve_openrazer_report_id(
+        col.feature_len,
+        supports_zero,
+        first_nonzero,
+        col.has_constant_only_feature(),
+    )
 }
 
 fn openrazer_query_cmd(
@@ -929,60 +981,81 @@ fn openrazer_query_cmd(
     cmd_id: u8,
 ) -> Option<OpenRazerOutcome> {
     let req = build_openrazer_feature_report(report_id, tx_id, cmd_class, cmd_id, 0x02);
-    if !handle.set_feature(batch, &req, Duration::from_millis(400)) {
-        return None;
-    }
-    let deadline = Instant::now() + Duration::from_millis(900);
-    if !batch.sleep(Duration::from_millis(60)) {
-        return None;
-    }
+    let mut last_outcome = None;
 
-    let mut sends = 1usize;
-    let mut foreign = 0usize;
-    loop {
-        let resp = handle.get_feature(batch, report_id, Duration::from_millis(300))?;
-        let payload = normalize_openrazer_reply(&resp, report_id)?;
-        match parse_openrazer_payload(payload, cmd_class, cmd_id) {
-            OpenRazerPacket::Matched {
-                status,
-                reply_tid,
-                value,
-            } => {
-                if status == OPENRAZER_STATUS_BUSY && Instant::now() < deadline {
-                    if !batch.sleep(Duration::from_millis(80)) {
-                        return None;
-                    }
-                    continue;
-                }
-                if status == OPENRAZER_STATUS_OK {
-                    return Some(OpenRazerOutcome::Ok { value, reply_tid });
-                }
-                return Some(OpenRazerOutcome::Status(status));
-            }
-            OpenRazerPacket::Unmatched { status } => {
-                let is_foreign = status == OPENRAZER_STATUS_OK;
-                if Instant::now() < deadline && (status == OPENRAZER_STATUS_BUSY || is_foreign) {
-                    if is_foreign {
-                        foreign += 1;
-                        if foreign.is_multiple_of(4) && sends < OPENRAZER_MAX_SENDS {
-                            if !handle.set_feature(batch, &req, Duration::from_millis(400)) {
+    for &wait_ms in &OPENRAZER_ATTEMPT_WAITS_MS {
+        if !handle.set_feature(batch, &req, Duration::from_millis(400)) {
+            return last_outcome;
+        }
+        if !batch.sleep(Duration::from_millis(wait_ms)) {
+            return None;
+        }
+
+        for poll in 0..OPENRAZER_POLLS_PER_SEND {
+            let Some(resp) = handle.get_feature(batch, report_id, Duration::from_millis(300))
+            else {
+                return last_outcome;
+            };
+            let Some(payload) = normalize_openrazer_reply(&resp, report_id) else {
+                return last_outcome;
+            };
+            match parse_openrazer_payload(payload, cmd_class, cmd_id) {
+                OpenRazerPacket::Matched {
+                    status,
+                    reply_tid,
+                    value,
+                } => {
+                    if matches!(status, OPENRAZER_STATUS_NEW | OPENRAZER_STATUS_BUSY) {
+                        last_outcome = Some(OpenRazerOutcome::Status(OPENRAZER_STATUS_TIMEOUT));
+                        if poll + 1 < OPENRAZER_POLLS_PER_SEND {
+                            if !batch.sleep(OPENRAZER_POLL_STEP) {
                                 return None;
                             }
-                            sends += 1;
+                            continue;
                         }
+                        break;
                     }
-                    if !batch.sleep(Duration::from_millis(80)) {
-                        return None;
+                    if status == OPENRAZER_STATUS_OK {
+                        let outcome = OpenRazerOutcome::Ok { value, reply_tid };
+                        // HyperPolling / HyperSpeed dongles can transiently answer 0 while a
+                        // wireless mouse wakes over 2.4GHz; retry with a longer wait before
+                        // reporting offline. (For CMD_CHARGING, 0 means not charging.)
+                        if cmd_id == OPENRAZER_CMD_BATTERY && value == 0 {
+                            last_outcome = Some(outcome);
+                            break;
+                        }
+                        return Some(outcome);
                     }
-                    continue;
+                    if status == OPENRAZER_STATUS_TIMEOUT {
+                        // Reading the dongle's single response slot too early yields 0x04 and
+                        // aborts that exchange; re-send SetFeature with escalating wait.
+                        last_outcome = Some(OpenRazerOutcome::Status(status));
+                        break;
+                    }
+                    return Some(OpenRazerOutcome::Status(status));
                 }
-                if is_foreign {
-                    return Some(OpenRazerOutcome::Foreign);
+                OpenRazerPacket::Unmatched { status } => {
+                    if status == OPENRAZER_STATUS_OK {
+                        // Another client (e.g. Razer Synapse) overwrote the single response slot;
+                        // re-send our SetFeature on the next attempt.
+                        last_outcome = Some(OpenRazerOutcome::Foreign);
+                        break;
+                    }
+                    if matches!(status, OPENRAZER_STATUS_NEW | OPENRAZER_STATUS_BUSY)
+                        && poll + 1 < OPENRAZER_POLLS_PER_SEND
+                    {
+                        if !batch.sleep(OPENRAZER_POLL_STEP) {
+                            return None;
+                        }
+                        continue;
+                    }
+                    last_outcome = Some(OpenRazerOutcome::Status(status));
+                    break;
                 }
-                return Some(OpenRazerOutcome::Status(status));
             }
         }
     }
+    last_outcome
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1147,10 +1220,12 @@ fn ranked_openrazer_collections(receiver: &UsbReceiver) -> Vec<(&Collection, u8)
 
     candidates.sort_by_key(|(col, _)| {
         let want_rank = u8::from(!(want_iface.is_some() && col.interface == want_iface));
+        let mouse_rank =
+            u8::from(!(want_iface.is_none() && (col.usage_page, col.usage) == (0x0001, 0x0002)));
         let page_rank = u8::from(!matches!(col.usage_page, 0x0001 | 0xFF00));
         let iface_rank = col.interface.unwrap_or(99);
         let col_rank = col.col.unwrap_or(99);
-        (want_rank, page_rank, iface_rank, col_rank)
+        (want_rank, mouse_rank, page_rank, iface_rank, col_rank)
     });
     candidates
 }
@@ -1318,7 +1393,7 @@ fn query_openrazer_single(
             }
         }
 
-        if !answered && !is_proven {
+        if !answered && !is_proven && batch.remaining().is_some() {
             state
                 .dead_until
                 .insert(col.path.clone(), now + OPENRAZER_DEAD_BACKOFF);
@@ -1438,7 +1513,7 @@ fn query_openrazer_multislot(
 
             match read_openrazer_slot_on_collection(col, batch, rid, slot.tx_id, !slot.is_primary) {
                 SlotRead::NoTransport => {
-                    if !is_proven_any {
+                    if !is_proven_any && batch.remaining().is_some() {
                         state
                             .dead_until
                             .insert(col.path.clone(), now + OPENRAZER_DEAD_BACKOFF);
@@ -2773,7 +2848,32 @@ mod tests {
                 .all(|pair| pair[0].pid < pair[1].pid),
             "KNOWN_OPENRAZER must stay strictly sorted by PID"
         );
-        assert_eq!(KNOWN_OPENRAZER.len(), 87);
+        assert_eq!(KNOWN_OPENRAZER.len(), 90);
+
+        for pid in [
+            0x00B3, 0x00B8, 0x00C0, 0x00C1, 0x00DA, 0x00DB, 0x00DE, 0x00DF, 0x00E0,
+        ] {
+            let entry = lookup_known_openrazer(pid).unwrap();
+            assert_eq!(entry.tx_id, 0x1F, "PID {pid:04X}");
+            assert_eq!(entry.kind, Kind::Mouse, "PID {pid:04X}");
+        }
+
+        // Viper V3 Pro (`1532:00C1` / `00C0`) constant-only 90-byte Feature Report (`95 5A B1 01`)
+        // must resolve to unnumbered Report ID `0x00` even when `HidP_InitializeReportForID` rejects all IDs.
+        assert_eq!(resolve_openrazer_report_id(90, false, None, true), None);
+        assert_eq!(
+            resolve_openrazer_report_id(91, true, None, false),
+            Some(0x00)
+        );
+        assert_eq!(
+            resolve_openrazer_report_id(91, false, Some(0x05), false),
+            Some(0x05)
+        );
+        assert_eq!(
+            resolve_openrazer_report_id(91, false, None, true),
+            Some(0x00)
+        );
+        assert_eq!(resolve_openrazer_report_id(91, false, None, false), None);
 
         let viper_ult = lookup_known_openrazer(0x007B).unwrap();
         assert_eq!(viper_ult.name, "Razer Viper Ultimate");

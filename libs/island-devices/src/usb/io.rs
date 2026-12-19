@@ -115,6 +115,8 @@ pub(crate) struct Collection {
     pub feature_len: usize,
     pub number_output_value_caps: u16,
     pub number_output_button_caps: u16,
+    pub number_feature_value_caps: u16,
+    pub number_feature_button_caps: u16,
     pub product: String,
     pub manufacturer: String,
     pub standard: Vec<StdField>,
@@ -168,12 +170,8 @@ fn hid_string(handle: HANDLE, getter: unsafe fn(HANDLE, *mut c_void, u32) -> boo
 }
 
 fn open_raw(wide_path: &[u16], access: u32) -> Option<RawHandle> {
-    let flags = if access != 0 {
-        FILE_FLAG_OVERLAPPED
-    } else {
-        Default::default()
-    };
-    // SAFETY: wide_path is null-terminated UTF-16; shared R/W avoids locking user input devices.
+    // SAFETY: wide_path is null-terminated UTF-16; shared R/W avoids locking user input devices,
+    // and FILE_FLAG_OVERLAPPED works even with access == 0 so metadata/feature handles stay cancellable.
     let handle = unsafe {
         CreateFileW(
             PCWSTR(wide_path.as_ptr()),
@@ -181,7 +179,7 @@ fn open_raw(wide_path: &[u16], access: u32) -> Option<RawHandle> {
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             None,
             OPEN_EXISTING,
-            flags,
+            FILE_FLAG_OVERLAPPED,
             None,
         )
     }
@@ -230,6 +228,8 @@ impl Collection {
             feature_len: usize::from(caps.FeatureReportByteLength),
             number_output_value_caps: caps.NumberOutputValueCaps,
             number_output_button_caps: caps.NumberOutputButtonCaps,
+            number_feature_value_caps: caps.NumberFeatureValueCaps,
+            number_feature_button_caps: caps.NumberFeatureButtonCaps,
             product,
             manufacturer,
             standard,
@@ -292,6 +292,12 @@ impl Collection {
         self.output_len > 0
             && self.number_output_value_caps == 0
             && self.number_output_button_caps == 0
+    }
+
+    pub fn has_constant_only_feature(&self) -> bool {
+        self.feature_len > 0
+            && self.number_feature_value_caps == 0
+            && self.number_feature_button_caps == 0
     }
 
     pub fn open_read_write(&self) -> Option<HidHandle> {
@@ -374,16 +380,7 @@ fn execute_overlapped(
             IoOp::GetReport(code, buf) => {
                 let ptr = buf.as_mut_ptr().cast::<c_void>();
                 let len = buf.len() as u32;
-                DeviceIoControl(
-                    handle,
-                    code,
-                    Some(ptr.cast_const()),
-                    len,
-                    Some(ptr),
-                    len,
-                    None,
-                    Some(&mut ov),
-                )
+                DeviceIoControl(handle, code, None, 0, Some(ptr), len, None, Some(&mut ov))
             }
         }
     };
