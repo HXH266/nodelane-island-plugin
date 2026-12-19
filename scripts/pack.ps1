@@ -19,6 +19,7 @@ $modules = [ordered]@{
     battery = @('power')
     bilibili = @('bilibili')
     devices = @('devices')
+    ime = @('ime')
     mail = @('mail', 'clipboard')
     media = @('media', 'json')
     network = @('network')

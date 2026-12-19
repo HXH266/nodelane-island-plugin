@@ -325,6 +325,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "island-ime"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "island-json"
 version = "0.1.0"
 dependencies = [
