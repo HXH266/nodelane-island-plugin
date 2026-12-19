@@ -3,7 +3,7 @@
 @id          devices
 @name        显示与设备
 @description 显示蓝牙与 2.4G 无线鼠标、键盘、耳机、手柄等设备电量，并提示无线外设连接、断开
-@version     0.4.2
+@version     0.4.3
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -215,6 +215,7 @@ local function row_subtitle(item)
 end
 
 local function prefs_subtitle(item)
+  if item.battery == nil then return row_subtitle(item) end
   local pct = (item.approximate and "≈" or "") .. item.battery .. "%"
   local parts_text, any_part_charging = format_parts(item.parts)
   if parts_text then
@@ -241,6 +242,7 @@ local function digest(value)
 end
 
 local function battery_tone(level)
+  if level == nil then return cfg.battery_color end
   if level <= cfg.critical then return cfg.critical_color end
   if level <= cfg.warning then return cfg.warning_color end
   return cfg.battery_color
@@ -251,6 +253,8 @@ local function battery_text(battery, tint)
 end
 
 local function battery_ring(level, tint, size, width, key, center)
+  -- 部分手柄充电时只报状态，用充电图标代替没有依据的电量环。
+  if level == nil then return ui.symbol("BatteryCharging", { key = key, size = size, color = tint }) end
   return ui.ring(level / 100, {
     key = key, frame = { w = size, h = size }, width = width, color = tint, cap = "round", center = center,
   })
@@ -304,7 +308,8 @@ local function battery_items(rows)
   local options = device_options()
   local list = {}
   for _, dev in ipairs(rows or {}) do
-    if type(dev) == "table" and type(dev.battery) == "number" and dev.connected ~= false then
+    if type(dev) == "table" and dev.connected ~= false
+      and (type(dev.battery) == "number" or (dev.battery == nil and dev.charging == true)) then
       local info = kinds[dev.kind] or kinds.wireless
       local name = type(dev.name) == "string" and dev.name ~= "" and dev.name or info.label
       local id = tostring(dev.id or name)
@@ -320,7 +325,7 @@ local function battery_items(rows)
     end
   end
   table.sort(list, function(a, b)
-    if a.battery ~= b.battery then return a.battery < b.battery end
+    if a.battery ~= b.battery then return (a.battery or 101) < (b.battery or 101) end
     if a.name ~= b.name then return a.name < b.name end
     return a.id < b.id
   end)
@@ -375,7 +380,7 @@ local function battery_views(state)
     row[#row + 1] = ui.hstack { spacing = cfg.show_numbers and 4 or 0, frame = { w = "fit" },
       battery_ring(item.battery, tone, 22, 3, "icon:" .. item.id,
         device_icon(item.kind, 14, accent, "ring:icon:" .. item.id)),
-      cfg.show_numbers and ui.text(item.battery .. "%", { key = "battery:" .. item.id,
+      cfg.show_numbers and item.battery and ui.text(item.battery .. "%", { key = "battery:" .. item.id,
         style = "label", color = tone, transition = "numeric" }) or nil,
     }
   end
@@ -394,7 +399,7 @@ local function battery_views(state)
     local tone = battery_tone(item.battery)
     vertical[#vertical + 1] = battery_ring(item.battery, tone, 22, 3, "vertical:ring:" .. item.id,
       device_icon(item.kind, 14, accent, "vertical:icon:" .. item.id))
-    if numbers then
+    if numbers and item.battery then
       vertical[#vertical + 1] = ui.text(item.battery .. "%", { key = "vertical:battery:" .. item.id,
         style = "caption", color = tone, transition = "numeric" })
     end
@@ -411,7 +416,7 @@ local function battery_views(state)
   for i = 1, math.min(#active, 4) do
     local item = active[i]
     local tone = battery_tone(item.battery)
-    local metric_label = (item.approximate and "≈" or "") .. item.battery .. "%"
+    local metric_label = item.battery and (item.approximate and "≈" or "") .. item.battery .. "%"
     rows[#rows + 1] = ui.hstack { spacing = 10, frame = { w = "fill" },
       device_icon(item.kind, 20, accent, "row:icon:" .. item.id),
       ui.vstack { align = "start", spacing = 1, frame = { w = "fill" },
@@ -420,7 +425,7 @@ local function battery_views(state)
       },
       ui.hstack { spacing = 6, frame = { w = "fit" },
         battery_ring(item.battery, tone, 22, 3, "row:ring:" .. item.id, nil),
-        ui.zstack { align = "end", frame = { w = 48 },
+        metric_label and ui.zstack { align = "end", frame = { w = 48 },
           ui.text(metric_label, { key = "row:battery:" .. item.id, style = "metric",
             color = tone, transition = "numeric" }),
         },
@@ -765,7 +770,7 @@ local function device_section(ctx)
   if #items == 0 then
     return prefs.section {
       title = "设备",
-      description = "连接蓝牙或 2.4G 无线鼠标、键盘、耳机等设备后，可在这里单独选择是否显示。",
+      description = "连接蓝牙或 2.4G 无线鼠标、键盘、耳机、手柄等设备后，可在这里单独选择是否显示。",
       children = { prefs.row { title = "尚未发现带电量数据的设备", icon = "Battery" } },
     }
   end

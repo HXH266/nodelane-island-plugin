@@ -76,7 +76,7 @@ impl Kind {
             "手柄",
         ]) {
             Self::Gamepad
-        } else if has(&["keyboard", "键盘", "鍵盤"]) {
+        } else if has(&["keyboard", "键盘", "鍵盤", "vgn v98pro", "vgn v98 pro"]) {
             Self::Keyboard
         } else if has(&["mouse", "鼠标", "滑鼠"]) {
             Self::Mouse
@@ -93,6 +93,19 @@ impl Kind {
             || has_word("mic")
         {
             Self::Microphone
+        } else if has_word("gamesir") || has(&["盖世小鸡", "蓋世小雞"]) {
+            // 蓝牙名和接收器常只报品牌与型号；先尊重明确的键鼠、音频类别。
+            Self::Gamepad
+        } else if has_word("rk100")
+            || has_word("rk100rgb")
+            || words.windows(2).any(|w| w == ["rk", "100"])
+            || has(&["前行者 x98", "前行者x98", "eweadn x98"])
+            || matches!(
+                words.as_slice(),
+                ["x98" | "x98pro"] | ["x98" | "x98pro", "bt1" | "bt2" | "bt3"]
+            )
+        {
+            Self::Keyboard
         } else if is_xiaomi_phone(&words) {
             Self::Phone
         } else if source == Source::Usb {
@@ -551,7 +564,21 @@ mod tests {
             (Source::Paired, "Input", "Audio.Microphone", "microphone"),
             (Source::Paired, "Portable", "Audio.Speaker", "speaker"),
             (Source::Paired, "Keychron K2 Keyboard", "", "keyboard"),
+            (Source::Paired, "VGN V98pro BT1", "", "keyboard"),
+            (Source::Paired, "VGN V98 Pro V2", "", "keyboard"),
+            (Source::Paired, "RK100-5.0", "", "keyboard"),
+            (Source::Paired, "RK-100", "", "keyboard"),
+            (Source::Paired, "RK 100 PRO", "", "keyboard"),
+            (Source::Paired, "RK1000", "", "bluetooth"),
+            (Source::Paired, "X98 BT1", "", "keyboard"),
+            (Source::Paired, "EWEADN X98 Pro", "", "keyboard"),
+            (Source::Paired, "X98", "Phone.SmartPhone", "phone"),
             (Source::Paired, "Xbox Wireless Controller", "", "gamepad"),
+            (Source::Paired, "GAMESIR-T4 pro", "", "gamepad"),
+            (Source::Paired, "GameSir Nova Lite", "", "gamepad"),
+            (Source::Usb, "盖世小鸡 启明星2 2.4G 接收器", "", "gamepad"),
+            (Source::Paired, "GameSir VX", "Input.Keyboard", "keyboard"),
+            (Source::Render, "GameSir-G7 Pro", "", "speaker"),
             (Source::Paired, "Beacon", "", "bluetooth"),
             (Source::Usb, "2.4G Receiver", "", "wireless"),
             (Source::Capture, "耳麦", "", "headphones"),

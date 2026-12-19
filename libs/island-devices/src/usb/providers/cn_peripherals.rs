@@ -12,6 +12,7 @@ use crate::{
     usb::{
         UsbReading, UsbReceiver,
         activity::ActivityTracker,
+        catalog::X98_1K,
         io::{
             Collection, HidHandle, any_keyboard_key_pressed, compx_checksum, process_running,
             strip_zero_report_id, sum_u8,
@@ -80,8 +81,7 @@ pub(crate) fn query(
         // Incott 8K Wireless Mouse (passive)
         (0x093A, 0x522C) => query_incott_8k(receiver, batch),
         // Sonix / Huafenda 2.4G keyboard receivers
-        (0x0C45, 0xFEF9) => query_eweadn_x87_v2(receiver, batch, false),
-        (0x0C45, 0xFEFA) => query_eweadn_x87_v2(receiver, batch, true),
+        (0x0C45, 0xFEF9 | 0xFEFA) => query_eweadn_huafenda(receiver, batch),
         (0x0C45, 0xFEFC) => query_aula_f87_pro_v2c(receiver, batch),
         (0x0C45, 0xFEFE) => query_shared_0c45_fefe(receiver, batch),
         // Darmoshark N5
@@ -125,11 +125,7 @@ pub(crate) fn query(
         (0x320F, 0x22A0 | 0x22B7) => query_aula_v9_mouse(receiver, batch),
         (0x320F, 0x7063) => query_hecate_g4m_pro(receiver, batch),
         (0x320F, 0x706E) => query_hecate_g3m_pro(receiver, batch),
-        // GameSir Nova 2 Lite, Cyclone 2, and G7 Pro 8K family
-        (0x3537, 0x1098) => query_gamesir_nova_2_lite(receiver, batch),
-        (0x3537, 0x100B | 0x0575 | 0x10B7 | 0x10B9 | 0x10C5..=0x10CE | 0x10FD | 0x10FE) => {
-            query_gamesir_connect(receiver, batch)
-        }
+        (0x3537, _) => query_gamesir(receiver, batch),
         // CompX-based domestic devices assigned here: Lofree Flow Lite84, Attack Shark R11 Ultra, IPI Qi Pro
         (0x3554, 0xFA0A) => query_lofree_flow_lite84(receiver, batch),
         (0x3554, 0xFB44) => query_attackshark_r11(receiver, activity, batch),
@@ -1302,23 +1298,37 @@ fn parse_huafenda_info(reply: &[u8], size: usize, info_size: usize) -> Option<&[
     r.get(8..)
 }
 
-fn decode_eweadn_x87_v2_info(
-    info: &[u8],
-    product_lower: &str,
-    one_k: bool,
-) -> Option<(Option<u8>, Option<bool>)> {
+fn decode_eweadn_huafenda(info: &[u8], product_lower: &str, pid: u16) -> Option<UsbReading> {
     if info.len() < 19 || info[16] != 2 {
         return None;
     }
-    let is_model = if one_k {
-        info[14..16] == [0x7E, 0x00] || info[4..8] == [0x45, 0x0C, 0xB3, 0x80]
-    } else {
-        info[12..16] != [0x03, 0x00, 0x0A, 0x00]
-            && (product_lower == "x87 v2" || info[4..8] == [0x45, 0x0C, 0xBB, 0x80])
+    let name = match (pid, product_lower) {
+        (0xFEFA, "2.4g dongle") => {
+            // 核对键盘 80B2 或接收器 FEFA，排除同名 X75-Pro (2:27) 和 X87 (126)。
+            if !matches!(
+                &info[4..8],
+                [0x45, 0x0C, 0xB2, 0x80] | [0x45, 0x0C, 0xFA, 0xFE]
+            ) || info[12..16] == [2, 0, 27, 0]
+                || info[14..16] == [126, 0]
+                || !(1..=100).contains(&info[17])
+            {
+                return None;
+            }
+            X98_1K
+        }
+        (0xFEFA, "eweadn x87")
+            if info[14..16] == [0x7E, 0x00] || info[4..8] == [0x45, 0x0C, 0xB3, 0x80] =>
+        {
+            "前行者 X87 V2 (1K)"
+        }
+        (0xFEF9, "2.4g dongle" | "x87 v2")
+            if info[12..16] != [0x03, 0x00, 0x0A, 0x00]
+                && (product_lower == "x87 v2" || info[4..8] == [0x45, 0x0C, 0xBB, 0x80]) =>
+        {
+            "前行者 X87 V2"
+        }
+        _ => return None,
     };
-    if !is_model {
-        return None;
-    }
     let level = info[17];
     let charging = match info[18] {
         0 => Some(false),
@@ -1326,12 +1336,12 @@ fn decode_eweadn_x87_v2_info(
         _ => None,
     };
     if level > 100 || (level == 0 && charging != Some(true)) {
-        return Some((None, None));
+        return Some(identity_only_reading(name, Kind::Keyboard));
     }
-    Some((Some(level), charging))
+    Some(UsbReading::named(name, Kind::Keyboard, level, charging))
 }
 
-fn query_eweadn_x87_v2(receiver: &UsbReceiver, batch: &Batch, one_k: bool) -> Option<UsbReading> {
+fn query_eweadn_huafenda(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
     if any_keyboard_key_pressed() {
         return None;
     }
@@ -1339,17 +1349,23 @@ fn query_eweadn_x87_v2(receiver: &UsbReceiver, batch: &Batch, one_k: bool) -> Op
         (c.usage_page, c.usage) == (0xFF60, 0x0061)
             && matches!((c.input_len, c.output_len), (33, 33) | (65, 65))
             && c.supports_pair(0, 0)
-            && if one_k {
-                c.product_lower() == "eweadn x87"
-            } else {
-                matches!(c.product_lower().as_str(), "2.4g dongle" | "x87 v2")
+            && match (receiver.pid, c.product_lower().as_str()) {
+                (0xFEF9, "2.4g dongle" | "x87 v2") | (0xFEFA, "eweadn x87") => true,
+                // 通用名称还要核对 X98 的双接口布局；只向 MI_03 发送设备信息查询。
+                (0xFEFA, "2.4g dongle") if c.interface == Some(3) && c.input_len == 65 => {
+                    receiver.collections.iter().any(|s| {
+                        (s.interface, s.usage_page, s.usage) == (Some(4), 0xFF59, 0x0061)
+                            && (s.input_len, s.output_len) == (65, 65)
+                    })
+                }
+                _ => false,
             }
     })?;
     let size = col.output_len;
     let prod = col.product_lower();
     let req = make_huafenda_request(size, 56);
     let mut handle = col.open_read_write()?;
-    let (level_opt, charging) = interrupt_query(
+    interrupt_query(
         &mut handle,
         batch,
         &req,
@@ -1358,18 +1374,9 @@ fn query_eweadn_x87_v2(receiver: &UsbReceiver, batch: &Batch, one_k: bool) -> Op
         Duration::from_millis(500),
         |reply| {
             let info = parse_huafenda_info(reply, size, 56)?;
-            decode_eweadn_x87_v2_info(info, &prod, one_k)
+            decode_eweadn_huafenda(info, &prod, receiver.pid)
         },
-    )?;
-    let name = if one_k {
-        "前行者 X87 V2 (1K)"
-    } else {
-        "前行者 X87 V2"
-    };
-    match level_opt {
-        Some(lvl) => Some(UsbReading::named(name, Kind::Keyboard, lvl, charging)),
-        None => Some(identity_only_reading(name, Kind::Keyboard)),
-    }
+    )
 }
 
 fn decode_zornher_zh980_info(info: &[u8]) -> Option<()> {
@@ -2752,93 +2759,161 @@ fn query_flydigi_apex5(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReadi
 }
 
 // ---------------------------------------------------------------------------
-// 17. GameSir (Nova 2 Lite 3537:1098 & Cyclone 2 / G7 Pro 8K family)
+// 17. GameSir (3537)
 // ---------------------------------------------------------------------------
 
-fn parse_gamesir_nova_2_lite_reply(reply: &[u8]) -> Option<u8> {
-    let r = if reply.len() == 65 && reply[0] == 0x00 {
-        &reply[1..]
-    } else {
-        reply
+#[derive(Clone, Copy)]
+enum GameSirProtocol {
+    Nova,
+    NovaBit7,
+    BaseInfo,
+    SapJoy,
+    Cyclone2,
+    G7Pro8K,
+}
+
+const GAMESIR_SUPER_NOVA: &str = "盖世小鸡 超新星";
+
+fn gamesir_model(pid: u16) -> Option<(GameSirProtocol, &'static str)> {
+    use GameSirProtocol::*;
+    // 接收器和直连充电可能使用不同 PID。只对已知型号查询，普通 G7 Pro 走 WGI。
+    Some(match pid {
+        0x1098 => (Nova, "盖世小鸡 启明星2"),
+        0x100F | 0x1040 => (Nova, "GameSir Nova 2 Lite"),
+        0x1141 | 0x10BD => (NovaBit7, "GameSir Nova Vision"),
+        0x105A | 0x10BE => (NovaBit7, "GameSir T3XS"),
+        0x10ED | 0x10EF => (BaseInfo, "GameSir Cyclone 3"),
+        0x10E8 | 0x10E9 => (BaseInfo, "GameSir N3S"),
+        0x100E => (SapJoy, GAMESIR_SUPER_NOVA),
+        0x103E => (SapJoy, "GameSir 无线手柄"),
+        0x1050 => (SapJoy, "GameSir Tarantula Pro"),
+        0x0575 | 0x100B | 0x101D | 0x102A | 0x1053 => (Cyclone2, "GameSir Cyclone 2"),
+        0x1032 | 0x1033 => (G7Pro8K, "GameSir G7 Pro 8K Royal2"),
+        0x10C5 | 0x10C6 => (G7Pro8K, "GameSir G7 Pro 8K Aimlabs"),
+        0x10C7 | 0x10C8 => (G7Pro8K, "GameSir G7 Pro 8K Nioh 3"),
+        0x10C9 | 0x10CA => (G7Pro8K, "GameSir G7 Pro 8K NBA 2K"),
+        0x10FD | 0x10FE => (G7Pro8K, "GameSir G7 Pro 8K Golden Apple"),
+        0x0913 | 0x0914 | 0x1034 | 0x1035 | 0x10B7..=0x10B9 | 0x10CB..=0x10CE | 0x10FB | 0x10FC => {
+            (G7Pro8K, "GameSir G7 Pro 8K")
+        }
+        _ => return None,
+    })
+}
+
+fn parse_gamesir_reply(
+    (protocol, mut name): (GameSirProtocol, &str),
+    frame: &[u8],
+) -> Option<UsbReading> {
+    use GameSirProtocol::*;
+    let (level, charging) = match protocol {
+        Nova | NovaBit7 => {
+            // FF7A 还会主动推送 F4 00 按键帧，不能把它或查询回显当作设备信息。
+            let r = strip_zero_report_id(frame);
+            if r.len() < 19 || r[0] != 0x01 || r[2..18].iter().all(|&v| v == 0) {
+                return None;
+            }
+            if matches!(protocol, NovaBit7) {
+                (r[18] & 0x7F, r[18] & 0x80 != 0)
+            } else {
+                (r[18], r[18] == 0xFF)
+            }
+        }
+        BaseInfo => {
+            let r = strip_zero_report_id(frame);
+            if r.len() < 35 || !r.starts_with(&[0x20, 0x00, 0x23]) {
+                return None;
+            }
+            (r[21], r[22] == 1)
+        }
+        SapJoy => {
+            // 长度包含长度字节本身，不含报告 ID；必须覆盖电量及末尾的设备类型。
+            if frame.len() < 15
+                || frame[0] != 0x06
+                || frame[2..4] != [0x0A, 0x01]
+                || !(14..frame.len()).contains(&usize::from(frame[1]))
+            {
+                return None;
+            }
+            // 空载接收器的空白设备信息不代表电量为零。
+            if frame[4..13].iter().all(|&v| v == 0) {
+                return None;
+            }
+            // 103E 是共用接收器，Super Nova 在设备信息中上报型号 03。
+            if frame[4] == 3 {
+                name = GAMESIR_SUPER_NOVA;
+            }
+            (frame[13], frame[13] == 0xFF)
+        }
+        Cyclone2 | G7Pro8K => {
+            // 底座可能先给一帧全零占位；Aimlabs 固件还可能只置第 30 字节的 bit 4。
+            if frame.len() < 37 || frame[0] != 0x12 || frame[1..].iter().all(|&v| v == 0) {
+                return None;
+            }
+            let charging =
+                frame[35] & 1 != 0 || (matches!(protocol, G7Pro8K) && frame[30] & 0x10 != 0);
+            (frame[36], charging)
+        }
     };
-    (r.len() == 64 && r[16..18] == [0x04, 0x02] && r[18] <= 100).then_some(r[18])
+
+    // 这两种协议的 FF 只表示正在充电，不能沿用上次的低电量或当作满电。
+    let battery = match level {
+        0..=100 => Some(level),
+        0xFF if matches!(protocol, Nova | SapJoy) => None,
+        _ => return None,
+    };
+    Some(UsbReading {
+        battery,
+        charging: Some(charging),
+        ..identity_only_reading(name, Kind::Gamepad)
+    })
 }
 
-fn query_gamesir_nova_2_lite(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
-    let col = unique_collection(receiver, |c| {
-        c.interface == Some(2)
-            && (c.usage_page, c.usage) == (0xFF7A, 0x0001)
-            && (c.input_len, c.output_len) == (65, 65)
+fn query_gamesir(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
+    use GameSirProtocol::*;
+    let model = gamesir_model(receiver.pid)?;
+    let col = unique_collection(receiver, |c| match model.0 {
+        Nova | NovaBit7 | BaseInfo => {
+            (c.usage_page, c.usage) == (0xFF7A, 1)
+                && (c.input_len, c.output_len) == (65, 65)
+                && (receiver.pid != 0x1098 || c.interface == Some(2))
+                && c.supports_pair(0, 0)
+        }
+        SapJoy => {
+            (c.usage_page, c.usage) == (0xFFA0, 1)
+                && (c.input_len, c.output_len, c.feature_len) == (64, 32, 0)
+                && (receiver.pid != 0x103E || c.interface == Some(1))
+                && c.supports_pair(0x06, 0x07)
+        }
+        Cyclone2 | G7Pro8K => {
+            (c.usage_page, c.usage) == (0xFFF0, 0x0040)
+                && c.input_len >= 37
+                && c.output_len >= 2
+                // 空闲的 G7 底座也使用 0575，不能仅凭 PID 认作 Cyclone 2。
+                && (receiver.pid != 0x0575 || c.product_lower().contains("cyclone"))
+                && c.supports_pair(0x12, 0x0F)
+        }
     })?;
     let mut handle = col.open_read_write()?;
-    let mut req = [0u8; 65];
-    req[1] = 1;
-    req[2] = 1;
-    let level = interrupt_query(
-        &mut handle,
-        batch,
-        &req,
-        4,
-        8,
-        Duration::from_millis(300),
-        parse_gamesir_nova_2_lite_reply,
-    )?;
-    Some(UsbReading::named(
-        "盖世小鸡 启明星2",
-        Kind::Gamepad,
-        level,
-        None,
-    ))
-}
-
-fn gamesir_model_name(pid: u16) -> &'static str {
-    match pid {
-        0x100B | 0x0575 => "GameSir Cyclone 2",
-        0x10C5 | 0x10C6 => "GameSir G7 Pro 8K Aimlabs",
-        0x10C7 | 0x10C8 => "GameSir G7 Pro 8K Nioh 3",
-        0x10C9 | 0x10CA => "GameSir G7 Pro 8K NBA 2K",
-        0x10FD | 0x10FE => "GameSir G7 Pro 8K Golden Apple",
-        _ => "GameSir G7 Pro 8K",
-    }
-}
-
-fn parse_gamesir_state_report(frame: &[u8]) -> Option<(u8, bool)> {
-    if frame.len() <= 36 || frame[0] != 0x12 || frame[36] > 100 {
-        return None;
-    }
-    // Charging identity can send an initial all-zero state report before the real reading.
-    if frame[35] == 0 && frame[36] == 0 {
-        return None;
-    }
-    Some((frame[36], frame[35] == 1))
-}
-
-fn query_gamesir_connect(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
-    let col = unique_collection(receiver, |c| {
-        (c.usage_page, c.usage) == (0xFFF0, 0x0040)
-            && c.input_len > 36
-            && c.output_len >= 2
-            && (receiver.pid != 0x0575 || c.product_lower().contains("cyclone"))
-    })?;
-    let mut handle = col.open_read_write()?;
-    let _ = handle.flush_queue();
-    if !handle.write(batch, &[0x0F, 0x0B], Duration::from_millis(300)) {
-        return None;
-    }
-    for _ in 0..40 {
-        let Some(frame) = handle.read_hidapi(batch, 64, Duration::from_millis(25)) else {
-            continue;
-        };
-        if let Some((level, charging)) = parse_gamesir_state_report(&frame) {
-            return Some(UsbReading::named(
-                gamesir_model_name(receiver.pid),
-                Kind::Gamepad,
-                level,
-                Some(charging),
-            ));
+    let mut read = |request: &[u8]| {
+        interrupt_query(
+            &mut handle,
+            batch,
+            request,
+            4,
+            40,
+            Duration::from_millis(500),
+            |r| parse_gamesir_reply(model, r),
+        )
+    };
+    match model.0 {
+        Nova | NovaBit7 => read(&[0x00, 0x01, 0x01]),
+        BaseInfo => read(&[0x00, 0x20, 0x00, 0x04, 0x24]),
+        SapJoy => read(&[0x07, 0x03, 0x0A, 0x01]),
+        Cyclone2 | G7Pro8K => {
+            // 部分固件读当前配置后不推送状态，补发一次 Connect 的临时心跳。
+            read(&[0x0F, 0x0B]).or_else(|| read(&[0x0F, 0xF2]))
         }
     }
-    None
 }
 
 // ---------------------------------------------------------------------------
@@ -3971,16 +4046,21 @@ mod tests {
         );
         let info = parse_huafenda_info(&x87_v2_reply, 33, 56).unwrap();
         assert_eq!(
-            decode_eweadn_x87_v2_info(info, "2.4g dongle", false),
-            Some((Some(78), Some(true)))
+            decode_eweadn_huafenda(info, "2.4g dongle", 0xFEF9),
+            Some(UsbReading::named(
+                "前行者 X87 V2",
+                Kind::Keyboard,
+                78,
+                Some(true)
+            ))
         );
         let mut asleep = x87_v2_reply.clone();
         asleep[25] = 0;
         asleep[26] = 0;
         let asleep_info = parse_huafenda_info(&asleep, 33, 56).unwrap();
         assert_eq!(
-            decode_eweadn_x87_v2_info(asleep_info, "2.4g dongle", false),
-            Some((None, None))
+            decode_eweadn_huafenda(asleep_info, "2.4g dongle", 0xFEF9),
+            Some(identity_only_reading("前行者 X87 V2", Kind::Keyboard))
         );
 
         let x87_1k_req = make_huafenda_request(65, 56);
@@ -3991,9 +4071,33 @@ mod tests {
         );
         let info_1k = parse_huafenda_info(&x87_1k_reply, 65, 56).unwrap();
         assert_eq!(
-            decode_eweadn_x87_v2_info(info_1k, "eweadn x87", true),
-            Some((Some(90), Some(false)))
+            decode_eweadn_huafenda(info_1k, "eweadn x87", 0xFEFA),
+            Some(UsbReading::named(
+                "前行者 X87 V2 (1K)",
+                Kind::Keyboard,
+                90,
+                Some(false)
+            ))
         );
+
+        let decode_x98 = |data: &[u8]| decode_eweadn_huafenda(data, "2.4g dongle", 0xFEFA);
+        assert_eq!(decode_x98(info_1k), None);
+        let mut x98 = info_1k.to_vec();
+        x98[4..8].copy_from_slice(&[0x45, 0x0C, 0xB2, 0x80]);
+        x98[12..16].fill(0);
+        x98[18] = 1;
+        assert_eq!(
+            decode_x98(&x98),
+            Some(UsbReading::named(X98_1K, Kind::Keyboard, 90, Some(true)))
+        );
+        x98[17] = 0;
+        assert_eq!(decode_x98(&x98), None);
+        x98[17] = 75;
+        x98[4..8].copy_from_slice(&[0x45, 0x0C, 0xFA, 0xFE]);
+        for product in [27, 126] {
+            x98[12..16].copy_from_slice(&[2, 0, product, 0]);
+            assert_eq!(decode_x98(&x98), None);
+        }
 
         // Zornher ZH980 (05AC:024F)
         let zh980_reply = hex_padded(
@@ -4027,6 +4131,101 @@ mod tests {
         assert_eq!(parse_sonix_20_01_reply(&f108, true), Some(33));
         f108[31] ^= 1;
         assert_eq!(parse_sonix_20_01_reply(&f108, true), None);
+    }
+
+    #[test]
+    fn gamesir_battery_replies_are_bound_to_their_protocol() {
+        let parse = |pid, frame: &[u8]| parse_gamesir_reply(gamesir_model(pid)?, frame);
+        let mut nova = hex_padded(
+            "00 01 00 00 00 00 00 00 00 00 00 28 00 00 00 00 00 04 02 48",
+            65,
+        );
+        let sample = parse(0x1098, &nova).unwrap();
+        assert_eq!(sample.kind, Some(Kind::Gamepad));
+        assert_eq!((sample.battery, sample.charging), (Some(72), Some(false)));
+        assert!(parse(0x1098, &nova[..19]).is_none());
+        assert!(parse(0x1098, &[]).is_none());
+        nova[19] = 0xFF;
+        let sample = parse(0x100F, &nova[1..]).unwrap();
+        assert_eq!((sample.battery, sample.charging), (None, Some(true)));
+        assert!(parse(0x10BD, &nova).is_none());
+        nova[19] = 0x80 | 55;
+        assert!(parse(0x1040, &nova).is_none());
+        let sample = parse(0x10BE, &nova).unwrap();
+        assert_eq!((sample.battery, sample.charging), (Some(55), Some(true)));
+        nova[1] = 0xF4;
+        assert!(parse(0x10BE, &nova).is_none());
+        assert!(parse(0x1098, &hex_padded("01 01", 64)).is_none());
+
+        let mut base = hex_padded("20 00 23", 64);
+        base[21] = 90;
+        base[22] = 1;
+        assert_eq!(
+            parse(0x10EF, &base),
+            Some(UsbReading::named(
+                "GameSir Cyclone 3",
+                Kind::Gamepad,
+                90,
+                Some(true)
+            ))
+        );
+        assert!(parse(0x10E9, &base[..34]).is_none());
+        assert!(parse(0x10BE, &base).is_none());
+        base[21] = 101;
+        assert!(parse(0x10E9, &base).is_none());
+
+        assert!(parse(0x103E, &hex_padded("06 0E 0A 01", 64)).is_none());
+        let mut sapjoy = hex_padded("06 0E 0A 01 03 01 16 01 02 03 04 05 06 60 00", 64);
+        assert_eq!(
+            parse(0x103E, &sapjoy),
+            Some(UsbReading::named(
+                "盖世小鸡 超新星",
+                Kind::Gamepad,
+                96,
+                Some(false)
+            ))
+        );
+        sapjoy[13] = 101;
+        assert!(parse(0x103E, &sapjoy).is_none());
+        sapjoy[13] = 0xFF;
+        for pid in [0x103E, 0x100E] {
+            let sample = parse(pid, &sapjoy).unwrap();
+            assert_eq!((sample.battery, sample.charging), (None, Some(true)));
+        }
+        sapjoy[4] = 2;
+        assert_ne!(
+            parse(0x103E, &sapjoy).unwrap().name.as_deref(),
+            Some("盖世小鸡 超新星")
+        );
+        sapjoy[3] = 3;
+        assert!(parse(0x103E, &sapjoy).is_none());
+        sapjoy[3] = 1;
+        for len in [13, 64, 255] {
+            sapjoy[1] = len;
+            assert!(parse(0x103E, &sapjoy).is_none());
+        }
+
+        let mut state = hex_padded("12", 64);
+        assert!(parse(0x10C6, &state).is_none());
+        state[35] = 1;
+        state[36] = 96;
+        assert_eq!(parse(0x10C8, &state).unwrap().charging, Some(true));
+        state[35] = 0;
+        state[30] = 0x1B;
+        assert_eq!(
+            parse(0x10C6, &state),
+            Some(UsbReading::named(
+                "GameSir G7 Pro 8K Aimlabs",
+                Kind::Gamepad,
+                96,
+                Some(true)
+            ))
+        );
+        assert_eq!(parse(0x1053, &state).unwrap().charging, Some(false));
+        assert!(parse(0x109C, &state).is_none());
+        assert!(parse(0xFFFF, &state).is_none());
+        state[36] = 0xFF;
+        assert!(parse(0x1033, &state).is_none());
     }
 
     #[test]
@@ -4202,7 +4401,7 @@ mod tests {
             Some((75, AjazzFrameKind::Info, Some(false)))
         );
 
-        // Flydigi Vader 5 Pro & APEX5, GameSir Nova 2 Lite & G7 Pro 8K, Beitong KP40D, 8BitDo
+        // Flydigi Vader 5 Pro & APEX5, Beitong KP40D, 8BitDo
         let mut vader = hex_padded("5A A5 01 00 00", 32);
         vader[5] = 130;
         vader[6] = 2;
@@ -4219,18 +4418,6 @@ mod tests {
             parse_flydigi_apex5_reply(&hex_padded("04 5A A5 01 01 00 80 02 00 00 00 00 16", 32)),
             Some((None, true))
         );
-        assert_eq!(
-            parse_gamesir_nova_2_lite_reply(&hex_padded(
-                "00 01 00 00 00 00 00 00 00 00 00 28 00 00 00 00 00 04 02 48",
-                65
-            )),
-            Some(72)
-        );
-        let mut gs_g7 = [0u8; 64];
-        gs_g7[0] = 0x12;
-        gs_g7[35] = 1;
-        gs_g7[36] = 96;
-        assert_eq!(parse_gamesir_state_report(&gs_g7), Some((96, true)));
         assert_eq!(
             parse_beitong_kp40d_reply(&hex_padded("02 15 50 00 51", 64)),
             Some((80, true))
