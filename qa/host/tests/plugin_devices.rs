@@ -188,7 +188,10 @@ island.after = function(ms, fn)
   return timer
 end
 local every, warn = island.every, island.log.warn
-island.every = function(...) record("every"); return every(...) end
+island.every = function(ms, fn)
+  record("every " .. ms)
+  return every(ms, fn)
+end
 island.log.warn = function(...) record(table.concat({...}, " ")); warn(...) end
 return {
   list = function(refresh)
@@ -629,7 +632,7 @@ fn bursts_rearm_only_the_same_device_and_idle_does_no_work() {
     assert_eq!(devices.settled(), []);
     assert_eq!(
         devices.trace(),
-        "list\non island.devices\nwatch island.devices\nevery\n"
+        "list\non island.devices\nwatch island.devices\nevery 30000\n"
     );
     devices.hold_after_events(|| {
         // Both phones share their kind and display name. Only their endpoint ids differ.
@@ -649,7 +652,7 @@ fn bursts_rearm_only_the_same_device_and_idle_does_no_work() {
     assert_eq!(count("cancel timer"), 1);
     assert_eq!(count("fire"), 3);
     assert_eq!(count("list"), 4);
-    assert_eq!(count("every"), 1);
+    assert_eq!(count("every 30000"), 1);
     assert_eq!(devices.settled(), []);
     assert_eq!(
         devices.trace(),
@@ -927,7 +930,7 @@ fn unload_cancels_the_native_watch_and_each_outstanding_timer() {
     let (setup, cleanup) = trace.split_once("after 250\nafter 250\n").expect(&trace);
     assert_eq!(
         setup,
-        "list\non island.devices\nwatch island.devices\nevery\npoll\n"
+        "list\non island.devices\nwatch island.devices\nevery 30000\npoll\n"
     );
     let mut cancellations: Vec<_> = cleanup.lines().collect();
     cancellations.sort_unstable();
@@ -947,7 +950,7 @@ fn watch_failure_is_reported_and_leaves_the_plugin_quiet() {
     let warning = trace
         .strip_prefix("list\non island.devices\nwatch island.devices\n")
         .expect(&trace);
-    assert!(warning.ends_with("\nevery\n"), "{warning}");
+    assert!(warning.ends_with("\nevery 30000\n"), "{warning}");
     assert!(warning.contains("fixture watch failure"), "{warning}");
     assert!(devices.host.generation("devices").unwrap().is_active());
     assert_eq!(devices.host.unload("devices"), UnloadResult::Exited);
@@ -1335,4 +1338,56 @@ fn usb_receiver_hotplug_alerts_handle_single_and_multi_slot_receivers() {
         "expected disconnected alert on receiver unplug: {unplug_cmds:?}"
     );
     assert!(unplug_cmds.contains(&HostCommand::End(ActivityId::new("devices", "battery"))));
+}
+#[test]
+fn refresh_settings_persist_and_manual_refresh_reads_devices() {
+    let devices = Devices::new(Startup::Ready);
+    devices.settled();
+    devices.data("s.rows = {row('mouse', true)}; s.rows[1].battery = 60");
+    devices.post("island.devices.battery", None);
+    assert!(devices.settled().iter().any(battery_command));
+    let session = devices
+        .host
+        .router()
+        .open_preferences("devices")
+        .unwrap()
+        .unwrap();
+    let page = prefs::page(&session);
+    let text = format!("{page:?}");
+    assert!(
+        text.contains("auto_refresh") && text.contains("refresh_interval"),
+        "{text}"
+    );
+    assert!(text.contains("立即刷新"), "{text}");
+
+    let before = devices.trace().matches("list\n").count();
+    forms::press(&session, &page, "立即刷新");
+    let commands = devices.settled();
+    assert!(commands.iter().any(battery_command));
+    assert!(devices.trace().matches("list\n").count() > before);
+    devices.post("island.devices.battery", None);
+    devices.settled();
+
+    let mut settings = devices.host.plugins()[0].settings.clone();
+    settings.insert("auto_refresh".into(), false.into());
+    settings.insert("refresh_interval".into(), 60.into());
+    assert!(
+        devices
+            .host
+            .send("devices", PluginEvent::Settings(settings.clone()))
+    );
+    devices.settled();
+    assert_eq!(devices.trace().matches("every 30000").count(), 1);
+    assert!(!devices.trace().contains("every 60000"));
+
+    settings.insert("auto_refresh".into(), true.into());
+    assert!(
+        devices
+            .host
+            .send("devices", PluginEvent::Settings(settings))
+    );
+    devices.settled();
+    let trace = devices.trace();
+    assert_eq!(trace.matches("every 30000").count(), 1);
+    assert_eq!(trace.matches("every 60000").count(), 1);
 }

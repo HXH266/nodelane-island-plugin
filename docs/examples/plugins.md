@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `battery` | `island/power.dll` | 接电、低电量、告急分别使用一个 Alert Channel。「知道了」只关闭提醒 |
 | `bilibili` | `island/bilibili.dll` | 宿主 0.4.4 起。扫码登录、分类提醒、消息详情和主站每日签到 |
-| [`devices`](../modules/system.md) | `island/devices.dll` | 宿主 0.4.2 起。对同一设备消抖，只报告真实变化；「显示与设备」常驻显示蓝牙与 2.4G 无线鼠标、键盘、耳机等设备电量，支持每台设备的显示开关、预警与告警阈值、颜色和电量提示 |
+| [`devices`](../modules/system.md) | `island/devices.dll` | 宿主 0.4.2 起。对同一设备消抖，只报告真实变化；「显示与设备」常驻显示蓝牙与 2.4G 无线鼠标、键盘、耳机等设备电量，支持每台设备的显示开关、自动/手动刷新、预警与告警阈值、颜色和电量提示 |
 | [`ime`](../modules/ime.md) | `island/ime.dll` | 宿主 0.4.2 起。实时显示当前前台窗口中英输入模式与大小写锁定状态，切换时轻提示，展开可快捷切换中英、大小写、全半角与中英标点并打开系统语言设置 |
 | [`mail`](../modules/mail.md) | `island/mail.dll`、`island/clipboard.dll`、`mail.store/` 下的服务商图标 | 宿主 0.4.7 起。合并多个 IMAP 收件箱并通过 SMTP 发信、回复和转发，岛上可直接写信、回复和转发，历史邮件不亮红点。默认只显示未读并同步已读，可在收件箱或详情删除通知（仅本机隐藏，不删服务器邮件），可开启「只显示验证码」或关闭「只显示未读」 |
 | [`media`](#正在播放) | `island/media.dll`、`island/json.dll`、`media.store/coast.jpg`（预览封面）、`media.store/NOTICE.txt` | 宿主 0.4.7 起。播控、网易云收起态歌词与封面配色、整页同步歌词和系统主音量 |
