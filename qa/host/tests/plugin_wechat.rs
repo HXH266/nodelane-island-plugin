@@ -21,7 +21,7 @@ use island_core::{
     view::{Color, ImageFit},
 };
 use island_script::{PluginHost, SettingsUpdate, UnloadResult};
-use std::fs;
+use std::{fs, time::Duration};
 use support::{Fixture, next};
 
 const ICON: &[u8] = include_bytes!("../../../plugins/wechat.store/icon.png");
@@ -102,8 +102,17 @@ fn labels(view: &Layout) -> Vec<&str> {
         .collect()
 }
 
-fn apply_settings(host: &mut PluginHost, ignore_muted: bool, suppress_foreground: bool) {
+fn apply_settings(
+    host: &mut PluginHost,
+    alert_duration: i64,
+    ignore_muted: bool,
+    suppress_foreground: bool,
+) {
     let settings = [
+        (
+            "alert_duration".into(),
+            toml::Value::Integer(alert_duration),
+        ),
         ("ignore_muted".into(), toml::Value::Boolean(ignore_muted)),
         (
             "suppress_foreground".into(),
@@ -138,6 +147,10 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
     .unwrap();
 
     let mut host = files.start();
+    assert_eq!(
+        host.plugins()[0].settings.get("alert_duration"),
+        Some(&toml::Value::Integer(15))
+    );
     let inbox_id = ActivityId::new("wechat", "inbox");
     let channels = host.plugins()[0].policy.channels.clone();
     assert_eq!(
@@ -162,15 +175,17 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
                        expected_id: &str,
                        channel: &str,
                        title: &str,
-                       body: &str|
+                       body: &str,
+                       expected_secs: u64|
      -> AlertSnapshot {
         let HostCommand::Alert(a) = batch_cmd else {
             panic!("预期提醒 {expected_id}，实际收到 {batch_cmd:?}");
         };
         assert_eq!((&*a.id.id, &*a.channel), (expected_id, channel));
+        let expected_ttl = DEFAULT_ALERT_TTL.max(Duration::from_secs(expected_secs * 2));
         assert_eq!(
             (a.duration, a.ttl, a.clickable),
-            (None, DEFAULT_ALERT_TTL, true)
+            (Some(Duration::from_secs(expected_secs)), expected_ttl, true)
         );
         let c = compact(&a.views, None);
         let e = expanded(&a.views);
@@ -187,7 +202,7 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
         (**a).clone()
     };
 
-    // 首轮：免打扰且无 @我 的 noisy@chatroom 被默认过滤，带 @我 的免打扰群正常提醒。
+    // 首轮：默认提示时长 15 秒；免打扰且无 @我 的 noisy@chatroom 被默认过滤，带 @我 的免打扰群正常提醒。
     let initial = step(&host, "initial");
     assert_eq!(initial.len(), 4);
     let a_friend = check_alert(
@@ -196,6 +211,7 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
         "message",
         "小林",
         "明天一起去骑车吗？",
+        15,
     );
     let a_group = check_alert(
         &initial[1],
@@ -203,6 +219,7 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
         "group",
         "[有人@我] 阿远 · 周末骑行群",
         "[2条] 明早八点集合",
+        15,
     );
     let a_service = check_alert(
         &initial[2],
@@ -210,6 +227,7 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
         "service",
         "顺丰速运",
         "您的快件已签收",
+        15,
     );
     let a_official = check_alert(
         &initial[3],
@@ -217,6 +235,7 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
         "official",
         "技术周刊",
         "第 42 期已发布",
+        15,
     );
 
     let finish = |host: &PluginHost, a: &AlertSnapshot, reason| {
@@ -302,8 +321,8 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
     let single = expanded(&expect_activity(&host, "inbox").views);
     assert_eq!(labels(&single)[1], "1 条待处理");
 
-    // 动态修改设置：放行免打扰会话 + 开启微信前台静默（Applied 不重载）。
-    apply_settings(&mut host, false, true);
+    // 动态修改设置：提示时长调为 3 秒 + 放行免打扰会话 + 开启微信前台静默（Applied 不重载）。
+    apply_settings(&mut host, 3, false, true);
     let batch2 = step(&host, "muted_allowed_and_fg");
     assert_eq!(batch2.len(), 1);
     let a_muted = check_alert(
@@ -312,13 +331,14 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
         "group",
         "路人 · 闲聊大群",
         "[3条] 免打扰放行测试",
+        3,
     );
     finish(&host, &a_muted, Timeout);
     let two_rows = expanded(&expect_activity(&host, "inbox").views);
     assert_eq!(labels(&two_rows)[1], "2 条待处理");
 
     // 重新开启忽略免打扰会话时，积压列表中的非 @我 免打扰项立即清理。
-    apply_settings(&mut host, true, false);
+    apply_settings(&mut host, 15, true, false);
     let cleaned = expanded(&expect_activity(&host, "inbox").views);
     assert_eq!(labels(&cleaned)[1], "1 条待处理");
 
@@ -349,9 +369,9 @@ fn wechat_plugin_loads_previews_and_unloads_with_real_native_dll() {
     ] {
         preview::check(&host, "wechat", ch, expected);
     }
-    apply_settings(&mut host, false, true);
+    apply_settings(&mut host, 8, false, true);
 
     let start = std::time::Instant::now();
     assert_eq!(host.unload("wechat"), UnloadResult::Exited);
-    assert!(start.elapsed() < std::time::Duration::from_millis(500));
+    assert!(start.elapsed() < Duration::from_millis(500));
 }

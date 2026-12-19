@@ -3,7 +3,7 @@
 @id          wechat
 @name        微信消息
 @description 通过 UI Automation 读取微信 4.x 会话未读消息，分类提醒并支持点按直达或唤醒微信
-@version     0.1.5
+@version     0.1.6
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -11,6 +11,7 @@
 ==/IslandPlugin==
 
 ==Settings==
+alert_duration = { type = "slider", label = "消息提示时长", default = 15, min = 1, max = 30, step = 1, unit = "秒", description = "控制新消息横幅与强提醒的停留时间（轻提示固定为 1.5 秒）；调整后立即对后续提醒生效。" }
 ignore_muted = { type = "toggle", label = "忽略免打扰会话", default = true, description = "跳过微信中设为「消息免打扰」的会话；有人 @我 时仍会提醒。" }
 suppress_foreground = { type = "toggle", label = "微信在前台时静默", default = false, description = "正在使用微信窗口时不弹出新提醒；当前选中的聊天始终不重复提醒。" }
 ==/Settings==
@@ -51,6 +52,7 @@ end
 local channels = { message = true, group = true, service = true, official = true }
 local aggregate_titles = { ["服务号"] = true, ["公众号"] = true, ["订阅号"] = true, ["订阅号消息"] = true }
 local settings = island.settings or {}
+local alert_duration = tonumber(settings.alert_duration) or 15
 local ignore_muted = settings.ignore_muted ~= false
 local suppress_foreground = settings.suppress_foreground == true
 
@@ -244,9 +246,11 @@ local function show(item)
   end
 
   -- 固定使用会话稳定 id：在途横幅命中同 Owner::Alert 原位刷新文本、头像零闪烁；
-  -- 已超时落入积压列表的会话因宿主队列已无该 id，会自动重新弹出完整 3 秒新横幅。
+  -- 已超时落入积压列表的会话因宿主队列已无该 id，会按当前提示时长重新弹出新横幅。
   local handle = island.alert {
-    id = id, channel = row.channel, accent = green, view = message_view(row),
+    id = id, channel = row.channel, accent = green,
+    duration = alert_duration, ttl = math.max(10, alert_duration * 2),
+    view = message_view(row),
     on_click = row.activate,
     on_end = function(reason)
       if alerts[id] and alerts[id].sequence == row.sequence then
@@ -265,6 +269,7 @@ end
 
 island.on("settings", function(next_settings)
   if type(next_settings) ~= "table" then return end
+  alert_duration = tonumber(next_settings.alert_duration) or 15
   ignore_muted = next_settings.ignore_muted ~= false
   suppress_foreground = next_settings.suppress_foreground == true
   if ignore_muted then
