@@ -355,3 +355,34 @@ fn wechat_plugin_loads_previews_and_unloads_with_real_native_dll() {
     assert_eq!(host.unload("wechat"), UnloadResult::Exited);
     assert!(start.elapsed() < std::time::Duration::from_millis(500));
 }
+
+#[test]
+fn wechat_subscription_messages_dismiss_host_alerts() {
+    let lua = mlua::Lua::new();
+    let wrapper = include_str!("../../../libs/island-wechat/src/wechat.lua");
+    let script = r#"
+        local dismissed, callbacks, batch = {}, {}, nil
+        island = {
+            on = function(name, fn) callbacks[name] = fn end,
+            dismiss_alert = function(id) table.insert(dismissed, id) end,
+        }
+        local native = {
+            start = function() return {} end,
+            cancel = function() end,
+            poll = function() local value = batch; batch = nil; return value end,
+            activate = function(_, id) return id == "opened" end,
+        }
+        local wechat = assert((function(...) __WRAPPER__ end)(native, "island.wechat.changed"))
+        local seen = {}
+        wechat.watch(function(b) table.insert(seen, #b.removed) end)
+        batch = {removed = {"removed"}, added = {}, updated = {}}
+        callbacks["island.wechat.changed"]()
+        assert(wechat.activate("opened") == true)
+        assert(wechat.activate("missing") == false)
+        return table.concat(dismissed, ","), table.concat(seen, ",")
+    "#
+    .replace("__WRAPPER__", wrapper);
+    let (dismissed, seen): (String, String) = lua.load(script).eval().unwrap();
+    assert_eq!(dismissed, "removed,opened");
+    assert_eq!(seen, "1");
+}

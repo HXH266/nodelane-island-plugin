@@ -8,10 +8,15 @@ local function cancel()
   worker, callback = nil, nil
 end
 
+local function dismiss_host(id)
+  if island and island.dismiss_alert then pcall(island.dismiss_alert, id) end
+end
+
 local function drain()
   if not worker or not callback then return end
   local batch = native.poll(worker)
   if not batch then return end
+  for _, id in ipairs(batch.removed or {}) do dismiss_host(id) end
   if not pcall(callback, batch) then error("wechat callback failed", 0) end
 end
 
@@ -36,7 +41,9 @@ function wechat.activate(id)
     error("expected a non-empty session id", 2)
   end
   if not worker or closed then return false end
-  return native.activate(worker, id) == true
+  if native.activate(worker, id) ~= true then return false end
+  dismiss_host(id)
+  return true
 end
 
 return wechat
