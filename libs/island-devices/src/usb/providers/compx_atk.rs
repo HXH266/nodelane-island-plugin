@@ -4,19 +4,20 @@
 //! - CompX 17-byte report `0x08` (`0xFF02:0x0002` / `0xFF04:0x0002` interrupt & `0xFF04:0x0001` feature),
 //!   including ATK 8K Nano-L (`373B:11FE`), ATK 8K Nano-M (`373B:12E9`), VGN F1 MOBA (`3554:F503`),
 //!   IPI Qi Pro (`3554:FB4F`), IO Aurora (`3554:FB08`/`FB09`), and Pulsar XS-1 `ReadCIDMID` (`0x10`)
-//! - CompX 20-byte report `0x13` keyboards (`3554:FA09`/`FA0A`, `258A:01BB`, VGN V98 Pro V3 `258A:024F`)
+//! - CompX 20-byte report `0x13` keyboards (`3554:FA09`/`FA0A`, `258A:01BB`, X98 `258A:0233`, VGN V98 Pro V3 `258A:024F`)
 //!   with active-typing guard (`any_keyboard_key_pressed()`)
 //! - ATK BitMouse 64-byte report `0x08` (`0xFF05:0x0001`) for `373B:1216` and all 69 ATK Hub BitMouse PIDs
 //! - ATK X1 NearLink 64-byte report `0x05`/`0x04` (`373B:108C` on `0xFFB3:0x0001`, `373B:108B` on `0xFFB2:0x0001`)
 //! - ATK N9 V2 Ultra headset report `0x55` (`373B:12D6` on `0xFF90:0x0001`, including constant-only output descriptor)
 //! - Evision `0x04`/`0x1A` keyboards on `0xFF1C:0x0092`: ATK Z87 Pro / ATK Keyboards (`0x373B`),
-//!   ATK V75X & VGN N75 PRO (`320F:5088` / `320F:5055`), VGN S99 (`320F:5088`), and VXE V87 (`320F:5088`)
+//!   ATK V75X & VGN V98 Pro V2 (`320F:5088` / `320F:5055`), VGN N75 PRO / S99 & VXE V87 (`320F:5088`)
 //! - VGN Neon75 feature report `0x00` (`3151:5038` on `0xFFFF:0x0002`)
 //! - VGN Falcon 3 report `0xA0` (`391D:1A2A` on `0xFFA0:0x0002`, 33B & 64B variants)
 //! - VGN Dragonfly 3 Pro (`391D:1A03`) & Dragonfly 3 SE (`391D:1A01`) YJX `0x30` unnumbered 65B reports
 //! - VGN Dragonfly 3 Turbo+ (`391D:1A21`) & F1 V5 Turbo+ (`391D:1A23`) KC2 `0xB3`->`0xB4` reports (`0xFFC1:0x0001`)
 //! - VGN Dragonfly F2 Turbo+ (`391D:1A31`) Y2 `col05` online + battery reports
 //! - VGN Bytech V3 keyboards (`0xFF60:0x0061` `0x87`): V87 Pro V2 (`391D:2A06`) & V98 Pro V4 (`391D:2A03`/`2A04`/`2A0A`)
+//! - EWEADN X98 8K: Bytech `0x87` (`258A:02D7`) and Wireless8K `0x66` (`372E:106C`)
 
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,7 @@ use crate::{
     usb::{
         UsbReading, UsbReceiver,
         activity::ActivityTracker,
+        catalog::{VGN_V98_PRO_V2, is_vgn_v98_pro_v2, x98_receiver_name},
         io::{
             Collection, HidHandle, any_keyboard_key_pressed, compx_checksum, strip_zero_report_id,
             sum_u8,
@@ -519,6 +521,7 @@ pub(crate) fn supports_vid(vid: u16) -> bool {
             | COMPX_VID
             | 0x35BB
             | PULSAR_VID
+            | 0x372E
             | ATK_VID
             | 0x3770
             | VGN_NEW_VID
@@ -570,8 +573,11 @@ pub(crate) fn query(
         (EVISION_VID, 0x5088 | 0x5055) => {
             return query_shared_320f_keyboard(receiver, activity, batch);
         }
-        (COMPX_VID, 0xFA09 | 0xFA0A) | (SINOWEALTH_VID, 0x01BB | 0x024F) => {
+        (COMPX_VID, 0xFA09 | 0xFA0A) | (SINOWEALTH_VID, 0x01BB | 0x0233 | 0x024F) => {
             return query_compx_keyboard_13(receiver, batch);
+        }
+        (SINOWEALTH_VID, 0x02D7) | (0x372E, 0x106C) => {
+            return query_x98_8k(receiver, activity, batch);
         }
         (COMPX_VID, 0xFB4F) => {
             return with_mouse_sleep_gate(receiver, activity, batch, "ipi_qi_pro", |r, _, b| {
@@ -1298,17 +1304,24 @@ fn query_compx_keyboard_13(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<
     if any_keyboard_key_pressed() {
         return None;
     }
-    let shared_by = (receiver.vid, receiver.pid) == (SINOWEALTH_VID, 0x01BB);
-    let vgn_v98_pro_v3 = (receiver.vid, receiver.pid) == (SINOWEALTH_VID, 0x024F);
     let col = unique_collection(&receiver.collections, |c| {
         (c.usage_page, c.usage) == (0xFF02, 0x0002)
             && c.input_len == COMPX_KB_LEN
             && c.output_len == COMPX_KB_LEN
             && c.supports_pair(COMPX_KB_REPORT_ID, COMPX_KB_REPORT_ID)
     })?;
+    let x98 = if (receiver.vid, receiver.pid) == (SINOWEALTH_VID, 0x0233) {
+        if col.interface != Some(1) || (col.vid, col.pid) != (receiver.vid, receiver.pid) {
+            return None;
+        }
+        Some(x98_receiver_name(col.vid, col.pid, &col.product_lower())?)
+    } else {
+        None
+    };
     let mut handle = col.open_read_write()?;
-    let mut charging_verified = !shared_by;
-    if !shared_by && !vgn_v98_pro_v3 {
+    // 北影 1K 固件直接查询 4A；仅 V98 Pro V3 的充电标志已核实。
+    let mut charging_verified = receiver.vid == COMPX_VID || receiver.pid == 0x024F;
+    if receiver.vid == COMPX_VID {
         match query_compx_kb_command(
             &mut handle,
             batch,
@@ -1343,9 +1356,10 @@ fn query_compx_keyboard_13(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<
         Duration::from_millis(800),
         parse_compx_kb_battery,
     )?;
-    Some(vec![
-        UsbReading::single(level, charging.filter(|_| charging_verified)).with_kind(Kind::Keyboard),
-    ])
+    let mut reading =
+        UsbReading::single(level, charging.filter(|_| charging_verified)).with_kind(Kind::Keyboard);
+    reading.name = x98.map(str::to_owned);
+    Some(vec![reading])
 }
 
 // =============================================================================
@@ -1620,7 +1634,7 @@ fn is_evision_04_collection(col: &Collection) -> bool {
         && col.supports_pair(0x04, 0x04)
 }
 
-fn parse_atk_v75x_reply(report: &[u8], sequence: u16) -> Option<(u8, bool)> {
+fn parse_atk_v75x_reply(report: &[u8], sequence: u16, label: &str) -> Option<(u8, bool)> {
     if report.len() < 10
         || report[0] != 0x04
         || report[1] != (sequence & 0xFF) as u8
@@ -1636,10 +1650,14 @@ fn parse_atk_v75x_reply(report: &[u8], sequence: u16) -> Option<(u8, bool)> {
     }
     let level = report[8];
     let state = report[9];
-    if level > 100 || state > 2 {
+    if level > 100 {
         return None;
     }
-    Some((level, matches!(state, 1 | 2)))
+    if label == VGN_V98_PRO_V2 {
+        // 接收器错误帧（第 7 字节 FF）带的是占位零；状态 02 表示已充满。
+        return (report.len() == 64 && report[7] == 0).then_some((level, state == 1));
+    }
+    (state <= 2).then_some((level, state != 0))
 }
 
 fn parse_vgn_s99_reply(reply: &[u8]) -> Option<(u8, Option<bool>)> {
@@ -1739,96 +1757,62 @@ fn query_shared_320f_keyboard(
     activity: &mut ActivityTracker,
     batch: &Batch,
 ) -> Option<Vec<UsbReading>> {
-    if receiver.pid == 0x5055 {
-        let col = unique_collection(&receiver.collections, |c| {
-            c.vid == EVISION_VID
-                && c.pid == 0x5055
-                && is_evision_04_collection(c)
-                && c.product_lower() == "atk v75x"
-        })?;
-        return query_atk_v75x_collection(receiver, col, "ATK V75X", true, activity, batch);
-    }
-
-    // `320F:5088` is shared across VGN S99, VXE V87, ATK V75X, and VGN N75 PRO.
-    if let Some(col) = unique_collection(&receiver.collections, |c| {
-        c.vid == EVISION_VID
-            && c.pid == 0x5088
-            && is_evision_04_collection(c)
-            && c.product_lower() == "vgn s99 2.4g dongle"
-    }) {
-        if any_keyboard_key_pressed() {
-            return None;
-        }
-        let mut handle = col.open_read_write()?;
-        let req = vgn_evision_06_request();
-        let (level, charging) = read_interrupt_battery(
-            &mut handle,
-            batch,
-            &req,
-            64,
-            4,
-            8,
-            Duration::from_millis(500),
-            parse_vgn_s99_reply,
-        )?;
-        return Some(vec![UsbReading::named(
-            "VGN S99",
-            Kind::Keyboard,
-            level,
-            charging,
-        )]);
-    }
-
-    if let Some(col) = unique_collection(&receiver.collections, |c| {
-        c.vid == EVISION_VID
-            && c.pid == 0x5088
-            && is_evision_04_collection(c)
-            && V87_PRODUCTS.contains(&c.product_lower().as_str())
-    }) {
-        if any_keyboard_key_pressed() {
-            return None;
-        }
-        let mut handle = col.open_read_write()?;
-        let req = vgn_evision_06_request();
-        let (level, charging) = read_interrupt_battery(
-            &mut handle,
-            batch,
-            &req,
-            64,
-            4,
-            8,
-            Duration::from_millis(500),
-            parse_vxe_v87_reply,
-        )?;
-        return Some(vec![UsbReading::named(
-            "VXE V87",
-            Kind::Keyboard,
-            level,
-            charging,
-        )]);
-    }
-
-    let (col, label) = unique_mapped_collection(&receiver.collections, |c| {
-        if c.vid != EVISION_VID || c.pid != 0x5088 || !is_evision_04_collection(c) {
-            return None;
-        }
-        match c.product_lower().as_str() {
-            "atk v75x 2.4g dongle" => Some("ATK V75X"),
-            "vgn n75 pro 2.4g dongle" => Some("VGN N75 PRO"),
-            _ => None,
-        }
+    // 共用 PID 的键盘仅访问唯一的厂商通道，按产品串区分固定帧和带序号的查询。
+    let col = unique_collection(&receiver.collections, |c| {
+        (c.vid, c.pid) == (EVISION_VID, receiver.pid) && is_evision_04_collection(c)
     })?;
-    query_atk_v75x_collection(receiver, col, label, false, activity, batch)
+    let product = col.product_lower();
+    let s99 = product == "vgn s99 2.4g dongle";
+    if col.pid == 0x5088 && (s99 || V87_PRODUCTS.contains(&product.as_str())) {
+        if any_keyboard_key_pressed() {
+            return None;
+        }
+        let mut handle = col.open_read_write()?;
+        let (level, charging) = read_interrupt_battery(
+            &mut handle,
+            batch,
+            &vgn_evision_06_request(),
+            64,
+            4,
+            8,
+            Duration::from_millis(500),
+            if s99 {
+                parse_vgn_s99_reply
+            } else {
+                parse_vxe_v87_reply
+            },
+        )?;
+        let label = if s99 { "VGN S99" } else { "VXE V87" };
+        return Some(vec![UsbReading::named(
+            label,
+            Kind::Keyboard,
+            level,
+            charging,
+        )]);
+    }
+
+    let label = match (col.pid, product.as_str()) {
+        (0x5055, "atk v75x") | (0x5088, "atk v75x 2.4g dongle") => "ATK V75X",
+        (0x5088, "vgn n75 pro 2.4g dongle") => "VGN N75 PRO",
+        (pid, name) if col.interface == Some(1) && is_vgn_v98_pro_v2(pid, name) => VGN_V98_PRO_V2,
+        _ => return None,
+    };
+    query_atk_v75x_collection(receiver, col, label, activity, batch)
 }
 
 fn query_atk_v75x_collection(
     receiver: &UsbReceiver,
     col: &Collection,
     label: &'static str,
-    wired: bool,
     activity: &mut ActivityTracker,
     batch: &Batch,
 ) -> Option<Vec<UsbReading>> {
+    let wired = col.pid == 0x5055;
+    let reading = |(level, charging)| {
+        // V98 Pro V2 的接收器即使插线充电也返回 00，只有直连能判断充电状态。
+        let charging = (wired || label != VGN_V98_PRO_V2).then_some(charging);
+        vec![UsbReading::named(label, Kind::Keyboard, level, charging)]
+    };
     let state_key = format!("{}#atk_kb", receiver.instance);
     let sequence = {
         let st = activity.state_mut::<AtkKeyboardState>(&state_key);
@@ -1845,20 +1829,13 @@ fn query_atk_v75x_collection(
             st.tried_at = None;
         }
         if any_keyboard_key_pressed() {
-            return st
-                .cached
-                .map(|(lvl, chg)| vec![UsbReading::named(label, Kind::Keyboard, lvl, Some(chg))]);
+            return st.cached.map(reading);
         }
         if !wired {
             if st.fresh_at.is_some_and(|t| t.elapsed() < ATK_KB_REFRESH)
-                && let Some((lvl, chg)) = st.cached
+                && let Some(sample) = st.cached
             {
-                return Some(vec![UsbReading::named(
-                    label,
-                    Kind::Keyboard,
-                    lvl,
-                    Some(chg),
-                )]);
+                return Some(reading(sample));
             }
             if st.tried_at.is_some_and(|t| t.elapsed() < ATK_KB_RETRY) {
                 return None;
@@ -1871,7 +1848,7 @@ fn query_atk_v75x_collection(
 
     let mut handle = col.open_read_write()?;
     let req = atk_v75x_request(sequence);
-    let (level, charging) = read_interrupt_battery(
+    let sample = read_interrupt_battery(
         &mut handle,
         batch,
         &req,
@@ -1879,19 +1856,14 @@ fn query_atk_v75x_collection(
         4,
         10,
         Duration::from_millis(1000),
-        |r| parse_atk_v75x_reply(r, sequence),
+        |r| parse_atk_v75x_reply(r, sequence, label),
     )?;
 
     let st = activity.state_mut::<AtkKeyboardState>(&state_key);
-    st.cached = Some((level, charging));
+    st.cached = Some(sample);
     st.fresh_at = Some(Instant::now());
 
-    Some(vec![UsbReading::named(
-        label,
-        Kind::Keyboard,
-        level,
-        Some(charging),
-    )])
+    Some(reading(sample))
 }
 
 // =============================================================================
@@ -2220,8 +2192,8 @@ fn query_vgn_f2_turbo_plus(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<
     )])
 }
 
-/// VGN Bytech V3 `0x87` keyboards (`391D:2A06`, `391D:2A03`, `391D:2A04`, `391D:2A0A`).
-fn vgn_bytech_request(report_id: u8) -> [u8; 64] {
+/// 北影键盘共用的 0x87 电量查询，校验和包含报告 ID。
+fn bytech_request(report_id: u8) -> [u8; 64] {
     let mut frame = [0u8; 64];
     frame[0] = report_id;
     frame[1] = 0x87;
@@ -2230,7 +2202,7 @@ fn vgn_bytech_request(report_id: u8) -> [u8; 64] {
     frame
 }
 
-fn parse_vgn_bytech_reply(
+fn parse_bytech_reply(
     reply: &[u8],
     report_id: u8,
     report_charging: bool,
@@ -2245,6 +2217,132 @@ fn parse_vgn_bytech_reply(
     }
     let charging = report_charging.then_some((reply[8] & 0xF0) != 0);
     Some((reply[7], charging))
+}
+
+// Wireless8K 把 64 字节查询分成 5 帧，三个字段的最高位依次携带同步号的三位。
+fn x98_fragment(index: u8, sync: u8, data: &[u8]) -> [u8; 20] {
+    let mut frame = [0; 20];
+    frame[0] = 0x09;
+    frame[1] = 0x66;
+    frame[2] = 5 | ((sync & 4) << 5);
+    frame[3] = index | ((sync & 2) << 6);
+    frame[4] = data.len() as u8 | ((sync & 1) << 7);
+    let end = 5 + data.len();
+    frame[5..end].copy_from_slice(data);
+    frame[end] = sum_u8(&frame[1..end]);
+    frame
+}
+
+// ACK 只保留同步位，清空长度，否则设备会反复重发首帧。写入时由 HID 层补零。
+fn x98_ack(frame: &[u8]) -> [u8; 6] {
+    let mut ack = [0x09, 0x66, frame[2], frame[3], frame[4] & 0x80, 0];
+    ack[5] = sum_u8(&ack[1..5]);
+    ack
+}
+
+fn append_x98_fragment(frame: &[u8], body: &mut Vec<u8>) -> Option<[u8; 6]> {
+    if frame.len() != 20 || frame[..2] != [0x09, 0x66] || frame[2] & 0x7F != 5 {
+        return None;
+    }
+    let index = frame[3] & 0x7F;
+    let len = usize::from(frame[4] & 0x7F);
+    if !matches!((index, len), (1..=4, 14) | (5, 7 | 8))
+        || sum_u8(&frame[1..5 + len]) != frame[5 + len]
+    {
+        return None;
+    }
+    let offset = usize::from(index - 1) * 14;
+    let data = &frame[5..5 + len];
+    if offset == body.len() {
+        body.extend_from_slice(data);
+    } else if body.get(offset..) != Some(data) {
+        return None;
+    }
+    // ACK 丢失时，重复片只补发确认，不重复拼接。
+    Some(x98_ack(frame))
+}
+
+fn parse_x98_wireless8k(mut body: Vec<u8>) -> Option<(u8, Option<bool>)> {
+    // 实测 63 字节回复省略了起始报告 ID，校验时仍计入该字节。
+    if body.len() == 63 {
+        body.insert(0, 0x09);
+    }
+    if sum_u8(&body) != 0xFF {
+        return None;
+    }
+    parse_bytech_reply(&body, 0x09, true)
+}
+
+fn read_x98_wireless8k(
+    handle: &mut HidHandle,
+    batch: &Batch,
+    sync: &mut u8,
+) -> Option<(u8, Option<bool>)> {
+    let timeout = Duration::from_millis(200);
+    for (i, chunk) in bytech_request(0x09).chunks(14).enumerate() {
+        *sync = (*sync + 1) & 7;
+        let frame = x98_fragment(i as u8 + 1, *sync, chunk);
+        let ack = x98_ack(&frame);
+        handle.write_read_until(batch, &frame, timeout, |r| {
+            r.starts_with(&ack).then_some(())
+        })?;
+    }
+    let deadline = Instant::now() + Duration::from_millis(600);
+    let mut body = Vec::with_capacity(64);
+    while body.len() < 63 {
+        let r = handle.read_raw(batch, deadline.checked_duration_since(Instant::now())?)?;
+        if let Some(ack) = append_x98_fragment(&r, &mut body)
+            && !handle.write(batch, &ack, timeout)
+        {
+            return None;
+        }
+    }
+    parse_x98_wireless8k(body)
+}
+
+fn query_x98_8k(
+    receiver: &UsbReceiver,
+    activity: &mut ActivityTracker,
+    batch: &Batch,
+) -> Option<Vec<UsbReading>> {
+    if any_keyboard_key_pressed() {
+        return None;
+    }
+    // 两种接收器都有 09 报告，但 20 字节的分片接口不能直发 64 字节命令。
+    let (interface, len) = if receiver.vid == SINOWEALTH_VID {
+        (3, 64)
+    } else {
+        (2, 20)
+    };
+    let (col, name) = unique_mapped_collection(&receiver.collections, |c| {
+        if (c.vid, c.pid) != (receiver.vid, receiver.pid)
+            || c.interface != Some(interface)
+            || (c.usage_page, c.usage) != (0xFF60, 0x0061)
+            || (c.input_len, c.output_len) != (len, len)
+            || !c.supports_pair(0x09, 0x09)
+        {
+            return None;
+        }
+        x98_receiver_name(c.vid, c.pid, &c.product_lower())
+    })?;
+    let mut handle = col.open_read_write()?;
+    let (level, charging) = if len == 20 {
+        let sync = activity.state_mut::<u8>(&format!("{}#x98", receiver.instance));
+        read_x98_wireless8k(&mut handle, batch, sync)?
+    } else {
+        handle.write_read_until(
+            batch,
+            &bytech_request(0x09),
+            Duration::from_millis(800),
+            |r| parse_bytech_reply(r, 0x09, true),
+        )?
+    };
+    Some(vec![UsbReading::named(
+        name,
+        Kind::Keyboard,
+        level,
+        charging,
+    )])
 }
 
 fn unique_nonzero_pair_id(col: &Collection) -> Option<u8> {
@@ -2271,7 +2369,7 @@ fn query_vgn_v87_pro_v2(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<Usb
         unique_nonzero_pair_id(c)
     })?;
     let mut handle = col.open_read_write()?;
-    let req = vgn_bytech_request(report_id);
+    let req = bytech_request(report_id);
     let (level, charging) = read_interrupt_battery(
         &mut handle,
         batch,
@@ -2280,7 +2378,7 @@ fn query_vgn_v87_pro_v2(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<Usb
         4,
         8,
         Duration::from_millis(1000),
-        |r| parse_vgn_bytech_reply(r, report_id, true),
+        |r| parse_bytech_reply(r, report_id, true),
     )?;
     Some(vec![UsbReading::named(
         "VGN V87 Pro V2",
@@ -2311,7 +2409,7 @@ fn query_vgn_v98_pro_v4(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<Usb
         c.supports_input(out_id).then_some(out_id)
     })?;
     let mut handle = col.open_read_write()?;
-    let req = vgn_bytech_request(report_id);
+    let req = bytech_request(report_id);
     let (level, charging) = read_interrupt_battery(
         &mut handle,
         batch,
@@ -2320,7 +2418,7 @@ fn query_vgn_v98_pro_v4(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<Usb
         64,
         8,
         Duration::from_millis(1000),
-        |r| parse_vgn_bytech_reply(r, report_id, false),
+        |r| parse_bytech_reply(r, report_id, false),
     )?;
     Some(vec![UsbReading::named(
         label,
@@ -2359,8 +2457,8 @@ mod tests {
         assert!(!is_atk_evision_keyboard_pid(0x12DA));
 
         for vid in [
-            0x1B1C, 0x258A, 0x260D, 0x3151, 0x320F, 0x33E4, 0x3554, 0x35BB, 0x3710, 0x373B, 0x3770,
-            0x391D,
+            0x1B1C, 0x258A, 0x260D, 0x3151, 0x320F, 0x33E4, 0x3554, 0x35BB, 0x3710, 0x372E, 0x373B,
+            0x3770, 0x391D,
         ] {
             assert!(supports_vid(vid), "VID {vid:04X} must be supported");
         }
@@ -2594,14 +2692,47 @@ mod tests {
     }
 
     #[test]
+    fn vgn_v98_pro_v2_replays_receiver_and_cable_reports() {
+        let parse = |data: &[u8]| parse_atk_v75x_reply(data, 1, VGN_V98_PRO_V2);
+        // 实测帧：2.4G 放电、直连充电、直连充满。
+        for (frame, expected) in [
+            ("04 01 00 1A 00 00 00 00 5B 00", (91, false)),
+            ("04 01 00 1A 00 00 00 00 63 01", (99, true)),
+            ("04 01 00 1A 00 00 00 00 64 02", (100, false)),
+        ] {
+            assert_eq!(parse(&hex_padded(frame, 64)), Some(expected));
+        }
+        assert_eq!(parse(&atk_v75x_request(1)), None);
+        assert_eq!(
+            parse(&hex_padded("04 01 00 1A 00 00 00 FF 00 00", 64)),
+            None
+        );
+        assert_eq!(
+            parse(&hex_padded("04 02 00 1A 00 00 00 00 5B 00", 64)),
+            None
+        );
+        assert_eq!(
+            parse(&hex_padded("04 01 00 1A 00 00 00 00 65 00", 64)),
+            None
+        );
+        assert_eq!(
+            parse(&hex_padded("04 01 00 1A 00 00 00 00 5B 00", 10)),
+            None
+        );
+    }
+
+    #[test]
     fn evision_04_keyboards_v75x_s99_v87_and_z87_pro() {
         // ATK V75X / VGN N75 PRO sequenced reply
         let v75x_req = atk_v75x_request(0x0003);
         assert_eq!(v75x_req[..4], [0x04, 0x03, 0x00, 0x1A]);
-        assert_eq!(parse_atk_v75x_reply(&v75x_req, 0x0003), None);
+        assert_eq!(parse_atk_v75x_reply(&v75x_req, 0x0003, "ATK V75X"), None);
         let v75x_rep = hex_padded("04 03 00 1A 00 00 00 00 4E 01", 64);
-        assert_eq!(parse_atk_v75x_reply(&v75x_rep, 0x0003), Some((78, true)));
-        assert_eq!(parse_atk_v75x_reply(&v75x_rep, 0x0004), None);
+        assert_eq!(
+            parse_atk_v75x_reply(&v75x_rep, 0x0003, "ATK V75X"),
+            Some((78, true))
+        );
+        assert_eq!(parse_atk_v75x_reply(&v75x_rep, 0x0004, "ATK V75X"), None);
 
         // VGN S99 (`test_vgn_s99_reads_only_the_s99_on_its_shared_receiver_id`)
         let s99_req = vgn_evision_06_request();
@@ -2623,6 +2754,55 @@ mod tests {
             parse_atk_evision_06_reply(&s99_rep),
             Some(Some((93, Some(false))))
         );
+    }
+
+    #[test]
+    fn x98_wireless8k_replays_fragmented_query_acks_and_81_percent_reply() {
+        // 372E:106C 实机记录：请求末片 8 字节，回复末片只有 7 字节。
+        let req = bytech_request(0x09);
+        let first = x98_fragment(1, 1, &req[..14]);
+        assert_eq!(
+            first,
+            [
+                9, 0x66, 5, 1, 0x8E, 9, 0x87, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x8B
+            ]
+        );
+        assert_eq!(x98_ack(&first), [9, 0x66, 5, 1, 0x80, 0xEC]);
+        let last = x98_fragment(5, 5, &req[56..]);
+        assert_eq!(
+            &last[..14],
+            &[9, 0x66, 0x85, 5, 0x88, 0, 0, 0, 0, 0, 0, 0, 0x6E, 0xE6]
+        );
+        assert_eq!(x98_ack(&last), [9, 0x66, 0x85, 5, 0x80, 0x70]);
+
+        let mut body = Vec::new();
+        let frames = [
+            "09 66 85 81 0E 87 00 00 01 00 02 51 00 00 00 00 00 00 00 55",
+            "09 66 85 82 8E 00 00 00 00 00 00 00 00 00 00 00 00 00 00 FB",
+            "09 66 05 03 0E 00 00 00 00 00 00 00 00 00 00 00 00 00 00 7C",
+            "09 66 05 04 8E 00 00 00 00 00 00 00 00 00 00 00 00 00 00 FD",
+            "09 66 05 85 07 00 00 00 00 00 00 1B 12",
+        ]
+        .map(|s| hex_padded(s, 20));
+        assert_eq!(append_x98_fragment(&frames[1], &mut body), None);
+        let mut bad = frames[0].clone();
+        bad[11] = 0;
+        assert_eq!(append_x98_fragment(&bad, &mut body), None);
+        bad[4] = 0xFF;
+        assert_eq!(append_x98_fragment(&bad, &mut body), None);
+        assert!(body.is_empty());
+        assert_eq!(
+            append_x98_fragment(&frames[0], &mut body),
+            Some([9, 0x66, 0x85, 0x81, 0, 0x6C])
+        );
+        for frame in &frames {
+            assert!(append_x98_fragment(frame, &mut body).is_some());
+        }
+        assert_eq!(body.len(), 63);
+        assert_eq!(parse_x98_wireless8k(body.clone()), Some((81, Some(false))));
+        body[6] = 60;
+        assert_eq!(parse_x98_wireless8k(body), None);
+        assert_eq!(parse_x98_wireless8k(req.to_vec()), None);
     }
 
     #[test]
@@ -2715,24 +2895,24 @@ mod tests {
         );
 
         // VGN Bytech V3 (`391D:2A06`, `2A03`, `2A04`, `2A0A`)
-        let bytech_req = vgn_bytech_request(0x09);
+        let bytech_req = bytech_request(0x09);
         assert_eq!(bytech_req[..5], [0x09, 0x87, 0x00, 0x00, 0x01]);
         assert_eq!(bytech_req[63], 0x6E);
-        assert_eq!(parse_vgn_bytech_reply(&bytech_req, 0x09, true), None);
+        assert_eq!(parse_bytech_reply(&bytech_req, 0x09, true), None);
         assert_eq!(
-            parse_vgn_bytech_reply(&hex_padded("09 87 00 00 01 00 02 00", 64), 0x09, false),
+            parse_bytech_reply(&hex_padded("09 87 00 00 01 00 02 00", 64), 0x09, false),
             None
         );
         assert_eq!(
-            parse_vgn_bytech_reply(&hex_padded("09 87 00 00 01 00 02 60 10", 64), 0x09, false),
+            parse_bytech_reply(&hex_padded("09 87 00 00 01 00 02 60 10", 64), 0x09, false),
             Some((96, None))
         );
         assert_eq!(
-            parse_vgn_bytech_reply(&hex_padded("09 87 00 00 01 00 02 61 10", 64), 0x09, true),
+            parse_bytech_reply(&hex_padded("09 87 00 00 01 00 02 61 10", 64), 0x09, true),
             Some((97, Some(true)))
         );
         assert_eq!(
-            parse_vgn_bytech_reply(&hex_padded("04 87 00 00 01 00 02 61 10", 64), 0x09, true),
+            parse_bytech_reply(&hex_padded("04 87 00 00 01 00 02 61 10", 64), 0x09, true),
             None
         );
     }

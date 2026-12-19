@@ -1,7 +1,11 @@
-//! Microsoft Xbox Wireless Adapter (`045E:02E6` / `045E:02FE`) wireless controller discovery
+//! Microsoft Xbox Wireless Adapter (`045E:02E6` / `045E:02FE`) and GameSir G7 Pro (GIP) controllers
 //! and battery reader via `Windows.Gaming.Input` (`IGameControllerBatteryInfo`) with `XInput` fallback.
 
-use std::{collections::BTreeSet, ffi::c_void, ptr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::c_void,
+    ptr,
+};
 
 use windows::{
     Foundation::IReference,
@@ -424,16 +428,65 @@ fn collect_batteries_with(
     }
 }
 
-pub(crate) fn collect_batteries(base: &[Device], out: &mut Overrides) {
-    if !base
+fn gamesir_gip_receivers(base: &[Device]) -> BTreeMap<u16, Option<&str>> {
+    let mut receivers = BTreeMap::new();
+    for dev in base
         .iter()
-        .any(|dev| dev.connected && is_xbox_device_id(&dev.id))
+        .filter(|d| d.connected && d.kind == Kind::Gamepad)
+    {
+        // 仅这些 G7 Pro 接收器从 Xbox 协议上报电量。6701 模式会恒报 10%，8K 走厂商 HID。
+        let Some((_, 0x3537, pid @ (0x105E | 0x106B | 0x109C | 0x10BB))) = dev
+            .id
+            .strip_prefix("usb:")
+            .and_then(crate::usb::topology::parse_root_usb_instance)
+        else {
+            continue;
+        };
+        // WGI 没有 USB 实例路径，同 PID 的多台接收器无法可靠配对。
+        receivers
+            .entry(pid)
+            .and_modify(|id| *id = None)
+            .or_insert(Some(dev.id.as_str()));
+    }
+    receivers
+}
+
+pub(crate) fn collect_batteries(base: &[Device], out: &mut Overrides) {
+    let gamesir = gamesir_gip_receivers(base);
+    if gamesir.is_empty()
+        && !base
+            .iter()
+            .any(|dev| dev.connected && is_xbox_device_id(&dev.id))
     {
         return;
     }
     let Ok(controllers) = raw_game_controllers() else {
         return;
     };
+    for (pid, id) in gamesir {
+        let Some(id) = id else { continue };
+        let mut matched = controllers.iter().filter(|c| {
+            c.HardwareVendorId().ok() == Some(0x3537) && c.HardwareProductId().ok() == Some(pid)
+        });
+        let Some(pad) = matched.next() else { continue };
+        if matched.next().is_some() {
+            continue;
+        }
+        // 接收器在 Windows 下可能显示为有线手柄，不能拿 XInput 的固定满电值兜底。
+        if let Ok(info) = pad.cast::<RawGameControllerBatteryInfo>() {
+            let (battery, charging, _) = read_battery_info(&info);
+            if battery.is_some() || charging == Some(true) {
+                out.by_id.insert(
+                    id.to_ascii_uppercase(),
+                    BtDeviceOverride {
+                        battery,
+                        charging,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
     let samples: Vec<ControllerBatterySample> = controllers
         .into_iter()
         .filter_map(|controller| {
@@ -510,6 +563,31 @@ mod tests {
             product_id,
             is_wireless,
         }
+    }
+
+    #[test]
+    fn gamesir_matches_only_unambiguous_gip_receivers() {
+        let pad = |pid, port| {
+            Device::new(
+                format!(r"usb:USB\VID_3537&PID_{pid:04X}\{port}"),
+                "GameSir G7 Pro".into(),
+                Kind::Gamepad,
+                true,
+                false,
+            )
+        };
+        let base = [
+            pad(0x105E, 1),
+            pad(0x109C, 2),
+            pad(0x109C, 3),
+            pad(0x6701, 4),
+            pad(0x10C6, 5),
+            pad(0x1098, 6),
+        ];
+        assert_eq!(
+            gamesir_gip_receivers(&base),
+            BTreeMap::from([(0x105E, Some(base[0].id.as_str())), (0x109C, None)])
+        );
     }
 
     #[test]

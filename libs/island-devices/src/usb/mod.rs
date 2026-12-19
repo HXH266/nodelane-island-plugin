@@ -584,15 +584,33 @@ impl UsbSnapshot {
             out.push(dev.clone());
         }
 
-        // Only emit non-catalog USB devices (those not tracked by `Watch`'s `Source::Usb`)
-        // when they remain present in the latest USB scan.
+        let mut v98_cables = Vec::new();
         for (inst, devices) in &self.by_instance {
-            if handled_usb.contains(inst) || catalog::lookup_static_name_by_instance(inst).is_some()
-            {
+            if handled_usb.contains(inst) {
                 continue;
             }
-            out.extend(devices.iter().cloned());
+            // 5055 在接收器表里，但经厂商报告确认的 V98 有线口不在无线事件列表里。
+            if let [device] = devices.as_slice()
+                && device.name == catalog::VGN_V98_PRO_V2
+                && inst.starts_with(r"USB\VID_320F&PID_5055\")
+            {
+                v98_cables.push(device);
+            } else if catalog::lookup_static_name_by_instance(inst).is_none() {
+                out.extend(devices.iter().cloned());
+            }
         }
+        // 仅一对一时用直连读数覆盖接收器缓存，保留设备设置和提醒所用的无线 ID。
+        if let [cable] = v98_cables.as_slice() {
+            let mut receivers = out.iter_mut().filter(|d| {
+                d.name == catalog::VGN_V98_PRO_V2 && d.id.starts_with(r"usb:USB\VID_320F&PID_5088\")
+            });
+            if let (Some(receiver), None) = (receivers.next(), receivers.next()) {
+                receiver.battery = cable.battery;
+                receiver.charging = cable.charging;
+                v98_cables.clear();
+            }
+        }
+        out.extend(v98_cables.into_iter().cloned());
 
         let mut seen_ids: BTreeSet<String> = out.iter().map(|d| d.id.clone()).collect();
         for dev in &self.standalone {
@@ -665,6 +683,44 @@ mod tests {
             group_key(r"\\?\hid#vid_373b&pid_12da&mi_01&col05#7&238db7cf&0&0004#{guid}"),
             group_key(r"\\?\hid#vid_373b&pid_12da&mi_01&col06#7&238db7cf&0&0005#{guid}")
         );
+    }
+
+    #[test]
+    fn v98_pro_v2_cable_overrides_only_a_single_matching_receiver() {
+        let cable = r"USB\VID_320F&PID_5055\CABLE";
+        let dongle = r"USB\VID_320F&PID_5088\DONGLE";
+        let keyboard = |inst: &str| {
+            Device::new(
+                format!("usb:{inst}"),
+                catalog::VGN_V98_PRO_V2.into(),
+                Kind::Keyboard,
+                true,
+                false,
+            )
+        };
+        let mut wired = keyboard(cable);
+        wired.battery = Some(99);
+        wired.charging = Some(true);
+        let mut snapshot = UsbSnapshot::default();
+        snapshot
+            .by_instance
+            .insert(cable.into(), vec![wired.clone()]);
+        assert_eq!(*snapshot.apply(Arc::default()), [wired]);
+
+        let mut cached = keyboard(dongle);
+        cached.battery = Some(10);
+        snapshot.by_instance.insert(dongle.into(), vec![cached]);
+        let rows = snapshot.apply(Arc::new(vec![keyboard(dongle)]));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, format!("usb:{dongle}"));
+        assert_eq!((rows[0].battery, rows[0].charging), (Some(99), Some(true)));
+
+        let rows = snapshot.apply(Arc::new(vec![
+            keyboard(dongle),
+            keyboard(r"USB\VID_320F&PID_5088\OTHER"),
+        ]));
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].battery, Some(10));
     }
 
     #[test]

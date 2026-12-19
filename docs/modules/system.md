@@ -24,6 +24,12 @@ island.on("unload", function() watch:cancel() end)
 连接发现与电量采集覆盖蓝牙、音频端点、Xbox 无线适配器与 338+ 款已核实 2.4G USB 接收器：
 - **蓝牙与分体耳机**：优先合并 Windows PnP 节点属性 `{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2` 与 AEP 属性；支持 BLE GATT 电池服务（BAS 1.1 `0x180F`：`0x2A19` 电量与 `0x2BED` 充电状态）以及已配对 AirPods 的 Apple `0x004C` 连续互通被动广播（左耳、右耳、充电盒独立电量与充电标记）。
 - **Xbox 无线适配器**：识别 `045E:02E6/02FE` 并通过 `Windows.Gaming.Input` / `XInput` 映射实际在线的无线手柄及分段近似电量。
+- **VGN V98 Pro V2 键盘**：2.4G 接收器（`320F:5088`）可读电量百分比，USB 数据线直连（`320F:5055`）还能区分充电中与已充满。单个接收器和单个同型号有线口同时连接时，优先显示直连读数。蓝牙模式（`VGN V98pro BT1/BT2/BT3`）依赖 Windows 上报电量。
+- **RK100 键盘**：查看电量建议使用蓝牙（如 `RK100-5.0`），显示 Windows 上报的百分比。可识别 RK100 RGB Wireless（`258A:004B`）；常见的 `25A7:FA70` 接收器与多款键盘共用，只有通用产品名时显示为键盘接收器，目前没有可靠的 2.4G 电量读数。
+- **前行者 X98 键盘**：支持 1K（`258A:0233`、`0C45:FEFA`）和 8K（`258A:02D7`、`372E:106C`）接收器读取电量。按产品名和 HID 接口选择协议，`0C45:FEFA` 还需核对设备信息。蓝牙模式依赖 Windows 上报电量。
+- **盖世小鸡 GameSir 手柄**：超新星（Super Nova / T4NPro）推荐使用 PC 模式的 2.4G 接收器（`3537:103E`）。将背部开关拨到 2.4G，长按 `X + Home`，第 2、4 盏灯闪烁时松开，常亮即连接成功。接收器与九尾狐（Tarantula Pro）共用型号 ID，按 SAPJoy 设备信息区分。USB 直连（`3537:100E`）仅在固件提供同一厂商接口时可读；蓝牙模式依赖 Windows 上报电量。
+  - 启明星 2、Nova Vision、T3XS、风行者 2（Cyclone 2）、Cyclone 3、N3S 和 G7 Pro 8K 按型号读取 HID 厂商报告。普通 G7 Pro 的 Xbox 模式接收器（`3537:105E/106B/109C/10BB`）只使用能唯一匹配的 `Windows.Gaming.Input` 电量。
+  - 超新星等手柄充电时可能只报告状态（`charging = true`、`battery = nil`）。此时面板显示充电图标和“充电中”，不显示上次的百分比，也不触发低电量提醒。
 - **2.4G 物理接收器热插拔与多协议引擎**：按 `cfgmgr32` 根 `USB\VID_XXXX&PID_XXXX\<实例>` 归并复合 HID 集合，并监听 `GUID_DEVINTERFACE_USB_DEVICE` 热插拔事件，同口重插按 `DEVPKEY_Device_LastArrivalDate` 立即刷新。内置纯 Rust 厂商协议覆盖：
   - 四大多槽位无线总线：罗技 HID++ 2.0 / 1.0（Unifying、Bolt、Lightspeed、Centurion、G435/G325、Astro，多设备展开为 `usb:...#<slot>`）、雷蛇 OpenRazer 90 字节特征报告与全系无线耳机、华硕 ROG（G-Helper `12 07`、ROG Omni 多槽位键鼠、SpeedNova 耳机、Raikiri 手柄）、海盗船 Slipstream Bragi 多子设备与全系无线耳机。
   - 耳机与键鼠手柄协议簇：HyperX 与赛睿全系无线耳机/外设、CompX 17/20 字节帧、ATK / VGN / VXE（含 BitMouse、NearLink、Evision 与 Bytech 键盘）、迈从 MCHOSE 与雷柏 Rapoo（含只读被动输入报告机型）、以及达尔优、狼蛛、黑爵、前行者、漫步者/HECATE、飞智、盖世小鸡、八位堂、雷神、机械师、小米、努比亚/NuPhy、水月雨、怒喵、外星人、卓威、Pulsar、Lamzu、WLmouse、Finalmouse、Keychron、JBL、Jabra、Audeze、索尼 INZONE H5/H9 II/PULSE Explore、乌龟海岸、Steam 手柄接收器等厂商协议，未命中时回退至标准 HID 电池用途页（`0x06/0x20`、`0x0D/0x3B`、`0x85/0x64..0x66`）。

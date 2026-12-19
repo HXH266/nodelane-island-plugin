@@ -8,6 +8,31 @@ pub(crate) const GANSS_ES101T_RECEIVER: &str = "GANSS ES101T 2.4G 接收器";
 pub(crate) const SONIX_024F_RECEIVER: &str = "Sonix 2.4G 键盘接收器";
 pub(crate) const NUT108_RECEIVER: &str = "维咖 NUT108 2.4G 接收器";
 pub(crate) const HAUTE_4DS_NAME: &str = "DualSense（Haute 4DS）";
+pub(super) const VGN_V98_PRO_V2: &str = "VGN V98 Pro V2";
+pub(super) const X98_1K: &str = "前行者 X98 (1K)";
+
+// 02D7 与凌豹 Hi87 Pro、106C 与 IPI 极光 65 Pro 共用，发现和读电量使用同一份产品串。
+pub(super) fn x98_receiver_name(vid: u16, pid: u16, product_lower: &str) -> Option<&'static str> {
+    match (vid, pid, product_lower) {
+        (0x258A, 0x0233, "gaming kb") => Some(X98_1K),
+        (0x258A, 0x02D7, "x98 wireless 8k dongle") | (0x372E, 0x106C, "x98") => {
+            Some("前行者 X98 (8K)")
+        }
+        _ => None,
+    }
+}
+
+// 5088 与多款键盘共用，5055 还可能是狼蛛接收器；两条链路都必须核对产品串。
+pub(super) fn is_vgn_v98_pro_v2(pid: u16, product_lower: &str) -> bool {
+    let model = match pid {
+        0x5088 => product_lower
+            .strip_suffix(" 2.4g dongle")
+            .unwrap_or(product_lower),
+        0x5055 => product_lower,
+        _ => return false,
+    };
+    matches!(model, "vgn v98pro v2" | "vgn v98 pro v2")
+}
 
 pub(crate) fn lookup_static_name(vid: u16, pid: u16) -> Option<&'static str> {
     CATALOG
@@ -148,6 +173,10 @@ pub(crate) fn identify_receiver(
                 .to_ascii_lowercase()
         };
         match (vid, pid) {
+            (0x320F, 0x5055 | 0x5088) if is_vgn_v98_pro_v2(pid, &lower_prod()) => {
+                // 有线口只采电量，不触发无线接收器的连接提醒。
+                return (pid == 0x5088).then(|| (VGN_V98_PRO_V2.to_owned(), Kind::Keyboard));
+            }
             (0x0C45, 0xFEF9) if lower_prod() == "x87 v2" => "前行者 X87 V2 2.4G 接收器",
             (0x0C45, 0xFEFA) if lower_prod() == "eweadn x87" => "前行者 X87 V2 (1K) 2.4G 接收器",
             (0x04F3, 0x026F) => match lower_prod().as_str() {
@@ -181,6 +210,14 @@ pub(crate) fn identify_receiver(
             (0x258A, 0x01BB) => match lower_prod().trim_end_matches(" 2.4g") {
                 "rk r87 pro" => "RK R87 Pro 2.4G 接收器",
                 "mchose g98 pro" => "迈从 G98 Pro 2.4G 接收器",
+                _ => listed,
+            },
+            (0x258A, 0x0233 | 0x02D7) | (0x372E, 0x106C) => {
+                x98_receiver_name(vid, pid, &lower_prod()).unwrap_or(listed)
+            }
+            // FA70 的通用产品串也用于 RK98、EK810 等，不能仅凭 VID/PID 指定型号。
+            (0x25A7, 0xFA70) => match lower_prod().trim_end_matches(" 2.4g") {
+                "rk100" | "rk-100" | "rk 100" | "rk100-b" => "RK100 2.4G 键盘接收器",
                 _ => listed,
             },
             (0x046D, 0xC53F) => match lower_prod().as_str() {
@@ -217,6 +254,72 @@ mod tests {
                 .windows(2)
                 .all(|pair| (pair[0].0, pair[0].1) < (pair[1].0, pair[1].1))
         );
+    }
+
+    #[test]
+    fn gamesir_receiver_takes_priority_over_composite_keyboard_and_mouse() {
+        let (_, kind) = identify_receiver(
+            0x3537,
+            0x103E,
+            || Some("GameSir-Dongle".into()),
+            || false,
+            || Some(Kind::Keyboard),
+        )
+        .unwrap();
+        assert_eq!(kind, Kind::Gamepad);
+        // USB 直连和空闲底座不应触发 2.4G 接收器连接提示。
+        for pid in [0x100E, 0x0575, 0x10C5] {
+            assert!(lookup_static_name(0x3537, pid).is_none());
+        }
+    }
+
+    #[test]
+    fn v98_pro_v2_distinguishes_shared_receiver_and_cable_ids() {
+        let identify = |pid, product: &str| {
+            identify_receiver(
+                0x320F,
+                pid,
+                || Some(product.into()),
+                || false,
+                || Some(Kind::Mouse),
+            )
+        };
+        assert_eq!(
+            identify(0x5088, "VGN V98pro V2 2.4G Dongle"),
+            Some(("VGN V98 Pro V2".into(), Kind::Keyboard))
+        );
+        assert!(identify(0x5055, "VGN V98pro V2").is_none());
+        assert!(identify(0x5055, "SC900PRO").unwrap().0.contains("狼蛛"));
+        for product in ["VGN S99", "VGN V98 PRO", "VGN V98 Pro V3", "ATK V75X"] {
+            assert_eq!(identify(0x5088, product).unwrap().0, "2.4G 键盘接收器");
+        }
+    }
+
+    #[test]
+    fn rk100_and_x98_do_not_claim_other_keyboards_on_shared_receivers() {
+        let identify = |vid, pid, product: &str| {
+            let (name, kind) = identify_receiver(
+                vid,
+                pid,
+                || Some(product.into()),
+                || false,
+                || Some(Kind::Mouse),
+            )
+            .unwrap();
+            assert_eq!(kind, Kind::Keyboard);
+            name
+        };
+        assert!(identify(0x258A, 0x004B, "RK100RGB Wireless").contains("RK100"));
+        assert!(identify(0x25A7, 0xFA70, "RK-100").contains("RK100"));
+        assert!(!identify(0x25A7, 0xFA70, "2.4G Wireless Receiver").contains("RK100"));
+        for (vid, pid, product, other) in [
+            (0x258A, 0x0233, "Gaming KB ", "Other KB"),
+            (0x258A, 0x02D7, "X98 Wireless 8K Dongle", "LB Hi87 Pro"),
+            (0x372E, 0x106C, "X98", "8K Wireless Receiver"),
+        ] {
+            assert!(identify(vid, pid, product).contains("前行者 X98"));
+            assert!(!identify(vid, pid, other).contains("X98"));
+        }
     }
 
     #[test]

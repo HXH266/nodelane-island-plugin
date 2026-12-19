@@ -24,6 +24,17 @@ Third-party open-source notices for Display & Devices (devices / island.devices)
    - freenapse (Razer HyperPolling / Viper V3 Pro HID protocol notes): https://github.com/MatthewSaintBull/freenapse — Copyright (c) 2026 MatthewSaintbull
    - viper-tray (Razer Viper V3 Pro Windows HID battery timing): https://github.com/damianyoko/viper-tray — Copyright (c) 2026 Damian Yoko
 
+4. Device and protocol references (interoperability facts only):
+   - BatteryHub (SAPJoy device info, Nova and BaseInfo): https://github.com/krisgfx9/Wireless-Device-Battery-Monitor
+   - Deadband (USB identities, Super Nova model and G7 Pro 8K charging flags): https://github.com/broroeror/gamesir-linux-tools
+   - Super Nova Windows HID descriptor: https://github.com/wushuai0802/myfinder-device-battery/issues/1909
+   - VGN V98 Pro V2 USB and receiver captures by a492877018: https://github.com/Ferris-echo/FerrisPulse/issues/70
+   - VGN V98 Pro V2 Bluetooth device names: https://vgnlab.com/blogs/guides/user-manual-for-vgn-v98pro-v2-keyboard
+   - RK100 Bluetooth battery and shared 2.4G receiver: https://github.com/krisgfx9/Wireless-Device-Battery-Monitor/issues/4768
+   - RK100 RGB Wireless USB identity: https://github.com/rnayabed/rangoli/blob/master/supported-keyboards.md
+   - EWEADN X98 model and battery protocol data: https://new-hub.eweadn.cn/ and https://hub.eweadn.cn/by/kb/x98/8k/light/
+   - X98 HID descriptors (issues 1933, 3094, 2973, 2838) and Wireless8K captures: https://github.com/wushuai0802/myfinder-device-battery/pull/2200
+
 MIT License
 
 Permission is hereby granted, free of charge, to any person obtaining a copy

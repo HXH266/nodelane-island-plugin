@@ -1269,6 +1269,69 @@ fn charging_approximate_parts_and_gamepad_render_and_suppress_low_battery_alerts
 }
 
 #[test]
+fn gamesir_super_nova_keeps_charging_visible_without_a_percentage() {
+    let devices = Devices::new(Startup::WatchError);
+    devices.settled();
+    let session = devices
+        .host
+        .router()
+        .open_preferences("devices")
+        .unwrap()
+        .unwrap();
+    devices.data(
+        r#"s.rows = {{
+        id = "usb:USB\\VID_3537&PID_103E\\PAD", name = "盖世小鸡 超新星",
+        kind = "gamepad", connected = true, bluetooth = false, battery = 96,
+    }}"#,
+    );
+    devices.post("island.devices.battery", None);
+    assert!(devices.settled().iter().any(battery_command));
+    devices.data("s.rows[1].battery = 10");
+    devices.post("island.devices.battery", None);
+    assert!(matches!(
+        &alerts_only(devices.settled())[..],
+        [HostCommand::Alert(_)]
+    ));
+
+    // 底座只报充电状态时，撤回预警并清除上次的百分比。
+    devices.data("s.rows[1].battery = nil; s.rows[1].charging = true");
+    devices.post("island.devices.battery", None);
+    let commands = devices.settled();
+    let HostCommand::Upsert(snapshot) = commands.iter().find(|c| battery_command(c)).unwrap()
+    else {
+        unreachable!()
+    };
+    let views = &snapshot.views;
+    let compact = layout::compact(views, 320., CompactKind::Single, None, &Monospace);
+    symbol(&compact, Slot::CompactLeading, "BatteryCharging");
+    let expanded = layout::expanded(views, views.expanded.size, 1920., &Monospace);
+    for view in [&compact, &expanded] {
+        assert!(
+            !view
+                .primitives
+                .iter()
+                .any(|p| matches!(&p.paint, Paint::Text(t) if t.text.content.contains('%')))
+        );
+    }
+    assert!(matches!(
+        &alerts_only(commands)[..],
+        [HostCommand::Dismiss(_)]
+    ));
+    let page = prefs::page(&session);
+    let (items, _) = forms::collection(&page);
+    assert_eq!(items[0].subtitle.as_deref(), Some("无线手柄 · 充电中"));
+
+    devices.data("s.rows[1].battery = 82; s.rows[1].charging = false");
+    devices.post("island.devices.battery", None);
+    assert!(devices.settled().iter().any(battery_command));
+    let page = prefs::page(&session);
+    assert_eq!(
+        forms::collection(&page).0[0].subtitle.as_deref(),
+        Some("无线手柄 · 82%")
+    );
+}
+
+#[test]
 fn usb_receiver_hotplug_alerts_handle_single_and_multi_slot_receivers() {
     let devices = Devices::new(Startup::Ready);
     assert_eq!(devices.settled(), []);
