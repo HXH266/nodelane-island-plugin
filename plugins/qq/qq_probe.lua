@@ -6,10 +6,6 @@ local M = { group = "Island.QQ.Test" }
 local script = [=[
 $ErrorActionPreference = 'Stop'
 $repair = $%s
-$app = (New-Object -ComObject Shell.Application).NameSpace('shell:AppsFolder').ParseName('QQ')
-if (!$app -or $app.ExtendedProperty('System.AppUserModel.ID') -cne 'QQ') { exit 15 }
-$exe = $app.ExtendedProperty('System.Link.TargetParsingPath')
-if ($exe -notmatch '^[A-Z]:\\.*\\QQ\.exe$' -or !(Test-Path -LiteralPath $exe -PathType Leaf)) { exit 15 }
 
 $manager = [Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]
 function Get-Channel {
@@ -41,6 +37,21 @@ function Get-Channel {
 
 $state = Get-Channel
 if ($state -ne 17) { exit $state }
+
+# 只有发送者缺失需要修复时才核对 QQ 应用标识。开发模式可能隔离 LOCALAPPDATA，
+# shell:AppsFolder 需使用真实用户配置才能解析开始菜单中的 QQ。
+$shellFolders = 'HKCU:/Software/Microsoft/Windows/CurrentVersion/Explorer/User Shell Folders'
+try {
+    $realLocal = [Environment]::ExpandEnvironmentVariables(
+        (Get-ItemProperty -LiteralPath $shellFolders -ErrorAction Stop).'Local AppData')
+    if ($realLocal -and (Test-Path -LiteralPath $realLocal -PathType Container)) {
+        $env:LOCALAPPDATA = $realLocal
+    }
+} catch {}
+$app = (New-Object -ComObject Shell.Application).NameSpace('shell:AppsFolder').ParseName('QQ')
+if (!$app -or $app.ExtendedProperty('System.AppUserModel.ID') -cne 'QQ') { exit 15 }
+$exe = $app.ExtendedProperty('System.Link.TargetParsingPath')
+if ($exe -notmatch '^[A-Z]:\\.*\\QQ\.exe$' -or !(Test-Path -LiteralPath $exe -PathType Leaf)) { exit 15 }
 $signature = Get-AuthenticodeSignature -LiteralPath $exe
 if ($signature.Status -ne 'Valid' -or
     $signature.SignerCertificate.GetNameInfo('SimpleName',$false) -ne 'Tencent Technology (Shenzhen) Company Limited') { exit 16 }
