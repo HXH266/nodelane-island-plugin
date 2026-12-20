@@ -12,6 +12,7 @@
 | [`ime`](../modules/ime.md) | `island/ime.dll` | 宿主 0.4.2 起。实时显示当前前台窗口中英输入模式与大小写锁定状态，切换时轻提示，展开可快捷切换中英、大小写、全半角与中英标点并打开系统语言设置 |
 | [`mail`](../modules/mail.md) | `island/mail.dll`、`island/clipboard.dll`、`mail.store/` 下的服务商图标 | 宿主 0.4.7 起。合并多个 IMAP 收件箱并通过 SMTP 发信、回复和转发，岛上可直接写信、回复和转发，历史邮件不亮红点。默认只显示未读并同步已读，可在收件箱或详情删除通知（仅本机隐藏，不删服务器邮件），可开启「只显示验证码」或关闭「只显示未读」 |
 | [`media`](#正在播放) | `island/media.dll`、`island/json.dll`、`media.store/coast.jpg`（预览封面）、`media.store/NOTICE.txt` | 宿主 0.4.7 起。播控、网易云收起态歌词与封面配色、整页同步歌词和系统主音量 |
+| `netease-mailmaster` | `helpers/` 下的辅助程序、依赖和许可声明 | 宿主 0.4.9 起。查看网易邮箱大师的未读邮件和正文预览，在客户端回复，可选通过 IMAP 同步单封已读 |
 | `network` | `island/network.dll` | 宿主 0.4.2 起。上传和下载速度可左右或上下排列，支持固定 `KB/s` 或 `MB/s` 单位，展开查看外网信息和流量趋势 |
 | [`nodeseek`](nodeseek.md) | `island/json.dll`、`island/nodeseek.dll` | 在专属窗口登录后通过 libcurl 每日签到，查看鸡腿、等级、提及、回复、私信和系统通知，按板块和标题关键词监控新帖 |
 | [`notes`](index.md#随手记) | 无 | 宿主 0.4.7 起。原地编辑便签和待办，置顶一条到胶囊，设置单次或每周提醒。使用 Windows 自带的 SQLite 本地保存 |

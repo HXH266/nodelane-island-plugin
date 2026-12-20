@@ -4,7 +4,9 @@
 
 ## 源码调试与打包
 
-目前只收录开发版。按[开发指南](../../docs/guide/index.md)设置 0.4.9 或更高版本的 `$island` 和 `$cli`。以下 PowerShell 命令从仓库根目录执行。仅构建此插件需要 .NET Framework 4.8 x64 及其 WPF 组件。
+在 Island 插件商店搜索「网易邮箱大师」安装，也可[本地导入](../../docs/guide/publish.md#本地导入) [1.4.2 签名包](../../packages/netease-mailmaster-1.4.2.island)。
+
+从源码构建时，按[开发指南](../../docs/guide/index.md)设置 0.4.9 或更高版本的 `$island` 和 `$cli`。以下 PowerShell 命令从仓库根目录执行。构建此插件需要 .NET Framework 4.8 x64 及其 WPF 组件。
 
 ```powershell
 $dir = & .\plugins\netease-mailmaster\stage.ps1
@@ -18,14 +20,10 @@ $dir = & .\plugins\netease-mailmaster\stage.ps1
 & $island --dev-plugins (Split-Path $dir)
 ```
 
-使用正式版宿主时，直接对 `$dir` 打包、验签并[本地导入](../../docs/guide/publish.md#本地导入)。仓库的通用打包脚本不会装配本插件的回复和已读同步程序。
+单独或批量打包前先运行上述装配脚本。公共打包脚本按 [build.json](build.json) 的 `artifacts` 清单收录辅助程序和依赖，签入商店图标、说明和截图摘要，验签后输出至仓库的 `target/packages/`：
 
 ```powershell
-$package = '.\plugins\netease-mailmaster\target\netease-mailmaster-1.4.1.island'
-& $cli pack $dir --output $package
-if ($LASTEXITCODE) { throw '打包失败' }
-& $cli verify $package
-if ($LASTEXITCODE) { throw '校验失败' }
+.\scripts\pack.ps1 -Only netease-mailmaster -Cli $cli
 ```
 
 ## 收件箱和回复

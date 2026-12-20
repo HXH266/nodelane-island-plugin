@@ -19,7 +19,8 @@ foreach ($file in $inputs + $lua + (Get-ChildItem -LiteralPath $source -Force)) 
 $dir = "$PSScriptRoot\target\dev\$plugin"
 $lib = [IO.Directory]::CreateDirectory("$dir\helpers").FullName
 $Cache = (New-Item -ItemType Directory -Force -Path $Cache).FullName
-$expected = @("$plugin.store\icon.png", 'helpers\MailReply.exe', 'helpers\MailSeen.exe', 'helpers\NOTICE.txt') + $lua.Name
+$build = Get-Content -LiteralPath "$PSScriptRoot\build.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+$expected = @("$plugin.store/icon.png") + $lua.Name + $build.artifacts
 
 # 只使用清单锁定的程序集，下载和命中缓存都需验摘要，不执行包内脚本。
 $refs = @()
@@ -51,7 +52,6 @@ foreach ($package in (Get-Content -Raw -Encoding UTF8 -LiteralPath "$source\pack
         if (!$entry) { throw "Missing assembly in $name" }
         [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $lib $entry.Name), $true)
         $refs += "/r:$lib\$($entry.Name)"
-        $expected += "helpers\$($entry.Name)"
         [void]$notices.AppendLine().AppendLine("https://www.nuget.org/packages/$($package.id)/$version")
         [void]$notices.AppendLine("NuGet package SHA-256  $($package.sha256)").AppendLine($package.assembly)
         foreach ($note in $zip.Entries) {
@@ -76,6 +76,6 @@ if ($LASTEXITCODE) { throw 'MailSeen build failed' }
 Copy-Item -LiteralPath $icon -Destination "$dir\$plugin.store"
 $lua | Copy-Item -Destination $dir
 # CLI 会收录整个目录。发现多余文件时停止，避免签入上次构建的残留或删除本地文件。
-$files = Get-ChildItem -LiteralPath $dir -File -Recurse -Force | ForEach-Object { $_.FullName.Substring($dir.Length + 1) }
+$files = Get-ChildItem -LiteralPath $dir -File -Recurse -Force | ForEach-Object { $_.FullName.Substring($dir.Length + 1).Replace('\', '/') }
 if (Compare-Object $expected $files -CaseSensitive) { throw "Unexpected files in $dir" }
 Write-Output $dir

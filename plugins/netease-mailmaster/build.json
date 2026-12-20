@@ -1,1 +1,19 @@
-{ "release": false, "modules": [] }
+{
+  "release": true,
+  "modules": [],
+  "artifacts": [
+    "helpers/MailReply.exe",
+    "helpers/MailSeen.exe",
+    "helpers/MailKit.dll",
+    "helpers/MimeKit.Core.dll",
+    "helpers/Microsoft.Bcl.AsyncInterfaces.dll",
+    "helpers/System.Buffers.dll",
+    "helpers/System.Formats.Asn1.dll",
+    "helpers/System.Memory.dll",
+    "helpers/System.Numerics.Vectors.dll",
+    "helpers/System.Runtime.CompilerServices.Unsafe.dll",
+    "helpers/System.Threading.Tasks.Extensions.dll",
+    "helpers/System.ValueTuple.dll",
+    "helpers/NOTICE.txt"
+  ]
+}

@@ -28,6 +28,25 @@ foreach ($folder in Get-ChildItem -LiteralPath "$root\plugins") {
         throw "$id/build.json 需要布尔值 release 和数组 modules"
     }
     if (!$Only -and !$build.release) { continue }
+    # 私有产物由维护者在签名前独立构建。先核对清单，避免批量打包到一半才发现缺件。
+    if ($build.PSObject.Properties['artifacts']) {
+        if ($build.artifacts -isnot [array]) { throw "$id/build.json 的 artifacts 必须是数组" }
+        $seen = @{}
+        foreach ($file in $build.artifacts) {
+            if ($file -isnot [string] -or $file -cnotmatch '^[a-z0-9_-]+/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*\.(dll|exe)|NOTICE\.txt)$' -or
+                $file -match '^island/|/lua51\.dll$' -or $seen.ContainsKey($file)) { throw "$id 的产物路径无效或重复：$file" }
+            $seen[$file] = $true
+            # 父目录也可能是联接点，逐级确认产物不会从插件外部引入。
+            $path = $src
+            foreach ($part in "target/dev/$id/$file".Split('/')) {
+                $path = Join-Path $path $part
+                $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+                if (!$item) { throw "缺少 $file，请先按 plugins/$id/README.md 构建，再运行打包脚本" }
+                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "不允许打包链接：$path" }
+            }
+            if ($item.PSIsContainer) { throw "产物必须是文件：$path" }
+        }
+    }
     $entry = Get-Content -LiteralPath "$src\init.lua" -Raw -Encoding UTF8
     if ($entry -cnotmatch '(?m)^@id[ \t]+(\S+)' -or $Matches[1] -cne $id) {
         throw "$id 目录名与入口 @id 不符"
@@ -82,6 +101,12 @@ try {
         foreach ($name in $plugins[$id].modules) {
             [void][IO.Directory]::CreateDirectory("$dir\island")
             Copy-Item -LiteralPath "$target\x86_64-pc-windows-msvc\release\island_$name.dll" -Destination "$dir\island\$name.dll"
+        }
+        if ($plugins[$id].PSObject.Properties['artifacts']) {
+            foreach ($file in $plugins[$id].artifacts) {
+                [void][IO.Directory]::CreateDirectory((Split-Path "$dir\$file"))
+                Copy-Item -LiteralPath "$src\target\dev\$id\$file" -Destination "$dir\$file"
+            }
         }
         $file = "$stage\$id.island"
         & $Cli pack $dir @sign --output $file

@@ -99,8 +99,15 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
         assert!(spec.source.ends_with(Path::new(&spec.id).join("init.lua")));
         let build: serde_json::Value = serde_json::from_slice(&fs::read(path.join("build.json"))?)?;
         let modules: Vec<String> = serde_json::from_value(build["modules"].clone())?;
+        let mut binaries: Vec<PathBuf> = modules
+            .iter()
+            .map(|name| format!("island/{name}.dll").into())
+            .collect();
+        if let Some(files) = build.get("artifacts") {
+            binaries.extend(serde_json::from_value::<Vec<PathBuf>>(files.clone())?);
+        }
         if build["release"].as_bool().expect("release 必须是布尔值") {
-            missing.insert(spec.id, modules);
+            missing.insert(spec.id, binaries);
         }
     }
     let ids: BTreeSet<_> = missing.keys().cloned().collect();
@@ -114,7 +121,7 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
         let r = &verified.release;
         let fingerprint = package::sha256(verified.key.as_bytes());
         config.push_str(&format!("\"{}@Island-key-{fingerprint}\" = []\n", r.id));
-        let modules = missing
+        let binaries = missing
             .remove(&r.id)
             .unwrap_or_else(|| panic!("重复或未配置发行的包：{}", r.id));
         assert_eq!(
@@ -181,8 +188,8 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
                     );
                     expected.insert(name);
                 }
-                for name in &modules {
-                    assert!(expected.insert(PathBuf::from(format!("island/{name}.dll"))));
+                for path in binaries {
+                    assert!(expected.insert(path));
                 }
                 assert_eq!(files(dest)?, expected, "安装内容不符：{}", r.id);
                 Ok(())
