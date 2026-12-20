@@ -92,9 +92,23 @@ extern "C-unwind" fn decode(lua: Lua) -> c_int {
         }
         messages::profile(lua, data);
     }
-    if data["login"] == true {
-        lua.push_integer(1);
+    // 只有明确的 false 才需要补做每日登录；缺字段不能当作未完成。
+    if let Some(signed) = data["login"].as_bool() {
+        lua.push_integer(signed as isize);
         lua.set(c"signed");
+    }
+    // 任务面板可能晚于经验流水更新。只交付最近的登录奖励日期，不传其他活动。
+    if let Some(list) = data["list"].as_array()
+        && let Some(day) = list
+            .iter()
+            .filter(|row| {
+                row["reason"] == "登录奖励" && row["delta"].as_i64().is_some_and(|n| n > 0)
+            })
+            .filter_map(|row| row["time"].as_str()?.split_once(' ').map(|(day, _)| day))
+            .filter(|day| day.len() == 10)
+            .max()
+    {
+        text(c"login_date", day);
     }
     let count = |key: &str| data[key].as_u64().filter(|n| *n <= u32::MAX as u64);
     for key in [c"at", c"reply", c"like", c"sys_msg"] {

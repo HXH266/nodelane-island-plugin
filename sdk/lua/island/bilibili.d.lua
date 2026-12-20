@@ -44,7 +44,8 @@
 ---@field reply? integer
 ---@field like? integer
 ---@field sys_msg? integer
----@field signed? 1 # 主站已确认每日登录。
+---@field signed? 0|1 # 主站每日登录：1 已完成，0 未完成，状态未知时省略。须与 1 显式比较。
+---@field login_date? string # 经验流水中最近一次登录奖励的北京时间日期（YYYY-MM-DD）。
 ---@field items? IslandBilibiliMessage[]|IslandBilibiliChat[]|IslandBilibiliCard[] # 指定 source 时返回。
 ---@field last? string # 私信响应过滤前的最大序列号。
 

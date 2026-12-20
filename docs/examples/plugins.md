@@ -55,7 +55,7 @@
 - 提醒消失或关闭后仍保留未读。点提醒上的勾、在岛内查看详情或成功打开对应网页会将该条标为已读。
 - 每个账号、每类最多保存最近 100 条正文，按 Windows 用户[加密存储](../modules/http.md#b-站响应与消息入口)，退出登录后保留。超长内容可到 B 站查看。列表未覆盖的启动前未读和被挤出的未读仍计入角标，可在分类中统一标为已读。断网时保留本机记录；短时间内超过接口单页容量的消息可能无法全部取回。
 
-**每日自动签到**默认关闭。开启后按北京时间在插件运行时完成主站每日登录；也可以在展开页点「签到」。只有任务接口确认后才显示「已签到」，未确认时可手动重试。登录时获取账号信息也可能计入当天登录。
+**每日自动签到**默认关闭。开启后按北京时间检查主站的每日登录任务，也可以在展开页点「签到」。若任务尚未完成，插件会用当前账号访问一次 B 站首页并加载导航，等 5 秒再查。只有任务已完成或当天的经验记录里有「登录奖励」才显示「已签到」。未确认时可手动重试；开启自动签到的账号约 15 分钟后会再试一次。
 
 实现参考 [bilibili-API-collect 的扫码登录](https://github.com/pskdje/bilibili-API-collect/blob/main/docs/login/login_action/QR.md)和[私信接口](https://github.com/pskdje/bilibili-API-collect/blob/main/docs/message/private_msg.md)、[Bilibili-Evolved 的消息分类](https://github.com/the1812/Bilibili-Evolved/blob/master/registry/lib/components/style/custom-navbar/messages/NavbarMessages.vue) 和 [BiliBiliToolPro 的每日登录](https://github.com/RayWangQvQ/BiliBiliToolPro/blob/main/src/Ray.BiliBiliTool.DomainService/AccountDomainService.cs)。
 

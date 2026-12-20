@@ -3,7 +3,7 @@
 @id          bilibili
 @name        哔哩哔哩
 @description 扫码登录 B 站，查看未读消息和详情，支持每日签到
-@version     0.1.9
+@version     0.1.10
 @author      NodeLane
 @api         1
 @min_host    0.4.4
@@ -528,16 +528,25 @@ local function stop()
     token, s = nil, { counts = {} }
 end
 
-local function request(id, url, done, source)
+local function request(id, url, done, source, buvid)
     local job, headers = {}, { Referer = source and "https://message.bilibili.com/" or "https://www.bilibili.com/" }
-    -- 登录、头像不带 Cookie。其余请求只发往下方固定的 B 站 API，HTTP 模块禁止自动跳转。
+    -- 扫码、头像不带 Cookie。其余请求只发往下方固定的 B 站地址，HTTP 模块禁止自动跳转。
     local image = id == "avatar" or id:match("^portrait:")
     local auth = id ~= "login" and not image
     if auth then headers.Cookie = "SESSDATA=" .. token end
+    if id == "nav" then headers.Origin = "https://www.bilibili.com" end
+    if id == "reward" or id == "exp" then
+        headers.Origin, headers.Referer = "https://account.bilibili.com", "https://account.bilibili.com/account/home"
+    end
+    if s.signing and s.uid and (id == "home" or id == "nav") then
+        headers.Cookie = headers.Cookie .. "; DedeUserID=" .. s.uid
+        if buvid then headers.Cookie = headers.Cookie .. "; buvid3=" .. buvid end
+    end
     jobs[id] = job
     local function receive(reply, err)
         if jobs[id] ~= job then return end
         jobs[id] = nil
+        if id == "home" then return done(reply and reply.set_cookies or {}, reply and reply.status, err == "timeout") end
         local body = reply and reply.status == 200 and reply.body
         if image then return done(body) end
         local result = body and bili.decode(body, source) or {}
@@ -610,11 +619,12 @@ local function load_face()
     end)
 end
 
+local api, im = "https://api.bilibili.com/x/", "https://api.vc.bilibili.com/"
+
 local function today()
-    return math.floor((os.time() + 8 * 3600) / 86400)
+    return os.date("!%Y-%m-%d", os.time() + 8 * 3600)
 end
 
--- 主站每日登录由导航请求触发；任务状态可能延迟，只有当日回执明确确认才亮勾。
 local function problem(r, status, timeout)
     -- 只展示数值状态，不转发可能含账号或凭据的响应正文、网络错误。
     if not status then return timeout and "请求超时" or "网络异常" end
@@ -624,10 +634,50 @@ local function problem(r, status, timeout)
 end
 
 local function profile(check)
-    if check then s.signing = true end
-    if jobs.nav or jobs.reward then return end
+    if s.signing then return end
+    if check then s.signing, s.error = true, nil end
+    if jobs.nav then return end
     local day = today()
-    request("nav", "https://api.bilibili.com/x/web-interface/nav", function(nav, status, timeout)
+    local visited, on_nav
+    local function finish(issue)
+        s.signing, s.retry, s.error = false, nil, nil
+        if day == today() then
+            if issue then s.retry, s.error = os.time() + 900, issue
+            else s.signed = day end
+        end
+        publish()
+    end
+    local function failed(r, status, timeout)
+        finish("签到 · " .. problem(r, status, timeout))
+    end
+    local function visit()
+        visited = true
+        request("home", "https://www.bilibili.com/", function(cookies, status, timeout)
+            if day ~= today() then return finish() end
+            if status ~= 200 then return failed({}, status, timeout) end
+            -- 按主站首页的加载顺序请求导航。只沿用首页签发的设备标识，不保存或转发其他 Cookie。
+            local buvid
+            for _, line in ipairs(cookies) do
+                local value = line:match("^buvid3=([^;]+)")
+                if value and #value <= 128 and value:match("^[%w_%-]+$") then buvid = value end
+            end
+            request("nav", api .. "web-interface/nav", on_nav, nil, buvid)
+        end)
+    end
+    local function reward()
+        if day ~= today() then return finish() end
+        request("reward", api .. "member/web/exp/reward", function(r, status, timeout)
+            if day ~= today() or r.signed == 1 then return finish() end
+            if r.signed ~= 0 then return failed(r, status, timeout) end
+            if not visited then return visit() end
+            request("exp", api .. "member/web/exp/log", function(log, http_status, timed_out)
+                if log.code ~= 0 then return failed(log, http_status, timed_out) end
+                if log.login_date == day then return finish() end
+                finish("签到未确认，请稍后重试")
+            end)
+        end)
+    end
+    function on_nav(nav, status, timeout)
         if nav.name and nav.uid then
             if s.uid and nav.uid ~= s.uid then
                 stop()
@@ -646,28 +696,28 @@ local function profile(check)
             end
             load_face()
         elseif not s.uid then s.sync_issue, s.syncing = "账号 · " .. problem(nav, status, timeout), false end
-        local function finish(result)
-            if s.signing then
-                s.signing = false
-                s.signed = result.signed and day == today() and day or nil
-                s.retry = not s.signed and day == today() and os.time() + 900 or nil
-                s.error = not s.signed and "签到未确认，请稍后重试" or nil
-            end
-            publish()
-        end
-        if s.signing and nav.name then
-            request("reward", "https://api.bilibili.com/x/member/web/exp/reward", finish)
-        else finish({}) end
-    end)
+        if not s.signing then return publish() end
+        if not nav.name or not nav.uid then return failed(nav, status, timeout) end
+        if not visited then return reward() end
+        -- 登录结算是异步的。每次只补访一次，退出或切换账号时一起取消复查。
+        local job = {}
+        jobs.reward = job
+        local timer = island.after(5000, function()
+            if jobs.reward ~= job then return end
+            jobs.reward = nil
+            reward()
+        end)
+        job.stop = function() timer:cancel() end
+    end
+    request("nav", api .. "web-interface/nav", on_nav)
 end
 
 function sign()
-    if not token or s.signing then return end
+    if not token or s.signing or s.signed == today() then return end
     profile(true)
     publish()
 end
 
-local api, im = "https://api.bilibili.com/x/", "https://api.vc.bilibili.com/"
 local sessions = im .. "session_svr/v1/session_svr/"
 local web = "&build=0&mobi_app=web"
 

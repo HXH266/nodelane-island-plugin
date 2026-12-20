@@ -35,7 +35,7 @@ assert(not bili.open("whisper", "../") and not bili.archive("../"))
 assert(not bili.decode('{"code":0,"data":{"at":-3,"like":0}}').at)
 assert(not bili.decode('{"code":0,"data":{"follow_unread":3}}').whisper)
 assert(not bili.decode('{"code":0,"data":{"code":0,"url":"https://example.invalid/?SESSDATA=test"}}').session)
-local now, pending, late, opened = 1700000000, {}, {}
+local now, pending, late, opened, visited = 1700000000, {}, {}
 local archive = {}
 bili.archive = function(uid, data)
     assert(uid == "555" or uid == "666")
@@ -52,7 +52,11 @@ local function schedule(id, fn)
     pending[id] = fn
     return { cancel = function() pending[id] = nil; late[id] = fn end }
 end
-island.after = function(ms, fn) assert(ms == 2000); return schedule("wait", fn) end
+island.after = function(ms, fn)
+    if ms == 5000 then return schedule("settle", fn) end
+    assert(ms == 2000)
+    return schedule("wait", fn)
+end
 island.every = function(ms, fn) assert(ms == 60000); return schedule("tick", fn) end
 island.on("step", function(input)
     local id, data = input:match("^(%S+)%s*(.*)$")
@@ -67,7 +71,12 @@ island.on("step", function(input)
         local done = assert(queue[id], id)
         queue[id] = nil
         if id == "wait" then done()
+        elseif id == "settle" then now = now + 5; done()
         elseif data == "timeout" then done(nil, "timeout")
+        elseif id == "home" then
+            visited = true
+            done({ status = 200, body = "<html></html>", set_cookies = {
+                "SESSDATA=ignored; Path=/", "buvid3=test-device; Path=/", "sid=ignored; Path=/" } })
         elseif id == "poll" and data == "cookies" then
             -- 没有跨域回跳链接，凭据位于第一条响应头，末尾还有其他 Cookie。
             done({ status = 200, body = '{"code":0,"data":{"code":0,"url":""}}',
@@ -79,7 +88,7 @@ island.on("step", function(input)
     island.activity { id = "receipt" }
 end)
 return { request_async = function(req, callback)
-    local id = req.url:match("^[^?]+"):match("[^/]+$")
+    local id = req.url == "https://www.bilibili.com/" and "home" or req.url:match("^[^?]+"):match("[^/]+$")
     if id == "generate" or id == "poll" or req.url:match("^https://i%d+%.hdslb%.com/bfs/")
         or req.url:match("^https://message%.biliimg%.com/bfs/im/") then
         assert(not req.headers.Cookie)
@@ -88,7 +97,21 @@ return { request_async = function(req, callback)
         if id == "fetch_session_msgs" then
             assert(req.url:find("talker_id=123"))
         end
-        assert(req.headers.Cookie == "SESSDATA=test%2Csession*01")
+        local session = "SESSDATA=test%2Csession*01"
+        if id == "home" then
+            assert(not req.follow_redirects and req.headers.Cookie == session .. "; DedeUserID=555")
+        elseif id == "nav" and visited then
+            assert(req.headers.Cookie == session .. "; DedeUserID=555; buvid3=test-device")
+            visited = false
+        elseif id == "nav" then
+            assert(req.headers.Cookie == session or req.headers.Cookie == session .. "; DedeUserID=555")
+        else
+            assert(req.headers.Cookie == session)
+        end
+        if id == "reward" or id == "log" then
+            assert(req.url == "https://api.bilibili.com/x/member/web/exp/" .. id)
+            assert(req.headers.Referer == "https://account.bilibili.com/account/home")
+        end
     end
     if id == "poll" then assert(req.url:match("qrcode_key=0123456789abcdef0123456789abcdef$")) end
     local task = schedule(id, callback)
@@ -139,6 +162,8 @@ fn account(s: &PrefsSession, expected: &str) -> ActionId {
 const QR: &str = r#"generate {"code":0,"data":{"url":"https://account.bilibili.com/h5/account-h5/auth/scan-web?navhide=1\u0026qrcode_key=0123456789abcdef0123456789abcdef","qrcode_key":"0123456789abcdef0123456789abcdef"}}"#;
 const CONFIRM: &str = r#"poll {"code":0,"data":{"code":0,"url":"https://passport.biligame.com/crossDomain?foo=0\u0026SESSDATA=test%252Csession*01\u0026bili_jct=ignored","refresh_token":"ignored"}}"#;
 const NAV: &str = r#"nav {"code":0,"data":{"isLogin":true,"mid":555,"uname":"晚风","face":"http://i0.hdslb.com/bfs/face/a.jpg"}}"#;
+const UNSIGNED: &str = r#"reward {"code":0,"data":{"login":false}}"#;
+const SIGNED: &str = r#"reward {"code":0,"data":{"login":true}}"#;
 const FEED: &str = r#"unread {"code":0,"data":{"at":2,"reply":0,"like":1,"sys_msg":0,"recv_reply":2,"recv_like":1}}"#;
 const DM: &str = r#"single_unread {"code":0,"data":{"follow_unread":1,"unfollow_unread":2}}"#;
 
@@ -1112,6 +1137,71 @@ fn recent_inbox_keeps_delayed_and_long_messages_separate_from_the_baseline() {
     assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
 }
 
+fn visit_when_unsigned(host: &PluginHost) {
+    step(host, NAV);
+    assert!(step(host, UNSIGNED).is_empty());
+    step(host, "home");
+    step(host, NAV);
+    step(host, "absent reward");
+}
+
+#[test]
+fn manual_sign_waits_for_settlement_and_ignores_cancelled_or_previous_day_results() {
+    let f = signed_in();
+    let mut host = f.start();
+    let card = snapshot(&step(&host, NAV), "签到");
+    step(&host, "absent reward");
+    click(&host, &card, "sign");
+    visit_when_unsigned(&host);
+    relogin(&mut host);
+    step(&host, "!settle");
+    step(&host, "absent reward");
+
+    let card = snapshot(&step(&host, NAV), "签到");
+    click(&host, &card, "sign");
+    visit_when_unsigned(&host);
+    step(&host, "settle");
+    step(&host, "tick 64000");
+    let card = snapshot(&step(&host, SIGNED), "签到");
+    click(&host, &card, "sign");
+    visit_when_unsigned(&host);
+    step(&host, "settle");
+    snapshot(&step(&host, SIGNED), "已签到");
+    step(&host, "absent log");
+    assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
+}
+
+#[test]
+fn sign_distinguishes_request_errors_and_accepts_todays_login_reward() {
+    let f = signed_in();
+    let mut host = f.start();
+    let mut card = snapshot(&step(&host, NAV), "签到");
+    for (reply, reason) in [
+        ("reward timeout", "签到 · 请求超时"),
+        (
+            r#"reward {"code":-412,"message":"private"}"#,
+            "签到 · 错误码 -412",
+        ),
+        (r#"reward {"code":0,"data":{}}"#, "签到 · 响应异常"),
+    ] {
+        click(&host, &card, "sign");
+        step(&host, NAV);
+        card = snapshot(&step(&host, reply), reason);
+        step(&host, "absent home");
+    }
+    click(&host, &card, "sign");
+    visit_when_unsigned(&host);
+    step(&host, "settle");
+    step(&host, UNSIGNED);
+    let result = step(
+        &host,
+        r#"log {"code":0,"data":{"list":[{"reason":"登录奖励","time":"2023-11-15 06:13:21","delta":5}]}}"#,
+    );
+    snapshot(&result, "已签到");
+    step(&host, "absent home");
+    assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
+}
+
 #[test]
 fn local_history_recovers_after_timeout_and_survives_settings_and_account_changes() {
     let f = files(false);
@@ -1123,7 +1213,8 @@ fn local_history_recovers_after_timeout_and_survives_settings_and_account_change
     let mut host = f.start();
     step(&host, NAV);
     step(&host, "a.jpg@128w_128h_1c.jpg timeout");
-    step(&host, r#"reward {"code":0,"data":{"login":true}}"#);
+    step(&host, SIGNED);
+    step(&host, "absent home");
     step(&host, DM);
     step(&host, FEED);
     snapshot(&lists(&host, &[AT, LIKE, SESSION]), "6 条未读消息");
@@ -1208,7 +1299,7 @@ fn local_history_recovers_after_timeout_and_survives_settings_and_account_change
     let restored = snapshot(&lists(&host, &[AT, LIKE, &next]), "2 条未读消息");
     click(&host, &restored, "whisper");
     snapshot(&step(&host, "absent unread"), "周六看展吗？");
-    step(&host, r#"reward {"code":0,"data":{"login":true}}"#);
+    step(&host, SIGNED);
     cfg.insert("whisper".into(), false.into());
     // SAFETY: 当前代只热应用开关，不更换代码或模块。
     unsafe { host.update_settings("bilibili", cfg, None) }.unwrap();
@@ -1216,14 +1307,24 @@ fn local_history_recovers_after_timeout_and_survives_settings_and_account_change
     lists(&host, &[AT, LIKE, "get_sessions skip"]);
     // 起始时间为北京时间 06:13:20；本地时区不影响午夜判定。
     step(&host, "tick 64000");
-    step(&host, NAV);
-    let failed = step(&host, r#"reward {"code":0,"data":{"login":false}}"#);
+    visit_when_unsigned(&host);
+    step(&host, "tick 60");
+    step(&host, "absent nav");
+    step(&host, "settle");
+    step(&host, UNSIGNED);
+    // 北京时间已是 16 日，昨日的登录奖励和今日的观看奖励都不能确认签到。
+    let failed = step(
+        &host,
+        r#"log {"code":0,"data":{"list":[
+            {"reason":"观看视频奖励","time":"2023-11-16 00:01:00","delta":5},
+            {"reason":"登录奖励","time":"2023-11-15 06:13:20","delta":5}
+        ]}}"#,
+    );
+    step(&host, "tick 60");
+    step(&host, "absent nav");
     click(&host, &snapshot(&failed, "签到未确认，请稍后重试"), "sign");
     step(&host, NAV);
-    snapshot(
-        &step(&host, r#"reward {"code":0,"data":{"login":true}}"#),
-        "已签到",
-    );
+    snapshot(&step(&host, SIGNED), "已签到");
     assert!(
         step(&host, r#"at {"code":-101}"#)
             .iter()

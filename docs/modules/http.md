@@ -56,7 +56,8 @@ end
 
 [哔哩哔哩](../examples/plugins.md#哔哩哔哩)随包携带 `island/bilibili.dll`。`local bili = require "island.bilibili"`。
 
-- `bili.decode(body)` 解析不超过 1 MiB 的 JSON 字节串。返回外层 `code`，非零时没有其他字段。成功时按响应提取扫码挑战 `qr` / `key`、结果 `status` / `session`、用户 `uid` / `name` / `face`、启动时的未读计数或每日登录确认 `signed = 1`。`whisper` 仅在已关注、未关注两个计数都有效时返回其和。扫码确认成功时插件优先从 `reply.set_cookies` 读取 `SESSDATA`，缺失时才用回跳地址中的 `session`。登录凭据不能进入页面、日志或配置。
+- `bili.decode(body)` 解析不超过 1 MiB 的 JSON 字节串。返回外层 `code`，非零时没有其他字段。成功时按响应提取扫码挑战 `qr` / `key`、结果 `status` / `session`、用户 `uid` / `name` / `face` 或启动时的未读计数。`whisper` 仅在已关注、未关注两个计数都有效时返回其和。扫码确认成功时插件优先从 `reply.set_cookies` 读取 `SESSDATA`，缺失时才用回跳地址中的 `session`。登录凭据不能进入页面、日志或配置。
+- 每日任务响应中，`signed == 1` 表示已完成主站每日登录，`signed == 0` 表示未完成。`data.login` 缺失或不是布尔值时省略该字段。Lua 中 `0` 为真，不能直接用 `if r.signed` 判断。经验流水响应的 `login_date` 是最近一笔正向「登录奖励」的北京时间日期（`YYYY-MM-DD`），无记录时省略。
 - `bili.decode(body, source)` 从列表响应提取 `items`。`at`、`reply`、`like`、`sys_msg` 和 `messages`（私信正文）返回 `id`、`author`、`time`、`text` 和 `quote`。提及、私信、回复还可带发送者 `mid`，私信带序列号 `seq`，响应外层 `last` 是过滤撤回消息前的最大序列号。`whisper` 返回会话的 `mid`、`seq`、最新消息时间 `time` 和启动回填用的 `unread`。UID、消息 ID 和序列号用字符串传递。
 - `like` 的 `likers` 按接口顺序返回最多三位点赞者，每位可带 `mid`、`face` 和 `vip`。缺少头像时插件按 UID 补查名片。`author` 中的人数仍按整条通知计算。
 - `whisper` 的系统会话另有 `account`，其中 `author`、`face` 来自会话的 `account_info.name`、`account_info.pic_url`，可分别缺省。系统会话不按普通 UID 查名片；同步时也用会话资料补齐本机历史。
