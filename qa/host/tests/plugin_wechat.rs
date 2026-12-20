@@ -83,6 +83,24 @@ function M.watch(fn)
       }
     elseif cmd == "read_xiaolin" then
       listener { added = {}, updated = {}, removed = { "xiaolin" } }
+    elseif cmd == "flash" then
+      _G.__mock_time = "10:45"
+      listener {
+        added = {
+          { id = "flash:123:1", kind = "message", title = "微信", body = "有新消息", unread = 1, muted = false, mention = false, foreground = false },
+        },
+        updated = {},
+        removed = {},
+      }
+    elseif cmd == "flash_content" then
+      _G.__mock_time = "10:46"
+      listener {
+        added = {
+          { id = "real_chat", kind = "message", title = "小林", body = "刚才那条", unread = 1, muted = false, mention = false, foreground = false },
+        },
+        updated = {},
+        removed = { "flash:123:1" },
+      }
     end
     island.activity { id = "receipt" }
   end)
@@ -413,7 +431,7 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
     assert_eq!(rev_text[1], "2 条待处理 · 1 条提到我");
     assert_eq!(&rev_text[3..6], ["小林", "[2条] 记得带头盔", "10:43"]);
 
-    // 首次点击唤醒失败保留重试，第二次唤醒成功后移出积压。
+    // 点击积压消息直接唤醒微信；首次失败保留重试，第二次成功后移出积压。
     click(&host, &updated_inbox, "open:ride@chatroom");
     expect_activity(&host, "wake-failed");
     click(&host, &updated_inbox, "open:ride@chatroom");
@@ -470,6 +488,27 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
     };
     assert_eq!(cleared_inbox.id, inbox_id);
     assert!(!cleared_inbox.active);
+
+    // 任务栏闪烁兜底只显示“有新消息”；读到真实会话后同一兜底项被真实消息替换。
+    let flash = step(&host, "flash");
+    assert_eq!(flash.len(), 1);
+    let a_flash = check_alert(&flash[0], "flash:123:1", "message", "微信", "有新消息", 15);
+    let replaced = step(&host, "flash_content");
+    assert!(
+        replaced
+            .iter()
+            .any(|c| matches!(c, HostCommand::Dismiss(id) if &*id.id == "flash:123:1"))
+    );
+    let a_real = replaced
+        .iter()
+        .find_map(|c| match c {
+            HostCommand::Alert(a) if &*a.id.id == "real_chat" => Some((**a).clone()),
+            _ => None,
+        })
+        .expect("真实消息应替换任务栏闪烁兜底提醒");
+    assert_eq!(labels(&expanded(&a_real.views)), ["小林", "刚才那条"]);
+    assert!(!labels(&compact(&a_flash.views, None)).is_empty());
+    finish(&host, &a_real, Timeout);
     assert_eq!(host.unload("wechat"), UnloadResult::Exited);
 }
 

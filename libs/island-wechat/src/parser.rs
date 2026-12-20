@@ -120,20 +120,28 @@ pub fn parse_session<'a>(
             && !(is_service_aggregate && matches!(line, SERVICE_LABEL | SERVICE_NOTIFY_LABEL))
             && !is_timestamp(line)
     };
-    let pick = |slice: &[&'a str]| {
-        let mut iter = slice.iter().copied().filter(|s| valid_preview(s));
-        // 服务号与服务通知聚合行按最新在前排列多条摘要，必须取首条。
+    let collect = |slice: &[&'a str]| {
+        let mut parts: Vec<&str> = slice
+            .iter()
+            .copied()
+            .filter(|line| valid_preview(line))
+            .collect();
+        // 服务号与服务通知聚合行按最新在前排列多条摘要，必须取首条；普通消息可能跨多行，直接拼接完整内容。
         if is_service_aggregate {
-            iter.next()
+            parts.truncate(1);
+        }
+        parts.join(" ")
+    };
+    let raw_preview = {
+        let head = collect(&lines[1..timestamp_idx]);
+        if head.is_empty() {
+            collect(lines.get(timestamp_idx + 1..).unwrap_or(&[]))
         } else {
-            iter.next_back()
+            head
         }
     };
-    let raw_preview = pick(&lines[1..timestamp_idx])
-        .or_else(|| lines.get(timestamp_idx + 1..).and_then(pick))
-        .unwrap_or("");
 
-    let (cleaned, inline_unread, inline_mention) = clean_preview(raw_preview);
+    let (cleaned, inline_unread, inline_mention) = clean_preview(&raw_preview);
     if unread.is_none() {
         unread = inline_unread;
     }
@@ -518,6 +526,22 @@ mod tests {
             )
         );
         assert!(group.muted && group.mention);
+
+        let numeric = parse_session(
+            "文件传输助手\n1\n23:19\n",
+            3,
+            Some("session_item_文件传输助手"),
+        )
+        .unwrap();
+        assert_eq!((numeric.unread, numeric.body.as_str()), (None, "1"));
+
+        let multiline = parse_session(
+            "小林\n第一行消息\n第二行消息\n10:42",
+            2,
+            Some("session_item_wxid_xiaolin"),
+        )
+        .unwrap();
+        assert_eq!(multiline.body, "第一行消息 第二行消息");
 
         let cases = [
             (
