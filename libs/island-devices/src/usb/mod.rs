@@ -554,6 +554,19 @@ pub(crate) struct UsbSnapshot {
     standalone: Vec<Device>,
 }
 
+fn vgn_cable_target(inst: &str, device: &Device) -> Option<(u16, u16, &'static str)> {
+    if device.kind != Kind::Keyboard {
+        return None;
+    }
+    let (_, vid, pid) = parse_root_usb_instance(inst)?;
+    let (dongle, name) = match (vid, pid) {
+        // 5055 也可能是狼蛛接收器，必须核对厂商报告对应的型号。
+        (0x320F, 0x5055) => (0x5088, catalog::VGN_V98_PRO_V2),
+        _ => catalog::vgn_beiying_receiver(vid, pid)?,
+    };
+    (pid != dongle && device.name == name).then_some((vid, dongle, name))
+}
+
 impl UsbSnapshot {
     pub fn apply(&self, base: Arc<Vec<Device>>) -> Arc<Vec<Device>> {
         if self.by_instance.is_empty() && self.standalone.is_empty() {
@@ -584,33 +597,34 @@ impl UsbSnapshot {
             out.push(dev.clone());
         }
 
-        let mut v98_cables = Vec::new();
+        let mut cables = BTreeMap::<_, Vec<_>>::new();
         for (inst, devices) in &self.by_instance {
             if handled_usb.contains(inst) {
                 continue;
             }
-            // 5055 在接收器表里，但经厂商报告确认的 V98 有线口不在无线事件列表里。
             if let [device] = devices.as_slice()
-                && device.name == catalog::VGN_V98_PRO_V2
-                && inst.starts_with(r"USB\VID_320F&PID_5055\")
+                && let Some(target) = vgn_cable_target(inst, device)
             {
-                v98_cables.push(device);
+                cables.entry(target).or_default().push(device);
             } else if catalog::lookup_static_name_by_instance(inst).is_none() {
                 out.extend(devices.iter().cloned());
             }
         }
-        // 仅一对一时用直连读数覆盖接收器缓存，保留设备设置和提醒所用的无线 ID。
-        if let [cable] = v98_cables.as_slice() {
-            let mut receivers = out.iter_mut().filter(|d| {
-                d.name == catalog::VGN_V98_PRO_V2 && d.id.starts_with(r"usb:USB\VID_320F&PID_5088\")
-            });
-            if let (Some(receiver), None) = (receivers.next(), receivers.next()) {
+        // 每种接收器仅一对一时用直连读数覆盖缓存，保留设置和提醒所用的无线 ID。
+        for ((vid, pid, name), wired) in cables {
+            let prefix = format!(r"usb:USB\VID_{vid:04X}&PID_{pid:04X}\");
+            let mut receivers = out
+                .iter_mut()
+                .filter(|d| d.name == name && d.id.starts_with(&prefix));
+            if let ([cable], Some(receiver), None) =
+                (wired.as_slice(), receivers.next(), receivers.next())
+            {
                 receiver.battery = cable.battery;
                 receiver.charging = cable.charging;
-                v98_cables.clear();
+            } else {
+                out.extend(wired.into_iter().cloned());
             }
         }
-        out.extend(v98_cables.into_iter().cloned());
 
         let mut seen_ids: BTreeSet<String> = out.iter().map(|d| d.id.clone()).collect();
         for dev in &self.standalone {
@@ -721,6 +735,48 @@ mod tests {
         ]));
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].battery, Some(10));
+    }
+
+    #[test]
+    fn n75_cable_merge_is_independent_of_other_models_and_rejects_ambiguity() {
+        let n75 = r"USB\VID_391D&PID_2A01\DONGLE";
+        let v108 = r"USB\VID_391D&PID_2A02\DONGLE";
+        let keyboard = |inst: &str, name: &str, level| {
+            let mut d = Device::new(
+                format!("usb:{inst}"),
+                name.into(),
+                Kind::Keyboard,
+                true,
+                false,
+            );
+            d.battery = Some(level);
+            d
+        };
+        let base = Arc::new(vec![
+            keyboard(n75, "VGN N75 V2", 15),
+            keyboard(v108, "VGN V108", 20),
+        ]);
+        let mut snapshot = UsbSnapshot::default();
+        for (inst, name, level) in [
+            (r"USB\VID_391D&PID_2003\A", "VGN N75 V2", 78),
+            (r"USB\VID_391D&PID_2006\B", "VGN V108", 93),
+        ] {
+            snapshot
+                .by_instance
+                .insert(inst.into(), vec![keyboard(inst, name, level)]);
+        }
+        let rows = snapshot.apply(base.clone());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, base[0].id);
+        assert_eq!((rows[0].battery, rows[1].battery), (Some(78), Some(93)));
+
+        let other = r"USB\VID_391D&PID_2004\C";
+        snapshot
+            .by_instance
+            .insert(other.into(), vec![keyboard(other, "VGN N75 V2", 67)]);
+        let rows = snapshot.apply(base);
+        assert_eq!(rows.len(), 4);
+        assert_eq!((rows[0].battery, rows[1].battery), (Some(15), Some(93)));
     }
 
     #[test]

@@ -76,7 +76,11 @@ impl Kind {
             "手柄",
         ]) {
             Self::Gamepad
-        } else if has(&["keyboard", "键盘", "鍵盤", "vgn v98pro", "vgn v98 pro"]) {
+        } else if has(&["keyboard", "键盘", "鍵盤", "vgn v98pro", "vgn v98 pro"])
+            || words
+                .windows(2)
+                .any(|w| matches!(w, ["vgn", "n75" | "n75v2" | "v108" | "v87" | "v87v2"]))
+        {
             Self::Keyboard
         } else if has(&["mouse", "鼠标", "滑鼠"]) {
             Self::Mouse
@@ -566,6 +570,10 @@ mod tests {
             (Source::Paired, "Keychron K2 Keyboard", "", "keyboard"),
             (Source::Paired, "VGN V98pro BT1", "", "keyboard"),
             (Source::Paired, "VGN V98 Pro V2", "", "keyboard"),
+            (Source::Paired, "VGN N75 V2 BT1", "", "keyboard"),
+            (Source::Paired, "VGN V108 BT2", "", "keyboard"),
+            (Source::Paired, "VGN V87 V2 BT3", "", "keyboard"),
+            (Source::Paired, "VGN N750", "", "bluetooth"),
             (Source::Paired, "RK100-5.0", "", "keyboard"),
             (Source::Paired, "RK-100", "", "keyboard"),
             (Source::Paired, "RK 100 PRO", "", "keyboard"),

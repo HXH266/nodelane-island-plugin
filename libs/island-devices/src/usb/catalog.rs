@@ -34,6 +34,33 @@ pub(super) fn is_vgn_v98_pro_v2(pid: u16, product_lower: &str) -> bool {
     matches!(model, "vgn v98pro v2" | "vgn v98 pro v2")
 }
 
+// V HUB 北影方案：同型号直连与接收器共用显示名，只有接收器进入热插拔目录。
+pub(super) fn vgn_beiying_receiver(vid: u16, pid: u16) -> Option<(u16, &'static str)> {
+    let dongle = match (vid, pid) {
+        (0x391D, 0x2003 | 0x2004 | 0x2A01) => 0x2A01,
+        (0x391D, 0x2005 | 0x2006 | 0x2A02) => 0x2A02,
+        (0x258A, 0x026A | 0x027B) => 0x027B,
+        (0x258A, 0x024E | 0x024F) => 0x024F,
+        (0x258A, 0x027E | 0x027F) => 0x027F,
+        _ => return None,
+    };
+    Some((dongle, lookup_static_name(vid, dongle)?))
+}
+
+pub(super) fn vgn_beiying_product(name: &str, product_lower: &str, wired: bool) -> bool {
+    // 固件会把 V98 Pro 连写成 V98Pro；直连口不能带接收器后缀。
+    let model = if wired {
+        product_lower
+    } else {
+        product_lower
+            .strip_suffix(" 2.4g dongle")
+            .unwrap_or(product_lower)
+    };
+    model
+        .replace(' ', "")
+        .eq_ignore_ascii_case(&name.replace(' ', ""))
+}
+
 pub(crate) fn lookup_static_name(vid: u16, pid: u16) -> Option<&'static str> {
     CATALOG
         .binary_search_by_key(&(vid, pid), |&(v, p, _)| (v, p))
@@ -177,6 +204,13 @@ pub(crate) fn identify_receiver(
                 // 有线口只采电量，不触发无线接收器的连接提醒。
                 return (pid == 0x5088).then(|| (VGN_V98_PRO_V2.to_owned(), Kind::Keyboard));
             }
+            _ if vgn_beiying_receiver(vid, pid).is_some() => {
+                let product = lower_prod();
+                if !product.is_empty() && !vgn_beiying_product(listed, &product, false) {
+                    return None;
+                }
+                listed
+            }
             (0x0C45, 0xFEF9) if lower_prod() == "x87 v2" => "前行者 X87 V2 2.4G 接收器",
             (0x0C45, 0xFEFA) if lower_prod() == "eweadn x87" => "前行者 X87 V2 (1K) 2.4G 接收器",
             (0x04F3, 0x026F) => match lower_prod().as_str() {
@@ -292,6 +326,48 @@ mod tests {
         assert!(identify(0x5055, "SC900PRO").unwrap().0.contains("狼蛛"));
         for product in ["VGN S99", "VGN V98 PRO", "VGN V98 Pro V3", "ATK V75X"] {
             assert_eq!(identify(0x5088, product).unwrap().0, "2.4G 键盘接收器");
+        }
+    }
+
+    #[test]
+    fn beiying_keyboards_only_announce_the_wireless_endpoint() {
+        for (vid, pid, cables, name) in [
+            (0x391D, 0x2A01, &[0x2003, 0x2004][..], "VGN N75 V2"),
+            (0x391D, 0x2A02, &[0x2005, 0x2006], "VGN V108"),
+            (0x258A, 0x027B, &[0x026A], "VGN V87 V2"),
+            (0x258A, 0x024F, &[0x024E], "VGN V98 Pro V3"),
+            (0x258A, 0x027F, &[0x027E], "VGN V98 Pro V3"),
+        ] {
+            let identify = |p| {
+                identify_receiver(
+                    vid,
+                    p,
+                    || Some(format!("{name} 2.4G Dongle")),
+                    || false,
+                    || Some(Kind::Mouse),
+                )
+            };
+            assert_eq!(identify(pid), Some((name.into(), Kind::Keyboard)));
+            assert_eq!(vgn_beiying_receiver(vid, pid), Some((pid, name)));
+            for &cable in cables {
+                assert_eq!(identify(cable), None);
+                assert_eq!(vgn_beiying_receiver(vid, cable), Some((pid, name)));
+            }
+        }
+        assert!(vgn_beiying_product("VGN V98 Pro V3", "vgn v98pro v3", true));
+        assert!(!vgn_beiying_product(
+            "VGN N75 V2",
+            "vgn n75 v2 2.4g dongle",
+            true
+        ));
+        assert!(!vgn_beiying_product(
+            "VGN N75 V2",
+            "vgn n75 pro 2.4g dongle",
+            false
+        ));
+        // V87 Pro V2、V98 Pro V4 和 N75 Pro 使用不同协议。
+        for (vid, pid) in [(0x391D, 0x2A06), (0x391D, 0x2A03), (0x320F, 0x5088)] {
+            assert_eq!(vgn_beiying_receiver(vid, pid), None);
         }
     }
 

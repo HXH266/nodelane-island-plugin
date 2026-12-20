@@ -30,6 +30,11 @@ Third-party open-source notices for Display & Devices (devices / island.devices)
    - Super Nova Windows HID descriptor: https://github.com/wushuai0802/myfinder-device-battery/issues/1909
    - VGN V98 Pro V2 USB and receiver captures by a492877018: https://github.com/Ferris-echo/FerrisPulse/issues/70
    - VGN V98 Pro V2 Bluetooth device names: https://vgnlab.com/blogs/guides/user-manual-for-vgn-v98pro-v2-keyboard
+   - VGN N75 V2, V108, V87 V2 and V98 Pro V3 keyboard identities and battery queries: https://hub.vgnlab.com/
+   - N75 V2 Bluetooth names: https://vgnlab.com/blogs/guides/user-manual-for-vgn-n75-v2-wireless-mechanical-keyboard
+   - N75 V2 Windows HID descriptors: https://github.com/wushuai0802/myfinder-device-battery/issues/2176
+   - V108 receiver captures by SnivyJ: https://github.com/Ferris-echo/FerrisPulse/pull/71
+   - V98 Pro V3 receiver and USB captures: https://github.com/wushuai0802/myfinder-device-battery/issues/190 and https://github.com/MoFeng2223/BrimDeck/pull/327
    - RK100 Bluetooth battery and shared 2.4G receiver: https://github.com/krisgfx9/Wireless-Device-Battery-Monitor/issues/4768
    - RK100 RGB Wireless USB identity: https://github.com/rnayabed/rangoli/blob/master/supported-keyboards.md
    - EWEADN X98 model and battery protocol data: https://new-hub.eweadn.cn/ and https://hub.eweadn.cn/by/kb/x98/8k/light/

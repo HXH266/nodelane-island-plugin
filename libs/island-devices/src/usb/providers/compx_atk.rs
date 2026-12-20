@@ -4,8 +4,8 @@
 //! - CompX 17-byte report `0x08` (`0xFF02:0x0002` / `0xFF04:0x0002` interrupt & `0xFF04:0x0001` feature),
 //!   including ATK 8K Nano-L (`373B:11FE`), ATK 8K Nano-M (`373B:12E9`), VGN F1 MOBA (`3554:F503`),
 //!   IPI Qi Pro (`3554:FB4F`), IO Aurora (`3554:FB08`/`FB09`), and Pulsar XS-1 `ReadCIDMID` (`0x10`)
-//! - CompX 20-byte report `0x13` keyboards (`3554:FA09`/`FA0A`, `258A:01BB`, X98 `258A:0233`, VGN V98 Pro V3 `258A:024F`)
-//!   with active-typing guard (`any_keyboard_key_pressed()`)
+//! - CompX 20-byte report `0x13` keyboards (`3554:FA09`/`FA0A`, `258A:01BB`, X98 `258A:0233`)
+//! - VGN Beiying N75 V2 / V108 / V87 V2 / V98 Pro V3: `0x13` receiver, `0x09` wired feature
 //! - ATK BitMouse 64-byte report `0x08` (`0xFF05:0x0001`) for `373B:1216` and all 69 ATK Hub BitMouse PIDs
 //! - ATK X1 NearLink 64-byte report `0x05`/`0x04` (`373B:108C` on `0xFFB3:0x0001`, `373B:108B` on `0xFFB2:0x0001`)
 //! - ATK N9 V2 Ultra headset report `0x55` (`373B:12D6` on `0xFF90:0x0001`, including constant-only output descriptor)
@@ -27,7 +27,10 @@ use crate::{
     usb::{
         UsbReading, UsbReceiver,
         activity::ActivityTracker,
-        catalog::{VGN_V98_PRO_V2, is_vgn_v98_pro_v2, x98_receiver_name},
+        catalog::{
+            VGN_V98_PRO_V2, is_vgn_v98_pro_v2, vgn_beiying_product, vgn_beiying_receiver,
+            x98_receiver_name,
+        },
         io::{
             Collection, HidHandle, any_keyboard_key_pressed, compx_checksum, strip_zero_report_id,
             sum_u8,
@@ -537,6 +540,9 @@ pub(crate) fn query(
         return None;
     }
     let (vid, pid) = (receiver.vid, receiver.pid);
+    if let Some((dongle, name)) = vgn_beiying_receiver(vid, pid) {
+        return query_vgn_beiying(receiver, batch, name, pid != dongle);
+    }
 
     match (vid, pid) {
         // Dedicated descriptor-verified ATK / VGN / VXE / CompX receivers
@@ -573,7 +579,7 @@ pub(crate) fn query(
         (EVISION_VID, 0x5088 | 0x5055) => {
             return query_shared_320f_keyboard(receiver, activity, batch);
         }
-        (COMPX_VID, 0xFA09 | 0xFA0A) | (SINOWEALTH_VID, 0x01BB | 0x0233 | 0x024F) => {
+        (COMPX_VID, 0xFA09 | 0xFA0A) | (SINOWEALTH_VID, 0x01BB | 0x0233) => {
             return query_compx_keyboard_13(receiver, batch);
         }
         (SINOWEALTH_VID, 0x02D7) | (0x372E, 0x106C) => {
@@ -1300,16 +1306,18 @@ fn query_compx_kb_command<T>(
     handle.write_read_until(batch, &req, timeout, parse)
 }
 
+fn is_compx_keyboard_13(c: &Collection) -> bool {
+    (c.usage_page, c.usage) == (0xFF02, 0x0002)
+        && c.input_len == COMPX_KB_LEN
+        && c.output_len == COMPX_KB_LEN
+        && c.supports_pair(COMPX_KB_REPORT_ID, COMPX_KB_REPORT_ID)
+}
+
 fn query_compx_keyboard_13(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
     if any_keyboard_key_pressed() {
         return None;
     }
-    let col = unique_collection(&receiver.collections, |c| {
-        (c.usage_page, c.usage) == (0xFF02, 0x0002)
-            && c.input_len == COMPX_KB_LEN
-            && c.output_len == COMPX_KB_LEN
-            && c.supports_pair(COMPX_KB_REPORT_ID, COMPX_KB_REPORT_ID)
-    })?;
+    let col = unique_collection(&receiver.collections, is_compx_keyboard_13)?;
     let x98 = if (receiver.vid, receiver.pid) == (SINOWEALTH_VID, 0x0233) {
         if col.interface != Some(1) || (col.vid, col.pid) != (receiver.vid, receiver.pid) {
             return None;
@@ -1319,8 +1327,7 @@ fn query_compx_keyboard_13(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<
         None
     };
     let mut handle = col.open_read_write()?;
-    // 北影 1K 固件直接查询 4A；仅 V98 Pro V3 的充电标志已核实。
-    let mut charging_verified = receiver.vid == COMPX_VID || receiver.pid == 0x024F;
+    let mut charging_verified = receiver.vid == COMPX_VID;
     if receiver.vid == COMPX_VID {
         match query_compx_kb_command(
             &mut handle,
@@ -1360,6 +1367,92 @@ fn query_compx_keyboard_13(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<
         UsbReading::single(level, charging.filter(|_| charging_verified)).with_kind(Kind::Keyboard);
     reading.name = x98.map(str::to_owned);
     Some(vec![reading])
+}
+
+const VGN_WIRED_LEN: usize = 520;
+const VGN_WIRED_BATTERY: [u8; 8] = [0x09, 0x87, 0, 0, 1, 0, 2, 0];
+
+fn parse_vgn_wired_battery(report: &[u8]) -> Option<(u8, Option<bool>)> {
+    // 空回显和休眠时的零值不是低电量；状态只允许充电位和低两位。
+    if report.len() != VGN_WIRED_LEN
+        || !report.starts_with(&VGN_WIRED_BATTERY)
+        || !(1..=100).contains(&report[8])
+        || report[9] & 0xEC != 0
+    {
+        return None;
+    }
+    Some((report[8], Some(report[9] & 0x10 != 0)))
+}
+
+fn parse_vgn_dongle_battery(report: &[u8], pid: u16) -> Option<(u8, Option<bool>)> {
+    let frame = valid_compx_kb_frame(report, COMPX_KB_CMD_BATTERY)?;
+    if frame[1..5] != [COMPX_KB_CMD_BATTERY, 1, 0, 2] || !(1..=100).contains(&frame[5]) {
+        return None;
+    }
+    // 只有 V98 Pro V3 (024F) 和 V108 有同电量插拔充电线的对照抓包。
+    let charging = match (pid, frame[6]) {
+        (0x024F | 0x2A02, 0 | 1) => Some(false),
+        (0x024F | 0x2A02, 0x10) => Some(true),
+        _ => None,
+    };
+    Some((frame[5], charging))
+}
+
+fn query_vgn_beiying(
+    receiver: &UsbReceiver,
+    batch: &Batch,
+    name: &str,
+    wired: bool,
+) -> Option<Vec<UsbReading>> {
+    let col = unique_collection(&receiver.collections, |c| {
+        if (c.vid, c.pid) != (receiver.vid, receiver.pid) || c.interface != Some(1) {
+            return false;
+        }
+        if wired {
+            // Windows 下 N75 V2 的 Feature 09 在 FF02:0002；不能误用同接口的 6/1032 字节报告。
+            matches!((c.usage_page, c.usage), (0xFF02, 1 | 2) | (0xFF00, 1))
+                && c.feature_len == VGN_WIRED_LEN
+                && c.supports_feature(VGN_WIRED_BATTERY[0])
+        } else {
+            is_compx_keyboard_13(c)
+        }
+    })?;
+    let product = if col.product.is_empty() {
+        receiver.product_lower()
+    } else {
+        col.product_lower()
+    };
+    if !vgn_beiying_product(name, &product, wired) {
+        return None;
+    }
+    let mut handle = col.open_read_write()?;
+    if any_keyboard_key_pressed() {
+        return None;
+    }
+    let (level, charging) = if wired {
+        let timeout = Duration::from_millis(300);
+        if !handle.set_feature(batch, &VGN_WIRED_BATTERY, timeout)
+            || !batch.sleep(Duration::from_millis(30))
+        {
+            return None;
+        }
+        parse_vgn_wired_battery(&handle.get_feature(batch, VGN_WIRED_BATTERY[0], timeout)?)?
+    } else {
+        // V HUB 直接查 4A，不能先发共用 CompX 接收器的在线或型号查询。
+        query_compx_kb_command(
+            &mut handle,
+            batch,
+            COMPX_KB_CMD_BATTERY,
+            Duration::from_millis(800),
+            |report| parse_vgn_dongle_battery(report, receiver.pid),
+        )?
+    };
+    Some(vec![UsbReading::named(
+        name,
+        Kind::Keyboard,
+        level,
+        charging,
+    )])
 }
 
 // =============================================================================
@@ -2635,6 +2728,44 @@ mod tests {
         zero_lvl[5] = 0;
         zero_lvl[19] = sum_u8(&zero_lvl[..19]);
         assert_eq!(parse_compx_kb_battery(&zero_lvl), None);
+    }
+
+    #[test]
+    fn vgn_beiying_checks_battery_replies_and_limits_charging_to_known_firmware() {
+        // V108 插拔线对照（FerrisPulse #71），相同字节在未验证的接收器上只取电量。
+        let mut radio = hex_padded("13 4A 01 00 02 5A 00", 20);
+        radio[19] = 0xBA;
+        assert_eq!(
+            parse_vgn_dongle_battery(&radio, 0x2A02),
+            Some((90, Some(false)))
+        );
+        radio[6] = 0x10;
+        assert_eq!(parse_vgn_dongle_battery(&radio, 0x2A01), None);
+        radio[19] = 0xCA;
+        assert_eq!(
+            parse_vgn_dongle_battery(&radio, 0x2A02),
+            Some((90, Some(true)))
+        );
+        for pid in [0x2A01, 0x027B, 0x027F] {
+            assert_eq!(parse_vgn_dongle_battery(&radio, pid), Some((90, None)));
+        }
+        assert_eq!(
+            parse_vgn_dongle_battery(&compx_kb_request(0x4A), 0x2A01),
+            None
+        );
+        radio[5] = 101;
+        radio[19] = sum_u8(&radio[..19]);
+        assert_eq!(parse_vgn_dongle_battery(&radio, 0x2A01), None);
+
+        // V98 Pro V3 直连实测帧（BrimDeck #327），拒绝短包、回显和保留位。
+        let mut wired = hex_padded("09 87 00 00 01 00 02 00 64 11", 520);
+        assert_eq!(parse_vgn_wired_battery(&wired), Some((100, Some(true))));
+        assert_eq!(parse_vgn_wired_battery(&wired[..10]), None);
+        wired[9] = 0x80;
+        assert_eq!(parse_vgn_wired_battery(&wired), None);
+        wired[9] = 0;
+        wired[8] = 0;
+        assert_eq!(parse_vgn_wired_battery(&wired), None);
     }
 
     #[test]
