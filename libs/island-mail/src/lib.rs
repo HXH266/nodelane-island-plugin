@@ -8,6 +8,7 @@ mod message;
 mod smtp;
 mod state;
 mod tls;
+mod watch;
 
 use inbox::{Account, Inbox, Request};
 use lua::{BusyGuard, Lua, Post};
@@ -21,6 +22,7 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
+use watch::Watcher;
 
 type Reply = Result<Arc<Inbox>, &'static str>;
 struct Worker {
@@ -96,6 +98,9 @@ impl Worker {
 
 type Slot = Option<Worker>;
 const TYPE: &CStr = c"island.mail.session";
+type WatchSlot = Option<Watcher>;
+const TYPE_WATCH: &CStr = c"island.mail.watcher";
+const _: () = assert!(align_of::<WatchSlot>() <= 8);
 
 struct SendWorker {
     stop: Arc<AtomicBool>,
@@ -153,6 +158,8 @@ unsafe extern "C-unwind" {
     fn lua_pushboolean(l: Lua, value: c_int);
     fn lua_rawseti(l: Lua, index: c_int, n: c_int);
     fn lua_tonumber(l: Lua, index: c_int) -> f64;
+    fn lua_pushcclosure(l: Lua, f: extern "C-unwind" fn(Lua) -> c_int, upvalues: c_int);
+    fn lua_setfield(l: Lua, index: c_int, key: *const c_char);
 }
 
 fn positive_u32(lua: Lua, index: c_int) -> lua::Argument<u32> {
@@ -242,6 +249,60 @@ extern "C-unwind" fn open(lua: Lua) -> c_int {
 }
 extern "C-unwind" fn test(lua: Lua) -> c_int {
     start(lua, Request::Test)
+}
+
+extern "C-unwind" fn watch(lua: Lua) -> c_int {
+    let Some((account, timeout)) = options(lua) else {
+        return lua.failure("invalid");
+    };
+    let Some((api, plugin)) = lua.host() else {
+        return lua.failure("unavailable");
+    };
+    let Some(post) = api.post else {
+        return lua.failure("unavailable");
+    };
+    // SAFETY: 先给本 VM 的完整 userdata 安装终结器，再启动线程。创建失败保留空槽。
+    let slot = unsafe {
+        let slot = lua_newuserdata(lua, size_of::<WatchSlot>()).cast::<WatchSlot>();
+        slot.write(None);
+        luaL_newmetatable(lua, TYPE_WATCH.as_ptr());
+        lua_setmetatable(lua, -2);
+        slot
+    };
+    match Watcher::start(account, timeout, post, plugin) {
+        Ok(watcher) => {
+            // SAFETY: 槽仍在本帧栈顶，尚未对外暴露。
+            unsafe { slot.write(Some(watcher)) };
+            1
+        }
+        Err(_) => lua.failure("unavailable"),
+    }
+}
+
+fn watch_slot(lua: Lua) -> *mut WatchSlot {
+    // SAFETY: 按元表校验当前 VM 的首参，调用者仅在该帧内借用。
+    unsafe { luaL_checkudata(lua, 1, TYPE_WATCH.as_ptr()).cast() }
+}
+
+extern "C-unwind" fn watch_poll(lua: Lua) -> c_int {
+    // SAFETY: 只从当前帧借用槽，返回结果前结束借用。
+    if let Some(watcher) = unsafe { &*watch_slot(lua) }
+        && watcher.poll()
+    {
+        // SAFETY: 返回一个布尔值占用当前帧栈顶。
+        unsafe { lua_pushboolean(lua, 1) };
+        return 1;
+    }
+    0
+}
+
+extern "C-unwind" fn watch_close(lua: Lua) -> c_int {
+    // SAFETY: 先取走再等待；显式关闭和 __gc 可以重复调用。
+    if let Some(watcher) = unsafe { (*watch_slot(lua)).take() } {
+        let _busy = BusyGuard::enter(lua);
+        watcher.close();
+    }
+    0
 }
 
 extern "C-unwind" fn send(lua: Lua) -> c_int {
@@ -457,9 +518,24 @@ extern "C-unwind" fn luaopen_island_mail(lua: Lua) -> c_int {
         lua_pushboolean(lua, 0);
         lua.set(c"__metatable");
     }
+    // SAFETY: 收信监视线程提供 poll/close 方法，独立元表负责取消与回收。
+    unsafe {
+        luaL_newmetatable(lua, TYPE_WATCH.as_ptr());
+        lua.table(2);
+        lua_pushcclosure(lua, watch_poll, 0);
+        lua_setfield(lua, -2, c"poll".as_ptr());
+        lua_pushcclosure(lua, watch_close, 0);
+        lua_setfield(lua, -2, c"close".as_ptr());
+        lua_setfield(lua, -2, c"__index".as_ptr());
+        lua_pushcclosure(lua, watch_close, 0);
+        lua_setfield(lua, -2, c"__gc".as_ptr());
+        lua_pushboolean(lua, 0);
+        lua_setfield(lua, -2, c"__metatable".as_ptr());
+    }
     lua.module(&[
         (c"open", open),
         (c"test", test),
+        (c"watch", watch),
         (c"send", send),
         (c"read_state", state::read_state),
     ])

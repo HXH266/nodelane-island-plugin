@@ -181,7 +181,7 @@ fn blank_install_previews_and_custom_account_store_only_a_slot() {
     let f = Fixture::new();
     let dir = f.dir.join("plugins/mail");
     fs::create_dir(&dir).unwrap();
-    let bytes = fs::read("../../packages/mail-0.1.16.island").unwrap();
+    let bytes = fs::read("../../packages/mail-0.1.17.island").unwrap();
     let verified = package::verify_package(&bytes).unwrap();
     package::extract(&bytes, &verified, &dir).unwrap();
     let source = fs::read_to_string(dir.join("init.lua")).unwrap();
@@ -469,10 +469,10 @@ fn copy_and_recover_without_replaying_old_codes() {
         );
         update
     };
-    let initial = inbox_view(activity(&silent("10 7")), Some(logo_hash("qq")), false);
+    let initial = inbox_view(activity(&silent("10 7")), Some(logo_hash("qq")), true);
     assert!(has_code(&initial));
     assert!(
-        !initial
+        initial
             .primitives
             .iter()
             .any(|p| matches!(p.paint, Paint::Progress(_)))
@@ -517,7 +517,7 @@ fn copy_and_recover_without_replaying_old_codes() {
     let restored = refresh("11 7");
     let restored = activity(&restored);
     assert!(!restored.active && !has(&expanded(&restored.views), "超时"));
-    assert!(!activity(&refresh("99 8")).active);
+    assert!(activity(&refresh("99 8")).active);
     refresh("auth");
     step(&host, "tick");
     step(&host, "idle");
@@ -554,8 +554,10 @@ fn code_only_silences_ordinary_mail_and_keeps_reads_local_across_restarts() {
         view
     };
 
-    // 初次导入只建立本机起点。打开开关时也要撤回已弹出的普通邮件。
-    let initial = silent(&step(&host, "m10,9 7"));
+    // 首次同步已有未读会出现在收件箱，但不弹提醒；打开只显示验证码后隐藏普通邮件。
+    let initial_batch = step(&host, "m10,9 7");
+    assert!(!initial_batch.iter().any(|cmd| matches!(cmd, HostCommand::Alert(_))));
+    let initial = inbox_view(activity(&initial_batch), Some(logo_hash("qq")), true);
     assert!(has_code(&initial) && has(&initial, "普通邮件"));
     step(&host, "tick");
     let ordinary = step(&host, "m11,m10,9 7");
@@ -618,8 +620,8 @@ accounts = [{ id = "a", provider = "qq", email = "test@qq.com", password = "slot
         return;
     }
     let mut host = f.start();
-    let initial = inbox_view(activity(&step(&host, "10 7")), Some(logo_hash("qq")), false);
-    assert!(!has_code(&initial));
+    let initial = inbox_view(activity(&step(&host, "10 7")), Some(logo_hash("qq")), true);
+    assert!(has_code(&initial));
     step(&host, "tick");
     let fresh = step(&host, "11 7");
     let list = inbox_view(activity(&fresh), Some(logo_hash("qq")), true);
@@ -722,7 +724,7 @@ accounts = [
         }
     ));
     let batch = step(&host, "ready");
-    let mut list = inbox_view(activity(&batch), None, false);
+    let mut list = inbox_view(activity(&batch), None, true);
     assert!(!has(&list, "封未读"));
     let toolbar = ["next", "compose", "refresh", "settings"].map(|key| circle_rect(&list, key));
     assert_eq!(
@@ -747,7 +749,7 @@ accounts = [
         None,
     ] {
         click(&host, &list, "next");
-        list = inbox_view(activity(&step(&host, "next")), logo, false);
+        list = inbox_view(activity(&step(&host, "next")), logo, true);
     }
     assert!(has(&list, "收件箱"));
     click(&host, &list, "open:1:1:1");
@@ -769,6 +771,7 @@ accounts = [{{ id="a", provider="custom", email="test@example.org", host="127.0.
         r#"
         island.secrets.get = function() return "test-only" end
         local m = require "island.mail"
+        m.watch = function() return { poll = function() end, close = function() end } end
         assert(select(2, m.open({host="https://example.org", user="test", password="test"})) == "invalid")
         assert(select(2, m.open({host="127.0.0.1", user="test", password="bad\r\ncommand"})) == "invalid")
         local open = m.open

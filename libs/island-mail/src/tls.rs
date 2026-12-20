@@ -62,6 +62,15 @@ impl<'a> Budget<'a> {
         self.remaining.set(2 * 1024 * 1024);
     }
 
+    // IMAP IDLE 会临时设置较长的读超时；结束后恢复调用方每轮的总时限。
+    pub fn set_wait_timeout(&self, timeout: Option<Duration>) {
+        let deadline = timeout
+            .map(|value| Instant::now() + value)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(24 * 60 * 60));
+        self.deadline.set(deadline);
+        self.remaining.set(16 * 1024 * 1024);
+    }
+
     pub fn expired(&self) -> bool {
         Instant::now() >= self.deadline.get()
     }
@@ -161,6 +170,10 @@ impl<'a> Socket<'a> {
             .domain(host)
             .connect(cred, self)
             .map_err(|_| "tls")
+    }
+
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.budget.set_wait_timeout(timeout);
     }
 
     fn tcp(host: &str, port: u16, budget: &'a Budget<'a>) -> io::Result<Self> {
@@ -265,6 +278,38 @@ impl Write for Socket<'_> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 可供 imap 扩展临时调整读超时的 TLS 流，用于收信监听的 IDLE。
+pub struct Stream<'a>(TlsStream<Socket<'a>>);
+
+impl<'a> Stream<'a> {
+    pub fn connect(host: &str, port: u16, budget: &'a Budget<'a>) -> Result<Self, &'static str> {
+        Socket::connect(host, port, budget).map(Self)
+    }
+}
+
+impl Read for Stream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for Stream<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl imap::extensions::idle::SetReadTimeout for Stream<'_> {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> imap::Result<()> {
+        self.0.get_mut().set_read_timeout(timeout);
         Ok(())
     }
 }

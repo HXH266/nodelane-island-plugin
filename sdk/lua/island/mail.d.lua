@@ -75,12 +75,28 @@ function session:mark_read(validity, uid) end
 ---取消并回收线程，允许重复关闭。卸载时须调用。
 function session:close() end
 
+---@class IslandMailWatcher
+local watcher = {}
+
+---收到 island.mail.ready 后取是否有新信或连接恢复。无变化时返回 nil。
+---@return boolean? changed
+function watcher:poll() end
+
+---取消并回收监听线程，允许重复关闭。卸载时须调用。
+function watcher:close() end
+
 local mail = {}
 
 ---按 Windows 系统代理规则连接，异步登录并只读同步收件箱，成功后可重复刷新。
 ---@param options IslandMailOptions
 ---@return IslandMailSession? session, "invalid"|"unavailable"|nil err
 function mail.open(options) end
+
+---启动只读 INBOX 的 IMAP IDLE 监听连接。服务器支持推送时新信件到达会触发 island.mail.ready；
+---不支持 IDLE 时线程自动退出，不返回错误。每 60 秒无推送时也唤醒一次以触发 UID 搜索兜底。
+---@param options IslandMailOptions
+---@return IslandMailWatcher? watcher, "invalid"|"unavailable"|nil err
+function mail.watch(options) end
 
 ---按与收信相同的系统代理规则测试登录和打开收件箱；成功时 poll 返回含 validity 的空列表。
 ---@param options IslandMailOptions
@@ -95,7 +111,7 @@ function mail.send(options, message) end
 
 ---读写本机已读记录。省略 data 时读取，首次读取返回空串。不会修改 IMAP 标志。
 ---@param key string # 账号标识、服务器、端口和登录名组成的稳定键，不含授权码。
----@param data? string # 冒号分隔的 UIDVALIDITY、首次收信起点、普通邮件静默水位和至多 12 个已读 UID。
+---@param data? string # 冒号分隔的 UIDVALIDITY、首次接入起点、静默模式下的普通邮件水位和至多 12 个本机已读 UID。
 ---@return string? data, "invalid"|"unavailable"|nil err
 function mail.read_state(key, data) end
 
