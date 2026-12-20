@@ -282,7 +282,8 @@ impl Supplement for Log {
         {
             Some(if readback { 60 } else { 300 })
         } else {
-            self.change.is_none().then_some(3000)
+            // 目录通知可能被常驻写入句柄合并或延迟，恢复时不能只等句柄唤醒。
+            Some(3000)
         }
     }
 
