@@ -1,6 +1,6 @@
 # NodeLane Island 插件
 
-**[开发指南](docs/index.md)** · [运行第一个插件](docs/guide/index.md) · [示例](docs/examples/index.md) · [随包模块](docs/modules/index.md)
+**[开发指南](docs/index.md)** · [运行第一个插件](docs/guide/index.md) · [打包与提审](docs/guide/publish.md) · [示例](docs/examples/index.md) · [随包模块](docs/modules/index.md)
 
 Windows 11 x64，使用宿主内置的 LuaJIT。新插件可从 [my-status.lua](sdk/examples/my-status.lua) 开始。
 

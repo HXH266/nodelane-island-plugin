@@ -1,41 +1,76 @@
 # 打包、导入与发布
 
-先[准备工具并复制示例](index.md)，确认 `target/dev/my-status.lua` 已存在。以下命令在 `island-plugins` 仓库根目录运行，本地打包和验签不需要登录。
+**官方源只读，用 `submit` 提审。** 在 `island-plugins` 根目录用同一 PowerShell 会话执行，失败即停。试用示例见[本地导入](#本地导入)。
 
-## 打包
+## 1. 确认目标
 
-发布 ID 共 1–64 个字符，只用小写字母和数字，词间可加单个连字符，避开 `host` 和 Windows 保留名。`@version` 用三段规范十进制非负整数，`@min_host` 可指定最低宿主版本。
+替换 ID、版本和 [CLI 路径](https://island-dev.nodelane.net/apps/island-cli)（`--help` 须含 `submit`）。首次使用：7 天内通过邀请设密，在[账户与令牌](https://island-dev.nodelane.net/account)创建 **Publish and read** 令牌。
 
 ```powershell
-$package = '.\target\my-status-0.1.0.island'
-& $cli pack .\target\dev\my-status.lua --output $package
-if ($LASTEXITCODE) { throw '打包失败' }
-& $cli verify $package
-if ($LASTEXITCODE) { throw '校验失败' }
+$ErrorActionPreference = 'Stop'
+$cli = "$HOME\Downloads\island-cli.exe"
+$id = 'notes'
+$version = '0.2.3'
+$store = ".\plugins\$id\store"
+$pkg = ".\packages\$id-$version.island"
+# 首次执行 & $cli login，按提示输入令牌
+& $cli status | Select-String -SimpleMatch " $id "
+if ($LASTEXITCODE) { throw '查询失败' }
 ```
 
-`verify` 成功输出 `my-status-0.1.0.island`，不会执行插件。`pack` 不覆盖已有文件。更新时提高 `@version`，换用新文件名。
+- **停止**：该 ID 有待审核或待确认上架版本，或目标版本已上架。
+- **首发**：选未占用的 ID（1–64 字符，`^[a-z0-9]+(-[a-z0-9]+)*$`，排除 `host`、`island-cli`、Windows 保留名）。正式发行时设 `build.json` 的 `release` 为 `true`。
+- **更新**：沿用原账号、ID 和最新上架版签名。更新、退回重提都须升版。
+- **核对**：`plugins/<id>/init.lua` 的 `@id`、`@version` 对应 `$id`、`$version`（三段非负整数）。
 
-带资源或 [DLL](../modules/index.md) 时，把入口移到 `target/dev/my-status/init.lua`，改用 `pack .\target\dev\my-status`。输出文件放在打包目录之外。
+## 2. 打包前托管截图
 
-首次签名自动生成 Ed25519 身份，存入 Windows 凭据管理器。使用 `--key FILE` 时提供 32 字节原始种子，私钥放在仓库和打包目录之外。
+插件目录需有 `assets/icon.png` 和宿主预览 `store/expanded.png`。同账号、同图、同图注的 `island-dev.nodelane.net/screenshots/` 清单可复用。否则（含旧官网直链）替换图注后上传，静态 PNG ≤ 8 MiB，上传即公开。
+
+```powershell
+& $cli screenshot "$store\expanded.png" "展开视图" --output "$store\screenshots.new.json"
+if ($LASTEXITCODE) { throw '截图托管失败' }
+Move-Item "$store\screenshots.new.json" "$store\screenshots.json" -Force
+```
+
+## 3. 打包与联测
+
+按插件 README 构建额外产物。只打目标 ID，脚本自动装配、签名、验签。私钥留在仓库外。
+
+```powershell
+.\scripts\pack.ps1 -Only $id -Cli $cli
+```
+
+核对输出 `target/packages/<id>-<版本>.island`，移至 `$pkg`，只移除该 ID 的旧包。每个发行 ID 保留一份。
+
+```powershell
+Push-Location .\qa\host
+try { cargo test --locked --test packages } finally { Pop-Location }
+if ($LASTEXITCODE) { throw '联测失败' }
+```
+
+## 4. 提交审核
+
+仅提交**联测通过的原包**（≤ 64 MiB），勿提交源码目录。也可在[网页](https://island-dev.nodelane.net/publish)上传，二选一。
+
+```powershell
+& $cli submit $pkg
+if ($LASTEXITCODE) { throw '提审未确认，先查 status' }
+& $cli status | Select-String -SimpleMatch " $id $version "
+```
+
+报告 **ID、版本、提交号、状态**。待审核：等另一人审核；已退回：修复后升版；待确认上架：失败由审核员重试，勿重提。仅 **已上架** 表示发布完成。
 
 ## 本地导入
 
-从托盘退出调试实例，执行 `& $island` 无参数启动。在「插件 → 已安装 → 导入插件包」选择 `$package`，核对后确认。新装立即启用，按[上手页](index.md)第 3 步验证更新。卸载后保留设置。
-
-开发凭据按入口绝对路径隔离，安装后按签名公钥指纹隔离。导入后可能需要重新填写凭据。
-
-## 发布到插件源
-
-将 `$source` 设为有发布权限的 NuShelf 根站或命名源的服务索引，例如 `https://packages.example.org/v3/index.json` 或 `https://packages.example.org/feeds/plugins/v3/index.json`。仅本机回环地址可用 HTTP。
-
-`login` 无回显输入 API 密钥；`publish` 原样上传已签名的包并回读校验。
+[准备示例](index.md)后无需登录。已有 `.island` 可直接导入。
 
 ```powershell
-& $cli login --source $source
-if ($LASTEXITCODE) { throw '登录失败' }
-& $cli publish $package --source $source
+& $cli pack .\target\dev\my-status.lua --output .\target\my-status.island
+if ($LASTEXITCODE) { throw '打包失败' }
+& $cli verify .\target\my-status.island
 ```
 
-[开发指南](../index.md) · [发行插件](../examples/plugins.md)
+退出调试实例，运行 `& $island`，在「插件 → 已安装 → 导入插件包」选择验签通过的文件。开发与安装凭据隔离。
+
+**仅自管源**：`& $cli login --source $source` 输入该源 API 密钥，再用 `& $cli publish $pkg --source $source`。`$source` 为 NuGet V3 服务索引。

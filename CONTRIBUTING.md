@@ -57,20 +57,11 @@ Pop-Location
 
 ## 批量打包
 
-在仓库根目录运行[打包脚本](scripts/pack.ps1)。默认按各插件 `build.json` 筛选发行插件，CLI 使用 Windows 凭据管理器中的签名身份。
+在仓库根目录运行 [`.\scripts\pack.ps1`](scripts/pack.ps1) 打包全部发行插件；`-Only notes,media` 只打指定 ID。`-Cli` 默认指向 `..\island\target\release\island-cli.exe`。默认使用 Windows 凭据管理器中的签名身份，`-Key` 可指定仓库外的 32 字节 Ed25519 原始种子文件。
 
-```powershell
-# 全部发行插件
-.\scripts\pack.ps1
-# 或只打包指定插件
-.\scripts\pack.ps1 -Only notes,media
-```
+## 提交官方源
 
-`-Only` 仅打包指定的插件 ID，多个 ID 用逗号分隔。`-Key` 可指定仓库外的 32 字节 Ed25519 原始种子文件。`-Cli` 默认使用相邻宿主的 `target\release\island-cli.exe`。
-
-发行内容变化时提高 `@version`。在 `plugins/<id>/assets/` 放入 `icon.png`，在 `plugins/<id>/store/` 放入实际运行宿主预览得到的 `expanded.png`。先把截图上传至 `https://island.nodelane.net/store/<id>/<version>/expanded.png`，更新同级 `screenshots.json` 的直链和替代文本，再打包。CLI 获取线上原图并签入摘要，`packages` 联测与本地原图核对。
-
-用 `target/packages/` 中的新签名包替换 [packages/](packages/) 的旧包，每个发行 ID 只留一份。可直接导入或交给宿主 `scripts/package.ps1 -Plugins`。包与发布契约见 `island` 仓库的 `docs/design/plugin-publishing.md`。
+按[发布步骤](docs/guide/publish.md)托管截图、打包、联测并提交 `packages/` 中的原包。随宿主分发用 `scripts/package.ps1 -Plugins`，详见 `island` 仓库的 `docs/design/plugin-publishing.md`。
 
 ## 文档
 

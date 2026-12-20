@@ -4,7 +4,7 @@
 
 ## 1. 准备工具
 
-**已有二进制**：将 `$island` 和 `$cli` 设为 `island.exe` 和 `island-cli.exe` 的路径，在宿主同目录保留同版 `island-preferences.exe`、`lua51.dll` 和运行库。
+**已有二进制**：将 `$island` 和 `$cli` 设为 `island.exe` 和 `island-cli.exe` 的路径，在宿主同目录保留同版 `island-preferences.exe`、`lua51.dll` 和运行库。CLI 单独分发，受邀开发者可从[开发者平台下载](https://island-dev.nodelane.net/apps/island-cli)。
 
 **从源码构建**：把 `island` 仓库放在 `island-plugins` 旁边。安装 Rustup（MSVC）、Visual Studio x64 C++ 工具和 Windows SDK，再运行：
 
@@ -26,7 +26,7 @@ New-Item -ItemType Directory -Force .\target\dev | Out-Null
 if (!(Test-Path .\target\dev\my-status.lua)) { Copy-Item .\sdk\examples\my-status.lua .\target\dev\ }
 ```
 
-**正式版**：接下来[打包并导入示例](publish.md)，跳过源码监听。
+**正式版**：接下来[打包并导入示例](publish.md#本地导入)，跳过源码监听。
 
 **Debug 或 `dev-tools` 构建**：从托盘退出正在运行的 NodeLane Island，再监听入口的**父目录**：
 
@@ -52,4 +52,4 @@ local text = island.ui.text("状态：" .. state.message, { key = "message" })
 
 没有变化？先查看诊断。同 ID 已安装的包优先于源码，用户设置优先于 Header 默认值。
 
-[开发指南](../index.md) · [选择 API](api.md) · [打包和导入](publish.md)
+[开发指南](../index.md) · [选择 API](api.md) · [打包和导入](publish.md#本地导入)
