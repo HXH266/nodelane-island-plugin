@@ -21,7 +21,7 @@ use island_core::{
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint},
     prefs::{PrefsNode, SettingValue},
     stage::{Gesture, Input, NavigationKey},
-    view::{Rect, Size, ViewKind},
+    view::{Color, Rect, Size, ViewKind},
 };
 use island_script::{PluginHost, UnloadResult};
 use prefs::page;
@@ -142,6 +142,9 @@ local expected = {
 island.on("step", function(mode)
     if mode == "idle" then
         assert(not next(jobs) and not next(polls) and not next(pending) and not timer and not tick and not wb_timer)
+    elseif mode == "recolor" then
+        -- 调色不重启查询，也不取消已排定的刷新。
+        assert(not jobs.codex and not next(pending) and timer and tick)
     elseif mode == "trae_token" then
         native.trae_token = function() return "trae-token" end
     elseif mode == "trae" then
@@ -403,7 +406,7 @@ fn activity_id() -> ActivityId {
 
 fn labels(view: &Layout) -> impl Iterator<Item = (Option<u8>, &str)> {
     view.primitives.iter().filter_map(|p| match &p.paint {
-        Paint::Text(t) => Some((p.page, t.text.content.as_ref())),
+        Paint::Text(t) if p.opacity > 0. => Some((p.page, t.text.content.as_ref())),
         _ => None,
     })
 }
@@ -421,6 +424,30 @@ fn rings(view: &Layout, page: Option<u8>) -> usize {
         .iter()
         .filter(|p| p.page == page && matches!(p.paint, Paint::Ring(_)))
         .count()
+}
+
+fn compact(s: &ActivitySnapshot, anchor: Option<&Layout>) -> Layout {
+    layout::compact(&s.views, 1280., CompactKind::Single, anchor, &Monospace)
+}
+
+#[track_caller]
+fn check_anchor(s: &ActivitySnapshot) {
+    let full = expanded(s);
+    assert!(!compact(s, Some(&full)).has_elements());
+    assert!(!layout::minimal(&s.views, Some(&full), &Monospace).has_elements());
+    // 只移除胶囊还不够：每个可见图元都要有同类型、同身份的固定落点。
+    for item in compact(s, None).primitives {
+        assert!(
+            full.primitives.iter().any(|p| {
+                p.page.is_none()
+                    && p.opacity > 0.
+                    && p.id == item.id
+                    && std::mem::discriminant(&p.paint) == std::mem::discriminant(&item.paint)
+            }),
+            "未迁移 {:?}",
+            item.id
+        );
+    }
 }
 
 // 预排布局包含隐藏页。只点击宿主当前能命中的图元，翻页和展开也走真实事件。
@@ -477,7 +504,7 @@ impl Island {
     }
 
     #[track_caller]
-    fn click(&mut self, host: &PluginHost, key: &str, action: &str) -> Box<ActivitySnapshot> {
+    fn tap(&mut self, key: &str) {
         let node = NodeId::Stable(Identity::Key(key.into()));
         let mut point = None;
         self.stage.draw_commands(|c| {
@@ -489,7 +516,34 @@ impl Island {
         self.stage
             .handle(Input::Down(point, Gesture::Left), self.now);
         self.stage.handle(Input::Up(point), self.now);
+    }
+
+    #[track_caller]
+    fn click(&mut self, host: &PluginHost, key: &str, action: &str) -> Box<ActivitySnapshot> {
+        self.tap(key);
         self.sync(host, action)
+    }
+
+    fn check_motion(&mut self) {
+        self.now += Duration::from_millis(70);
+        self.stage.advance(0.07, self.now);
+        let mut moving = vec![];
+        self.stage.draw_commands(|c| {
+            if c.migrating
+                && c.opacity > 0.
+                && let NodeId::Stable(Identity::Key(k)) = c.node
+            {
+                moving.push(k.0.as_ref());
+            }
+        });
+        for key in [
+            "compact:agy",
+            "compact:agy:logo",
+            "coin:deepseek",
+            "amount:deepseek",
+        ] {
+            assert!(moving.contains(&key), "{key} 未随展开体移动：{moving:?}");
+        }
     }
 
     fn wheel(&mut self, host: &PluginHost, delta: i32) {
@@ -538,6 +592,7 @@ fn subscriptions_wallets_remember_page_and_cancel() {
     step(&host, "idle");
     present(&host, Some(Presentation::Expanded));
     let first = step(&host, "ok").unwrap();
+    check_anchor(&first);
     let view = expanded(&first);
     for (page, expected) in [
         (0, &["Plus", "Max 5x", "91%", "30%", "100%", "35%"][..]),
@@ -564,8 +619,7 @@ fn subscriptions_wallets_remember_page_and_cancel() {
     assert!(!has(&view, "AI 额度") && !has(&view, "未提供"));
     assert!(!has(&view, "重置时间未知"));
     assert!(!on_page(&view, 1, "25%") && !on_page(&view, 1, "64%"));
-    let compact = layout::compact(&first.views, 1280., CompactKind::Single, None, &Monospace);
-    assert!(compact.primitives.iter().any(|p| {
+    assert!(compact(&first, None).primitives.iter().any(|p| {
         p.id == NodeId::Stable(Identity::Key("compact:agy".into()))
             && matches!(p.paint, Paint::Ring(r) if r.value == 0.93)
     }));
@@ -602,18 +656,23 @@ fn subscriptions_wallets_remember_page_and_cancel() {
     check_pages(&first, 0);
     assert_eq!(open_from[&"compact:agy".into()].0.as_ref(), "agy");
     assert_eq!(open_from[&"compact:claude".into()].0.as_ref(), "overview");
-    assert_eq!(open_from[&"amount".into()].0.as_ref(), "wallets");
+    assert_eq!(open_from[&"amount:deepseek".into()].0.as_ref(), "wallets");
     let mut island = Island::new(&host, first);
     island.sync(&host, "sync");
-    island.click(&host, "compact:agy", "sync");
+    island.tap("compact:agy");
+    island.check_motion();
+    island.sync(&host, "sync");
     island.check(2, &["agy"]);
     island.wheel(&host, -120);
     island.check(3, &[]);
     island.stage.handle(Input::OutsideDown, island.now);
+    island.check_motion();
     check_pages(&island.sync(&host, "sync"), 2);
     check_pages(&island.click(&host, "compact:agy", "sync"), 2);
     island.check(2, &["agy"]);
-    let v = expanded(&island.click(&host, "show:agy", "tokens"));
+    let detail = island.click(&host, "show:agy", "tokens");
+    let v = expanded(&detail);
+    assert!(!compact(&detail, Some(&v)).has_elements());
     for expected in [
         "Antigravity",
         "Gemini · 周限额",
@@ -675,6 +734,8 @@ fn subscriptions_wallets_remember_page_and_cancel() {
     ));
     change(&mut host, toml::toml! { agy = false });
     let only_plans = step(&host, "plans").unwrap();
+    check_anchor(&only_plans);
+    assert!(only_plans.views.expanded.center.is_none());
     assert!(!matches!(
         only_plans.views.expanded.bottom.as_ref().unwrap().kind,
         ViewKind::Pager { .. }
@@ -682,6 +743,61 @@ fn subscriptions_wallets_remember_page_and_cancel() {
     assert!(only_plans.views.compact_trailing.is_none());
     click(&host, &expanded(&only_plans), "刷新额度与余额");
     step(&host, "sync");
+    assert_eq!(host.unload("quota"), UnloadResult::Exited);
+}
+
+#[test]
+fn remaining_colors_update_in_place_at_both_thresholds() {
+    let (_guard, f) =
+        fixture("agy=false\nenvironment=false\nwallets=[{id='a',platform='kimi',enabled=false}]");
+    let mut host = f.start();
+    present(&host, Some(Presentation::Expanded));
+    let initial = view_after(&host, "plans");
+    assert!(initial.primitives.iter().any(|p| matches!(p.paint,
+        Paint::Ring(r) if r.value == 0.30 && r.color == Some(Color::SEMANTIC_WARNING))));
+    change(
+        &mut host,
+        toml::toml! {
+            quota_warning = 35
+            quota_critical = 30
+            quota_color = "#3399FF"
+            quota_warning_color = "#FFCC33"
+            quota_critical_color = "#FF1166"
+        },
+    );
+    let updated = step(&host, "recolor").unwrap();
+    let full = expanded(&updated);
+    let small = compact(&updated, None);
+    for (value, label, rgb) in [
+        (0.30, "30%", 0xFF1166),
+        (0.35, "35%", 0xFFCC33),
+        (0.91, "91%", 0x3399FF),
+    ] {
+        let tint = Some(Color::rgb(rgb));
+        let ring = |v: &Layout| {
+            v.primitives
+                .iter()
+                .any(|p| matches!(p.paint, Paint::Ring(r) if r.value == value && r.color == tint))
+        };
+        assert!(ring(&full));
+        assert_eq!(ring(&small), value <= 0.35);
+        assert!(full.primitives.iter().any(|p| matches!(&p.paint,
+            Paint::Text(t) if t.text.content.as_ref() == label && t.text.color == tint)));
+    }
+    click(&host, &full, "查看 Claude 详情");
+    let detail = view_after(&host, "sync");
+    assert!(detail.primitives.iter().any(|p| matches!(p.paint,
+        Paint::Progress(r) if r.value == 0.35 && r.color == Some(Color::rgb(0xFFCC33)))));
+    change(
+        &mut host,
+        toml::toml! { quota_warning = 30 quota_weekly_color = "#B2E060" },
+    );
+    let updated = step(&host, "recolor").unwrap();
+    let small = compact(&updated, None);
+    assert!(small.primitives.iter().any(|p| matches!(p.paint,
+        Paint::Ring(r) if r.value == 0.30 && r.color == Some(Color::rgb(0xFF1166)))));
+    assert!(small.primitives.iter().any(|p| matches!(p.paint,
+        Paint::Ring(r) if r.value == 0.35 && r.color == Some(Color::rgb(0xB2E060)))));
     assert_eq!(host.unload("quota"), UnloadResult::Exited);
 }
 
@@ -954,6 +1070,7 @@ fn side_vertical_balance_source_shows_only_its_centered_icon() {
     step(&host, "proxy");
     present(&host, Some(Presentation::Expanded));
     let snapshot = step(&host, "harness").unwrap();
+    check_anchor(&snapshot);
     let vertical = snapshot
         .views
         .compact_vertical
@@ -971,13 +1088,7 @@ fn side_vertical_balance_source_shows_only_its_centered_icon() {
         "{child:?}"
     );
     // 横排胶囊仍保留余额金额，不能因竖排修复被删掉。
-    let compact = layout::compact(
-        &snapshot.views,
-        1280.,
-        CompactKind::Single,
-        None,
-        &Monospace,
-    );
+    let compact = compact(&snapshot, None);
     assert!(compact.primitives.iter().any(|p| matches!(
         &p.paint,
         Paint::Text(t) if t.text.content.contains("¥8.25")
@@ -1245,7 +1356,9 @@ fn antigravity_never_fills_missing_gemini_windows_from_other_models() {
     assert!(has(&view, "周限额 · Gemini") && has(&view, "70%"));
     assert!(!has(&view, "5 小时") && !has(&view, "到期"));
     step(&host, "reset");
-    let empty = view_after(&host, "solo");
+    let snapshot = step(&host, "solo").unwrap();
+    check_anchor(&snapshot);
+    let empty = expanded(&snapshot);
     assert!(has(&empty, "尚未检测到订阅"));
     assert!(!has(&empty, "Antigravity"));
     assert_eq!(host.unload("quota"), UnloadResult::Exited);
@@ -1259,6 +1372,7 @@ fn codex_desktop_login_survives_a_failed_first_lookup_and_recovers() {
     // 未显示胶囊时，直接打开设置也会触发识别。
     let session = host.router().open_preferences("quota").unwrap().unwrap();
     let main = page(&session);
+    assert!(main.tabs.iter().any(|tab| tab.title == "额度显示"));
     let PrefsNode::Section { description, .. } = main.tabs[0].children[0].content() else {
         panic!()
     };
@@ -1279,6 +1393,8 @@ fn codex_desktop_login_survives_a_failed_first_lookup_and_recovers() {
     click(&host, &v, "刷新额度与余额");
     let limited = view_after(&host, "limited");
     assert!(has(&limited, "请求过于频繁") && has(&limited, "88%"));
+    assert!(limited.primitives.iter().any(|p| matches!(p.paint,
+        Paint::Ring(r) if r.value == 0.88 && r.color == Some(Color::TEXT_TERTIARY))));
     // 其他账号的读数不能覆盖当前账号；CLI 接管后，隐藏仍须回收子进程。
     click(&host, &limited, "刷新额度与余额");
     step(&host, "other");
@@ -1333,6 +1449,7 @@ fn add_and_replace_deepseek_with_only_a_secret() {
     // 新增实体会收到设置回推；替换密钥只更新凭据库，两次都应主动查询。
     change(&mut host, draft.settings.clone());
     let single = step(&host, "single").unwrap();
+    check_anchor(&single);
     let body = single.views.expanded.bottom.as_ref().unwrap();
     assert!(!matches!(body.kind, ViewKind::Pager { .. }));
     assert!(has(&expanded(&single), "现金 ¥7.00   赠金 ¥1.00"));

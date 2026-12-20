@@ -2,8 +2,8 @@
 ==IslandPlugin==
 @id          quota
 @name        AI 额度
-@description 查看 Codex、Claude Code、Antigravity、TRAE、DeepSeek Harness 和 WorkBuddy 等平台的订阅、积分与余额，支持 Magpie 本机缓存和按账号控制同步
-@version     0.3.7
+@description 查看 Codex、Claude Code、Antigravity、TRAE、DeepSeek Harness 和 WorkBuddy 等平台的订阅、积分与余额，支持自定义额度阈值与颜色、Magpie 本机缓存和按账号控制同步
+@version     0.3.8
 @author      NodeLane
 @api         1
 @min_host    0.4.7
@@ -30,6 +30,12 @@ dsh = { type = "toggle", label = "DeepSeek Harness（读取本机授权或已保
 workbuddy = { type = "toggle", label = "WorkBuddy", default = true }
 environment = { type = "toggle", label = "自动识别环境变量中的平台密钥", default = true }
 wallets = { type = "custom", label = "账户余额", default = [] }
+quota_warning = { type = "slider", label = "预警阈值", description = "剩余额度不高于此值时使用预警颜色。", default = 30, min = 0, max = 100, step = 1, unit = "%", gte = "quota_critical" }
+quota_critical = { type = "slider", label = "告警阈值", description = "剩余额度不高于此值时优先使用告警颜色。", default = 10, min = 0, max = 100, step = 1, unit = "%", lte = "quota_warning" }
+quota_color = { type = "color", label = "正常额度颜色", default = "#35DFF6" }
+quota_weekly_color = { type = "color", label = "正常周限额颜色", default = "#ACF538" }
+quota_warning_color = { type = "color", label = "预警颜色", default = "#FF9F0A" }
+quota_critical_color = { type = "color", label = "告警颜色", default = "#FF453A" }
 ==/Settings==
 
 ==Channels==
@@ -997,8 +1003,11 @@ end
 
 local function window_tint(row, w)
     if row.error then return color.tertiary end
-    if w.label == "周限额" then return row.id == "agy" and lime or aqua end
-    return sources[row.id].tint
+    local s = island.settings
+    -- 按实际剩余比例判断，两个阈值相等时告警优先。
+    if w.left <= s.quota_critical / 100 then return s.quota_critical_color end
+    if w.left <= s.quota_warning / 100 then return s.quota_warning_color end
+    return w.label == "周限额" and s.quota_weekly_color or s.quota_color
 end
 
 local function right(width, v)
@@ -1077,7 +1086,7 @@ local function card(row, wide, now)
             periods[i] = ui.vstack { align = "start", spacing = 0, ui.hstack(line), reset }
         end
     end
-    rings[#rings + 1] = logo(id, wide and 38 or 26)
+    rings[#rings + 1] = logo(id, wide and 38 or 26, "dial:" .. id)
     local dial = ui.zstack { frame = { w = side, h = side }, ui.zstack(rings) }
     local content = (wide or not data.low) and ui.hstack {
         padding = { x = 18 }, spacing = wide and 18 or 12, data.low and dial or logo(id, 40),
@@ -1206,15 +1215,17 @@ local function wallet(rows)
         local id, data = row.id, row.data
         local caption = row.error or (single and "可用余额")
         local title = sources[id].name .. (caption and " · " .. caption or "")
-        local line = { spacing = 8, logo(id, single and 24 or 21), text(title, "title", row.error and color.warning) }
+        local line = { spacing = 8, logo(id, single and 24 or 21, "wallet:" .. id),
+            text(title, "title", row.error and color.warning) }
         local totals = { spacing = 12 }
         for j, item in ipairs(data or {}) do
             totals[j] = text(item.value, single and "kpi" or "title", row.error and color.secondary, id .. ":total:" .. j)
         end
-        if data and single then
+        if not data then totals[1] = text("—", "title", color.tertiary, id .. ":total:1") end
+        if single then
             lines[2] = ui.hstack(totals)
-            if #data == 1 and data[1].detail ~= "" then lines[3] = text(data[1].detail, "subtitle", color.secondary) end
-        elseif data then
+            if data and #data == 1 and data[1].detail ~= "" then lines[3] = text(data[1].detail, "subtitle", color.secondary) end
+        else
             line[3], line[4] = ui.spacer(0), ui.hstack(totals)
         end
         lines[i] = ui.hstack(line)
@@ -1264,6 +1275,7 @@ local function view(s)
         if s.rows[id] then cash[#cash + 1] = s.rows[id] end
     end
     local open, icons, upright, pages = {}, { spacing = 6, frame = { w = "fit" } }, {}, {}
+    local header = { spacing = 8 }
     local focus = s.rows[s.focus]
     local groups = summary.groups
     -- 固定页重启后也可能在其他组，或原来的左卡已移到右侧。
@@ -1271,6 +1283,7 @@ local function view(s)
     local group = position and math.ceil(position / 6) or s.group or 1
     local initial = position and page_key(summary, position) or s.page
     local first = (group - 1) * 6 + 1
+    local single = #summary <= first + 1 and #cash == 0
     local function add(key, page)
         pages[#pages + 1] = page
         if key == initial then pages.initial_page = #pages end
@@ -1278,22 +1291,26 @@ local function view(s)
     for j = first, math.min(first + 5, #summary) do
         local i, row = j - first + 1, summary[j]
         local id, page = row.id, page_key(summary, j)
-        local key = "compact:" .. id
-        open[key], open[key .. ":logo"] = page, page
-        local low, tint = row.data.low, row.error and color.tertiary or sources[id].tint
+        -- 单页直接迁入对应周期的环。最低读数可能只在模型详情里，不能借用另一个周期的环。
+        local low, main = row.data.low, row.data.main
+        local dial = single and low and (low == main[1] and 1 or low == main[2] and 2)
+        local key = dial and id .. ":" .. dial or "compact:" .. id
+        local image = dial and "dial:" .. id or key .. ":logo"
+        open[key], open[image] = page, page
         if low then
-            icons[i] = ring(low, tint, 22, 2, key, logo(id, 13, key .. ":logo"))
+            icons[i] = ring(low, window_tint(row, low), 22, 2, key, logo(id, 13, image))
             upright[i] = icons[i]
         elseif row.data.balance then
             -- 余额类没有百分比环：横排胶囊显示图标和金额；侧边竖排只有 22 DIP 宽，必须只放居中的图标，不能把图标和金额一起塞进 HStack。
-            local mark = logo(id, 18, key .. ":logo")
+            local mark = logo(id, 18, image)
             icons[i] = ui.hstack { spacing = 4, frame = { w = "fit" },
                 mark, text(row.data.balance, "label", row.error and color.tertiary, key) }
             upright[i] = mark
         else
-            icons[i] = logo(id, 20, key)
+            icons[i] = logo(id, 20, image)
             upright[i] = icons[i]
         end
+        if not dial then header[#header + 1] = icons[i] end
         if not focus and i % 2 == 1 then
             local second = summary[j + 1]
             add(page, ui.hstack { key = page, spacing = 12, card(row, not second, s.now),
@@ -1301,25 +1318,40 @@ local function view(s)
         end
     end
     -- 每个已检测到的余额平台都在胶囊上有自己的图标和数值，不能只显示第一个。
-    local trailing, coins = nil, {}
+    local trailing, balances, coins = nil, nil, {}
     if #cash > 0 then
-        local groups = { spacing = 10, frame = { w = "fit" } }
-        for i, row in ipairs(cash) do
+        local dense = #cash >= 3
+        local groups = { spacing = dense and 6 or 10, frame = { w = "fit" } }
+        for _, row in ipairs(cash) do
             local id, item = row.id, row.data and row.data[1]
-            local icon = logo(id, 18, "coin:" .. id)
+            local image = (#icons == 0 and "wallet:" or "coin:") .. id
+            local amount = #icons == 0 and id .. ":total:1" or "amount:" .. id
+            local icon = logo(id, dense and 16 or 18, image)
             coins[#coins + 1] = icon
-            open["coin:" .. id] = "wallets"
-            local value = text(item and item.value or "—", "label",
-                row.error and color.tertiary, i == 1 and "amount" or "amount:" .. id)
-            open[i == 1 and "amount" or "amount:" .. id] = "wallets"
+            open[image], open[amount] = "wallets", "wallets"
+            local value = text(item and item.value or "—", dense and "caption" or "label", row.error and color.tertiary, amount)
             groups[#groups + 1] = ui.hstack { spacing = 4, frame = { w = "fit" }, icon, value }
         end
-        trailing = ui.hstack(groups)
+        -- 胶囊每侧只有 132 DIP，超过两个钱包分行；展开顶栏复用同一组图标和读数。
+        balances = ui.hstack(groups)
+        trailing = dense and ui.vstack { spacing = 0, align = "start", frame = { w = "fit" },
+            ui.hstack { spacing = 6, groups[1], groups[2] }, ui.hstack { spacing = 6, groups[3], groups[4] },
+        } or balances
         if not focus then add("wallets", wallet(cash)) end
     end
     local leading, center, bottom
+    -- 分页内容不参与迁移；在固定中栏复用胶囊图元，钱包较多时另起一行。
+    if not focus and #header > 0 then
+        local badges = ui.hstack(header)
+        if not balances then center = badges
+        elseif #cash == 1 and #header <= 4 then center = ui.hstack { spacing = 16, badges, balances }
+        else center = ui.vstack { spacing = 6, align = "start", badges, balances } end
+        center = ui.hstack { spacing = 0, ui.spacer(0), center, ui.spacer(0) }
+    end
     if focus then
         leading, center, bottom = detail(focus, s)
+        -- 详情只显示当前账号，保留概览的迁移身份，避免切入详情时胶囊重新弹出。
+        center = ui.zstack { align = "start", center, ui.hstack { opacity = 0, ui.hstack(icons), trailing } }
     elseif #pages > 1 then
         -- 同一分页器展开后不再采纳首显页。换组或迟到的刷新改变返回页键时才重建，
         -- 手动翻页沿用原分页器，让宿主完成手势和动画。
@@ -1330,7 +1362,8 @@ local function view(s)
     elseif #pages == 1 then
         bottom = pages[1]
     else
-        icons[1] = s.loading and ui.spinner {} or ui.symbol("Settings")
+        icons[1] = s.loading and ui.spinner { key = "loading" } or ui.symbol("Settings", { key = "settings:icon" })
+        if s.loading then center = icons[1] end
         bottom = ui.vstack { key = "empty", spacing = 10,
             text(not island.settings.sync and "额度同步已暂停" or s.loading and "正在识别订阅…"
                 or summary.problem or not island.settings.automatic and "点击刷新读取额度" or "尚未检测到订阅", "title"),
@@ -1350,7 +1383,7 @@ local function view(s)
     return {
         compact = { leading = #icons > 0 and ui.hstack(icons) or trailing,
             trailing = #icons > 0 and trailing or nil, vertical = ui.vstack(vertical) },
-        minimal = icons[1] or coins[1],
+        minimal = vertical[1],
         expanded = {
             size = "xl", background = background,
             -- 宿主默认居中左栏，右侧弹性留白让返回按钮和更新时间与正文左对齐。
@@ -1358,7 +1391,7 @@ local function view(s)
             trailing = ui.hstack { spacing = 9,
                 ui.button(ui.symbol("Refresh"), manual, { key = "refresh", loading = s.loading,
                     accessible_name = "刷新额度与余额", frame = { w = 38, h = 38 } }),
-                ui.button(ui.symbol("Settings"), island.open_settings, { key = "settings",
+                ui.button(ui.symbol("Settings", { key = "settings:icon" }), island.open_settings, { key = "settings",
                     accessible_name = "打开 AI 额度设置", frame = { w = 38, h = 38 } }),
             },
             bottom = bottom,
@@ -2034,7 +2067,13 @@ local mount = f.page {
             end
             return prefs.section { title = "环境变量", children = list }
         end,
-    } }, { id = "cache", title = "Magpie", children = { cache_settings } } },
+    } }, { id = "cache", title = "Magpie", children = { cache_settings } },
+    { id = "display", title = "额度显示", children = {
+        prefs.settings_section { title = "剩余额度阈值", keys = { "quota_warning", "quota_critical" } },
+        prefs.settings_section { title = "额度颜色", keys = {
+            "quota_color", "quota_weekly_color", "quota_warning_color", "quota_critical_color",
+        } },
+    } } },
 }
 
 island.preferences { mount = function(ctx)
@@ -2074,9 +2113,9 @@ island.preview(function(request)
         return { id = id, data = { plan = plan, expiry = expiry, main = {a,b}, windows = {a,b}, low = a.left < b.left and a or b } }
     end
     local sample = {
-        codex = sample_plan("codex", "Plus", "2027-01-09 16:00", 0.76, 0.53),
+        codex = sample_plan("codex", "Plus", "2027-01-09 16:00", 0.76, 0.09),
         claude = sample_plan("claude", "Max 5x", nil, 0.56, 0.82),
-        agy = sample_plan("agy", nil, nil, 0.31, 0.74, "Gemini"),
+        agy = sample_plan("agy", nil, nil, 0.28, 0.74, "Gemini"),
         traecn = { id = "traecn", data = trae_usage("traecn", {
             user_entitlement_pack_list = { { product_type = 4 } }, total_balance = 720, total_quota = 1000,
             credit_category_summaries = { { earliest_expire_time_ms = (now + 19 * 86400) * 1000 } },
@@ -2096,5 +2135,21 @@ island.on("presentation", function(id, mode)
     if expanded or mode == "expanded" or not mode then publish() end
     if mode then schedule() end
 end)
-island.on("settings", apply_settings)
+-- 宿主每次回推都会重建账号数组。只调整配色或拖动阈值时就地重绘，避免反复启动 CLI 和网络请求。
+local function same(a, b)
+    if a == b then return true end
+    if type(a) ~= "table" or type(b) ~= "table" then return false end
+    for k, v in pairs(a) do if not same(v, b[k]) then return false end end
+    for k in pairs(b) do if a[k] == nil then return false end end
+    return true
+end
+local previous = island.settings
+island.on("settings", function(settings)
+    local old = previous
+    previous = settings
+    for k, v in pairs(settings) do
+        if not k:match("^quota_") and not same(v, old[k]) then return apply_settings() end
+    end
+    act:set {}
+end)
 island.on("unload", function() signin_stop(); clear_discovery(); stop() end)
