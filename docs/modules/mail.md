@@ -18,6 +18,8 @@
 
 默认端口 `993`，使用直接 TLS 1.2 / 1.3，由 Windows 校验证书和主机名。自定义端口也须在建立连接时立即使用 TLS。仅允许 OAuth 登录的组织账号不适用。
 
+**系统代理**：从邮箱 0.1.16 起，所有内置和自定义邮箱在测试连接、收信和发信时，统一按服务器地址和实际端口查询 Windows 的 HTTPS 代理规则（含自动配置和绕过列表）。命中 HTTP 代理时，先通过 `CONNECT` 建立隧道，再进行直接 TLS 或 SMTP STARTTLS 协商，无需开启 TUN。代理需支持免认证的 `CONNECT`，并允许收信和发信端口（常见为 993、465 或 587）。未配置代理或命中绕过规则时按系统路由直连；代理明确拒绝时不会改为直连。更改代理后可用「测试连接」立即验证收信，已有会话在重连时应用新配置。
+
 「测试连接」用当前表单新建一条连接，验证登录和只读打开收件箱，不下载邮件。它与后台收信各自限时 15 秒。网络、TLS 或超时提示不代表授权码错误；「登录被拒」时再检查 IMAP 开关和授权码。「已登录，无法打开收件箱」表示服务器拒绝访问 INBOX。后台刷新失败时仍可阅读上次结果，成功同步后提示自动清除。
 
 各服务开启步骤（与插件「收信」页的说明一致）：
@@ -60,8 +62,8 @@
 先监听 `island.mail.ready`，再调用 `mail.open { host, port, user, password, timeout_ms }`。`port` 可省略，每轮总时限 `timeout_ms` 默认为 10000 毫秒。`mail.test` 参数相同，只验证登录和 `EXAMINE INBOX`，成功时返回空列表和 `validity`，不下载邮件。`mail.send(options, message)` 启动一次性 SMTP 发信任务，成功返回任务句柄；`options` 为 `{ host, port?, tls?, user, password, timeout_ms? }`（`tls` 默认 `"tls"` 直接 TLS，可设 `"starttls"`，`port` 默认 465），`message` 为 `{ from, to, cc?, bcc?, subject?, body?, in_reply_to?, references? }`。参数、地址、头部或正文无效时同步返回 `nil, "invalid"`。
 
 - 两个入口返回会话，启动失败返回 `nil, "invalid" | "unavailable"`。事件不含邮件和凭据。收到事件后检查等待中的各会话，并用一次定时器兜底以免事件丢失。
-- `session:poll()` 未完成时无返回值；完成后取走一次结果。成功返回按 UID 降序排列的数组，附 `validity`。每封含 `uid`、`unread`、`time`（Unix 秒或 `0`）、`sender`、`address`、`recipient`（单个收件地址，否则为空串）、`subject`、`body` 和可选 `code` 字符串；可选 `reply_to`、`message_id`（含尖括号）、`references`（空格分隔的 Message-ID）以及 `to`、`cc` 地址数组（各最多 20 个）。失败返回 `nil` 和 `network`（网络）、`tls`（握手）、`timeout`（超时）、`auth`（登录被拒）、`mailbox`（收件箱被拒）、`mark_read`（已读写入被拒或未生效）、`protocol`（协议异常）、`unavailable`（运行环境不可用）或 `closed`（已关闭），关闭会话后才能重新连接。
-- `mail.send` 返回的 `IslandMailSendJob` 提供 `job:poll()` 和 `job:close()`。`poll` 未完成时无返回值，成功返回 `true`，失败返回 `nil` 和 `network`、`tls`、`timeout`、`auth`、`sender`、`recipient`、`rejected`、`protocol`、`unavailable` 或 `closed`。结果取走后关闭任务，卸载前也须关闭。SMTP 支持 AUTH PLAIN 和 AUTH LOGIN，仅通过 TLS 或完成 STARTTLS 后发送凭据。邮件对象使用固定 `Date`、`Message-ID`、`From`、`To`、可选 `Cc`、`Subject`、可选 `In-Reply-To`/`References`、`MIME-Version` 与 UTF-8 Base64 正文；拒绝含换行、控制字符或非 ASCII 的发件/收件地址，避免邮件头注入和只走 ASCII SMTP 时产生地址歧义。
+- `session:poll()` 未完成时无返回值；完成后取走一次结果。成功返回按 UID 降序排列的数组，附 `validity`。每封含 `uid`、`unread`、`time`（Unix 秒或 `0`）、`sender`、`address`、`recipient`（单个收件地址，否则为空串）、`subject`、`body` 和可选 `code` 字符串；可选 `reply_to`、`message_id`（含尖括号）、`references`（空格分隔的 Message-ID）以及 `to`、`cc` 地址数组（各最多 20 个）。失败返回 `nil` 和 `network`（网络）、`proxy`（系统代理查询或隧道失败）、`tls`（握手）、`timeout`（超时）、`auth`（登录被拒）、`mailbox`（收件箱被拒）、`mark_read`（已读写入被拒或未生效）、`protocol`（协议异常）、`unavailable`（运行环境不可用）或 `closed`（已关闭），关闭会话后才能重新连接。
+- `mail.send` 返回的 `IslandMailSendJob` 提供 `job:poll()` 和 `job:close()`。`poll` 未完成时无返回值，成功返回 `true`，失败返回 `nil` 和 `network`、`proxy`、`tls`、`timeout`、`auth`、`sender`、`recipient`、`rejected`、`protocol`、`unavailable` 或 `closed`。结果取走后关闭任务，卸载前也须关闭。SMTP 支持 AUTH PLAIN 和 AUTH LOGIN，仅通过 TLS 或完成 STARTTLS 后发送凭据。邮件对象使用固定 `Date`、`Message-ID`、`From`、`To`、可选 `Cc`、`Subject`、可选 `In-Reply-To`/`References`、`MIME-Version` 与 UTF-8 Base64 正文；拒绝含换行、控制字符或非 ASCII 的发件/收件地址，避免邮件头注入和只走 ASCII SMTP 时产生地址歧义。
 - `session:refresh()` 在上次收信成功并取走结果后复用 TLS 连接。返回 `true`，或 `nil, "busy" | "closed"`。按 UID 有效期和 UID 复用正文，只下载缺失的部分。
 - `session:mark_read(validity, uid)` 只接受两个非零 32 位无符号整数。返回同 `refresh`，参数不合法时返回 `nil, "invalid"`。仅对当前快照内的未读邮件，在 `SELECT INBOX` 后再次核对 UID 有效期，再通过 `UID STORE` 追加 `\Seen`，不覆盖其他标志。过期请求只刷新。用 `poll` 取回最新收件箱。
 - `mail.read_state(key[, data])` 读写本机已读记录，不连接服务器。`key` 是由账号 ID、服务器、端口和登录名组成的 1–1024 字节键，不含凭据。记录保存在 `%LOCALAPPDATA%\Island\state\mail`，文件名为键的 SHA-256 摘要。`data` 用冒号分隔 UID 有效期、首次收信起点、普通邮件静默水位和预览内至多 12 个单独已读的 UID，均为 32 位无符号整数。省略时读取，首次读取返回空串。成功返回记录，失败返回 `nil, "invalid" | "unavailable"`。文件不可用时插件仅在内存中维护已读状态。

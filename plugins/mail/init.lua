@@ -3,7 +3,7 @@
 @id          mail
 @name        邮箱
 @description 合并多个 IMAP 邮箱并通过 SMTP 发信、回复与转发，阅读时同步已读，可只显示未读与验证码，点按即可复制
-@version     0.1.14
+@version     0.1.16
 @author      NodeLane
 @api         1
 @min_host    0.4.7
@@ -220,6 +220,7 @@ end)
 local errors = {
     auth = "登录被拒，请检查授权码和 IMAP 开关", invalid = "请检查收信设置",
     secret = "无法读取授权码，请重新填写", timeout = "连接超时", network = "网络连接失败",
+    proxy = "系统代理连接失败，请检查代理设置和端口限制",
     tls = "TLS 握手失败，请检查证书和端口", mailbox = "已登录，无法打开收件箱",
     mark_read = "无法同步已读，请检查邮箱权限",
     protocol = "IMAP 响应异常", unavailable = "无法启动收信服务，请重载插件",
@@ -235,6 +236,7 @@ local function send_problem(err)
         invalid = "请检查发件地址、收件人和邮件内容",
         timeout = "发信超时，请稍后重试",
         network = "网络连接失败，请稍后重试",
+        proxy = errors.proxy,
         tls = "TLS 握手失败，请检查 SMTP 加密方式和端口",
         protocol = "SMTP 响应异常，请检查服务器设置",
         unavailable = "无法启动发信服务，请重载插件",
@@ -778,7 +780,7 @@ local function mail_tab()
     }
     children[#children + 1] = island.prefs.section {
         id = "mail-accounts", title = "邮箱账号",
-        description = "只读取收件箱里的新邮件，不改变已读状态。授权码或登录凭据加密保存在本机。",
+        description = "收发信自动跟随 Windows 系统代理。只读取收件箱里的新邮件，不改变已读状态。授权码或登录凭据加密保存在本机。",
         actions = { island.prefs.action { id = "mail-add", label = "添加邮箱", icon = "Add",
             style = "primary", on_click = "add_account" } },
         children = { island.prefs.collection {

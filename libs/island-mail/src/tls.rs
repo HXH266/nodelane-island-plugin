@@ -1,17 +1,23 @@
 //! 由 Windows 完成 DNS、证书和主机名验证。连接、收发都能在卸载时取消。
+#[cfg(test)]
+#[path = "proxy_tests.rs"]
+mod proxy_tests;
+
 use schannel::{
     schannel_cred::{Direction, Protocol, SchannelCred},
     tls_stream::{Builder, TlsStream},
 };
 use std::{
     cell::Cell,
-    io::{self, Read, Write},
+    collections::VecDeque,
+    io::{self, BufRead, Read, Write},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
 use windows::{
-    Networking::{EndpointPair, HostName, Sockets::StreamSocket},
+    Foundation::Uri,
+    Networking::{Connectivity::NetworkInformation, EndpointPair, HostName, Sockets::StreamSocket},
     Storage::Streams::{DataReader, DataWriter, InputStreamOptions},
     Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
     core::{HSTRING, Interface},
@@ -80,6 +86,7 @@ pub struct Socket<'a> {
     socket: StreamSocket,
     input: DataReader,
     output: DataWriter,
+    pending: VecDeque<u8>,
     budget: &'a Budget<'a>,
 }
 
@@ -91,8 +98,7 @@ impl<'a> Socket<'a> {
     ) -> Result<TlsStream<Self>, &'static str> {
         // WinRT 内置 TLS 有时读不到紧跟握手的 QQ 邮箱问候。保留可取消的 TCP，
         // 由 Schannel 保管握手后多读的密文；证书和主机名验证成功后才交给协议层。
-        let socket = Self::connect_plain(host, port, budget)?;
-        socket.start_tls(host)
+        Self::connect_plain(host, port, budget)?.start_tls(host)
     }
 
     pub fn connect_plain(
@@ -100,7 +106,50 @@ impl<'a> Socket<'a> {
         port: u16,
         budget: &'a Budget<'a>,
     ) -> Result<Self, &'static str> {
-        Self::tcp(host, port, budget).map_err(|_| "network")
+        // 直接 TLS 和 SMTP STARTTLS 都要先按同一套系统规则建连。
+        match Self::system_tunnel(host, port, budget) {
+            Ok(Some(tunnel)) => Ok(tunnel),
+            Ok(None) => Self::tcp(host, port, budget).map_err(|_| "network"),
+            Err(_) => Err("proxy"),
+        }
+    }
+
+    fn system_tunnel(host: &str, port: u16, budget: &'a Budget<'a>) -> io::Result<Option<Self>> {
+        // 绑定本地地址会禁用 StreamSocket 自动代理。用目标域名和实际端口查询 Windows
+        // 的 HTTPS 代理和绕过规则；走代理时由代理解析邮箱域名。
+        let target = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let uri = Uri::CreateUri(&HSTRING::from(format!("https://{target}/")))?;
+        let query = NetworkInformation::GetProxyConfigurationAsync(&uri)?;
+        budget.wait(&query)?;
+        let config = query.GetResults()?;
+        let proxies = config.ProxyUris()?;
+        for i in 0..proxies.Size()? {
+            if budget.stop.load(Ordering::Relaxed) || budget.expired() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let proxy = proxies.GetAt(i)?;
+            if proxy.SchemeName()? != "http" {
+                continue;
+            }
+            let name = proxy.Host()?.to_string_lossy();
+            let Ok(port @ 1..) = u16::try_from(proxy.Port()?) else {
+                continue;
+            };
+            // 和宿主一样，只在连接代理失败时尝试下一条路由，不能绕过代理的明确拒绝。
+            if let Ok(mut socket) = Self::tcp(name.trim_matches(['[', ']']), port, budget) {
+                socket.pending = http_connect(&mut socket, &target)?;
+                return Ok(Some(socket));
+            }
+        }
+        if config.CanConnectDirectly()? {
+            Ok(None)
+        } else {
+            Err(io::ErrorKind::NotConnected.into())
+        }
     }
 
     pub fn start_tls(self, host: &str) -> Result<TlsStream<Self>, &'static str> {
@@ -142,8 +191,30 @@ impl<'a> Socket<'a> {
             socket,
             input,
             output,
+            pending: VecDeque::new(),
             budget,
         })
+    }
+}
+
+fn http_connect(stream: &mut (impl Read + Write), target: &str) -> io::Result<VecDeque<u8>> {
+    // 隧道建立前只发目标地址，邮箱凭据等通过原主机名的 TLS 校验后才发送。
+    stream.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())?;
+    let mut reader = io::BufReader::new(stream.take(16 * 1024));
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        if reader.read_until(b'\n', &mut head)? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    let status = head.split(|&c| c == b'\r').next().unwrap_or_default();
+    let mut fields = status.split(|&c| c == b' ');
+    match (fields.next(), fields.next()) {
+        // STARTTLS 的 220 问候可能和代理响应同包，不能随临时读缓冲区一起丢弃。
+        (Some(b"HTTP/1.0" | b"HTTP/1.1"), Some([b'2', b'0'..=b'9', b'0'..=b'9'])) => {
+            Ok(reader.buffer().to_vec().into())
+        }
+        _ => Err(io::ErrorKind::InvalidData.into()),
     }
 }
 
@@ -169,6 +240,9 @@ fn local_address(host: &str, port: u16) -> io::Result<std::net::IpAddr> {
 
 impl Read for Socket<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.pending.is_empty() {
+            return self.pending.read(buf);
+        }
         let left = self.budget.remaining.get();
         if left == 0 {
             return Err(io::ErrorKind::InvalidData.into());

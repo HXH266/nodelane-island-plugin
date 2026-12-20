@@ -45,7 +45,7 @@
 local job = {}
 
 ---收到 island.mail.ready 后取结果。未完成时无返回值；成功返回 true，失败返回 nil 和错误码。
----@return true? ok, "network"|"tls"|"timeout"|"auth"|"sender"|"recipient"|"rejected"|"protocol"|"unavailable"|"closed"|nil err
+---@return true? ok, "network"|"proxy"|"tls"|"timeout"|"auth"|"sender"|"recipient"|"rejected"|"protocol"|"unavailable"|"closed"|nil err
 function job:poll() end
 
 ---取消并回收发信线程，允许重复关闭。结果取走后也应调用。
@@ -59,7 +59,7 @@ function job:close() end
 local session = {}
 
 ---收到 island.mail.ready 后取结果。未完成时无返回值；事件可能丢失，需设兜底定时器。
----@return IslandMailInbox? inbox, "network"|"tls"|"timeout"|"auth"|"mailbox"|"mark_read"|"protocol"|"unavailable"|"closed"|nil err
+---@return IslandMailInbox? inbox, "network"|"proxy"|"tls"|"timeout"|"auth"|"mailbox"|"mark_read"|"protocol"|"unavailable"|"closed"|nil err
 function session:poll() end
 
 ---上一轮结果已取走后复用连接。失败后关闭并重新连接。
@@ -77,17 +77,17 @@ function session:close() end
 
 local mail = {}
 
----异步登录并只读同步收件箱，成功后可重复刷新。
+---按 Windows 系统代理规则连接，异步登录并只读同步收件箱，成功后可重复刷新。
 ---@param options IslandMailOptions
 ---@return IslandMailSession? session, "invalid"|"unavailable"|nil err
 function mail.open(options) end
 
----仅测试登录和打开收件箱；成功时 poll 返回含 validity 的空列表。
+---按与收信相同的系统代理规则测试登录和打开收件箱；成功时 poll 返回含 validity 的空列表。
 ---@param options IslandMailOptions
 ---@return IslandMailSession? session, "invalid"|"unavailable"|nil err
 function mail.test(options) end
 
----启动异步 SMTP 发信任务。参数或邮件内容无效时返回 nil 和 "invalid"。
+---按 Windows 系统代理规则启动异步 SMTP 发信任务。参数或邮件内容无效时返回 nil 和 "invalid"。
 ---@param options IslandMailSendOptions
 ---@param message IslandMailOutgoing
 ---@return IslandMailSendJob? job, "invalid"|"unavailable"|nil err

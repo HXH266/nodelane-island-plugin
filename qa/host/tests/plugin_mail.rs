@@ -181,7 +181,7 @@ fn blank_install_previews_and_custom_account_store_only_a_slot() {
     let f = Fixture::new();
     let dir = f.dir.join("plugins/mail");
     fs::create_dir(&dir).unwrap();
-    let bytes = fs::read("../../packages/mail-0.1.14.island").unwrap();
+    let bytes = fs::read("../../packages/mail-0.1.16.island").unwrap();
     let verified = package::verify_package(&bytes).unwrap();
     package::extract(&bytes, &verified, &dir).unwrap();
     let source = fs::read_to_string(dir.join("init.lua")).unwrap();
@@ -373,6 +373,7 @@ fn testing_a_saved_account_reports_the_failure_without_changing_the_inbox() {
     assert!(session.action(items[0].on_edit.clone().unwrap(), None));
     let mut edit = page(&session);
     for (reply, expected) in [
+        ("proxy", "系统代理连接失败"),
         ("tls", "TLS 握手失败"),
         ("timeout", "连接超时"),
         ("auth", "登录被拒"),
