@@ -1,8 +1,13 @@
 #[allow(dead_code)]
 #[path = "common/activity.rs"]
 mod activity;
+#[allow(dead_code)]
+#[path = "common/forms.rs"]
+mod forms;
 #[path = "common/inbox.rs"]
 mod inbox;
+#[path = "common/prefs.rs"]
+mod prefs;
 #[allow(dead_code)]
 #[path = "runtime/support.rs"]
 mod support;
@@ -14,6 +19,7 @@ use island_core::{
         DEFAULT_ALERT_TTL, HostCommand, Residency,
     },
     layout::{Layout, Paint},
+    prefs::PrefsNode,
     stage::StageEvent,
     view::{Color, ImageFit},
 };
@@ -137,12 +143,20 @@ local function action(id, success)
   end
 end
 
+-- 在进程边界替换诊断，不在用户的 QQ 通道发送任何测试通知。
+local probe, job = require "qq_probe"
+probe.start = function(repair, done)
+  assert(not job)
+  job = { repair = repair, done = done }
+  return function() job = nil end
+end
+
 island.notifications.watch = function(filter, callback)
   assert(filter.source == "QQ" and filter.default_enabled == true)
   assert(table.concat(filter.activation_keys, ",") == "subcmd,chatType")
   assert(table.concat(filter.activation_origins, ",") ==
     "ntqq-notification://ExternalCommand,guild-notification://ExternalCommand")
-  callback { added = {
+  callback { sources={QQ="ready"}, added = {
     {id="a", texts={"小林", "运营活动提醒：明天有优惠"}, avatar=png},
     {id="b", texts={"[有人@我] 阿远", "[图片]", "车友群"}, tag="https://example.invalid/", activate=action("failed")},
     {id="c", texts={"骑行频道", "[有人@我] 出发"}, activation={subcmd="openGuildMsg"}, activate=action("old", true)},
@@ -160,15 +174,29 @@ island.notifications.watch = function(filter, callback)
   island.on("step", function(name)
     if name == "revise" then
       time = "10:42"
-      callback { added={}, removed={"a","f"}, updated={
+      callback { sources={QQ="ready"}, added={}, removed={"a","f"}, updated={
         {id="c", texts={"摄影交流", "看图"}, activation={chattype="4"}, activate=action("new", true)},
         {id="d", texts={"新邮件来自 阿远", "集合地点"}, activate=action("mail", true)},
       } }
     elseif name == "reclassify" then
-      callback { added={{id="o", texts={"[有人@我] 小林", "集合", "车友群"}}}, removed={}, updated={
+      callback { sources={QQ="ready"}, added={{id="o", texts={"[有人@我] 小林", "集合", "车友群"}}}, removed={}, updated={
         {id="c", texts={"小林", "看图", "摄影群"}},
         {id="d", texts={"阿远", "集合地点"}},
       } }
+    elseif name:match("^source:") then
+      local status = name:sub(8)
+      callback { sources=status=="off" and {} or {QQ=status}, added={}, updated={}, removed={} }
+    elseif name == "test_toast" then
+      local test = {id="probe", group=probe.group, tag="probe-0123456789", texts={"测试通知"}}
+      callback { sources={QQ="ready"}, added={test}, updated={test}, removed={} }
+      callback { sources={QQ="ready"}, added={{id="real", texts=test.texts, tag=test.tag}}, updated={}, removed={"probe"} }
+    elseif name:match("^check:") or name:match("^repair:") then
+      assert(job and job.repair == (name:sub(1,6)=="repair"))
+      local code, done = name:match(":(.+)"), job.done
+      job = nil
+      done(tonumber(code) or code)
+    elseif name == "cancelled" then
+      assert(not job)
     elseif name == "verify_no_raise" then
       assert(foreground == browser_hwnd and raised == 0 and scheduled == nil and not attached)
       assert(allowed_any == 3)
@@ -207,25 +235,111 @@ fn activity_id() -> ActivityId {
     ActivityId::new("qq", "inbox")
 }
 
-fn start(files: &Fixture) -> PluginHost {
-    let dir = files.dir.join("plugins");
-    fs::create_dir(dir.join("qq.store")).unwrap();
+fn start(files: &Fixture, fixture: &str) -> PluginHost {
+    let dir = files.dir.join("plugins/qq");
+    fs::create_dir_all(dir.join("qq.store")).unwrap();
+    fs::copy("../../plugins/qq/qq_probe.lua", dir.join("qq_probe.lua")).unwrap();
     fs::write(dir.join("qq.store/icon.png"), ICON).unwrap();
     fs::write(dir.join("qq.store/mail.png"), MAIL).unwrap();
     let script = include_str!("../../../plugins/qq/init.lua");
     let (header, body) = script.split_once("]]").unwrap();
     fs::write(
-        dir.join("qq.lua"),
-        format!("{header}]]{AVATAR}{FIXTURE}{body}"),
+        dir.join("init.lua"),
+        format!("{header}]]{AVATAR}{fixture}{body}"),
     )
     .unwrap();
     files.start()
 }
 
 #[test]
+#[ignore = "需要已安装并允许通知的 QQ；只检查发送状态，不读取或发送消息"]
+fn qq_probes_windows_through_the_real_process_handle() {
+    let files = Fixture::shadow();
+    let mut host = start(
+        &files,
+        r#"
+island.notifications.watch = function() island.activity { id="loaded" } end
+"#,
+    );
+    next(&host);
+    let s = host.router().open_preferences("qq").unwrap().unwrap();
+    forms::press(&s, &prefs::page(&s), "诊断通道");
+    let mut page = prefs::page(&s);
+    if forms::section(&page).len() == 1 {
+        page = prefs::page(&s);
+    }
+    assert!(forms::notice(forms::section(&page), "允许 QQ"), "{page:?}");
+    assert_eq!(host.unload("qq"), island_script::UnloadResult::Exited);
+}
+
+#[test]
+fn qq_diagnosis_separates_listener_access_from_sender_repair() {
+    let files = Fixture::new();
+    let mut host = start(&files, FIXTURE);
+    step(&host, "sync");
+    let session = host.router().open_preferences("qq").unwrap().unwrap();
+    let mut page = prefs::page(&session);
+    assert!(matches!(
+        page.tabs[0].children[1].content(),
+        PrefsNode::ManagedSettingsSection { keys: None, .. }
+    ));
+    for (status, hint) in [
+        ("off", "请开启"),
+        ("denied", "未授权"),
+        ("unavailable", "无法读取"),
+        ("standby", "另一插件"),
+        ("ready", "已连接"),
+    ] {
+        assert!(step(&host, &format!("source:{status}")).is_empty());
+        page = prefs::page(&session);
+        assert!(matches!(forms::section(&page)[0].content(),
+            PrefsNode::Row { description: Some(text), .. } if text.contains(hint)));
+    }
+    for (button, reply, hint) in [
+        ("诊断通道", "check:11", "QQ 通知已关闭"),
+        ("诊断通道", "check:13", "系统策略"),
+        ("诊断通道", "check:15", "应用标识"),
+        ("诊断通道", "check:16", "腾讯签名"),
+        ("诊断通道", "check:timeout", "超时"),
+        ("诊断通道", "check:17", "0x80070490"),
+        ("修复通道", "repair:19", "未能确认"),
+        ("诊断通道", "check:17", "0x80070490"),
+        ("修复通道", "repair:18", "已恢复"),
+        ("诊断通道", "check:10", "允许 QQ"),
+    ] {
+        forms::press(&session, &page, button);
+        let busy = prefs::page(&session);
+        assert!(matches!(forms::rows(&busy)[0].content(),
+            PrefsNode::Section { actions, .. } if actions.iter().all(|a| a.disabled)
+                && actions.iter().any(|a| a.label == button && a.loading)));
+        if reply == "repair:18" {
+            let events = step(&host, "test_toast");
+            assert!(matches!(events.as_slice(), [HostCommand::Alert(a)] if &*a.id.id == "real"));
+        }
+        assert!(step(&host, reply).is_empty());
+        page = prefs::page(&session);
+        assert!(forms::notice(forms::section(&page), hint));
+        assert!(matches!(forms::rows(&page)[0].content(),
+            PrefsNode::Section { actions, .. } if actions.iter().any(|a| a.label == "修复通道") == (reply == "check:17")));
+        if reply == "check:17" {
+            step(&host, "source:off");
+            assert!(matches!(forms::rows(&prefs::page(&session))[0].content(),
+                PrefsNode::Section { actions, .. } if actions.len() == 1));
+            step(&host, "source:ready");
+            page = prefs::page(&session);
+        }
+    }
+    forms::press(&session, &page, "诊断通道");
+    prefs::page(&session);
+    drop(session);
+    assert!(step(&host, "cancelled").is_empty());
+    assert_eq!(host.unload("qq"), island_script::UnloadResult::Exited);
+}
+
+#[test]
 fn qq_notifications_follow_their_id_from_banner_to_inbox() {
     let files = Fixture::new();
-    let mut host = start(&files);
+    let mut host = start(&files, FIXTURE);
     let inbox = activity_id();
     let channels = &host.plugins()[0].policy.channels;
     let on_demand = ChannelPolicy::Activity {
@@ -377,7 +491,7 @@ fn qq_settings_filter_live_and_pending_notifications_without_reloading() {
         "[plugins.qq.settings]\nmessage=false\nguild=false\ncampaign=false\nalert_duration=1",
     )
     .unwrap();
-    let mut host = start(&files);
+    let mut host = start(&files, FIXTURE);
     let batch = step(&host, "sync");
     let [
         HostCommand::Alert(group),

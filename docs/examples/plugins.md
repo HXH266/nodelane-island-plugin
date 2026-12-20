@@ -18,7 +18,7 @@
 | [`notes`](index.md#随手记) | 无 | 宿主 0.4.7 起。原地编辑便签和待办，置顶一条到胶囊，设置单次或每周提醒。使用 Windows 自带的 SQLite 本地保存 |
 | `resources` | `island/resources.dll` | 宿主 0.4.2 起。CPU、GPU、内存和磁盘可独立开关，选中的圆环越少，Compact 越窄 |
 | `privacy` | 无 | 用 FFI 聚合传感器来源。隐藏应用名的设置也适用于预览 |
-| [`qq`](qq.md) | `qq.store/mail.png` | 好友、群、频道、新邮件和运营活动五类提醒可单独开关，默认全开。提醒时长默认 3 秒，可调为 1–30 秒；点带红点的企鹅可查看积压消息 |
+| [`qq`](qq.md) | `qq_probe.lua`、`qq.store/mail.png` | 好友、群、频道、新邮件和运营活动五类提醒可单独开关，默认全开。提醒时长默认 3 秒，可调为 1–30 秒；点带红点的企鹅查看积压消息，在设置中诊断和修复 Windows 通知通道 |
 | [`quota`](quota.md) | `island/json.dll`、`island/quota.dll`、`quota.store/logos/` | 宿主 0.4.7 起。显示 Codex、Claude Code、Antigravity、TRAE CN、DeepSeek Harness 和 WorkBuddy 等订阅与余额。支持自定义剩余额度阈值与颜色、Magpie 缓存、套餐直连和按账号控制同步 |
 | [`stocks`](stocks.md) | `island/json.dll` | 宿主 0.4.9 起。A 股、港股、美股与国内外期货混合自选，股票支持新浪与腾讯双源自动回退，盘中刷新间隔 2–30 秒可调；展开首屏以 3×3 九宫格热力砖块单屏总览 9 只自选涨跌，点击进入详情支持前后直接切标的、画布悬停十字准星逐分查价及振幅、五档委比盘面深度，支持分档快捷盯盘、今日静音及低调模式 |
 | `timer` | 无 | 宿主 0.4.2 起。用 FFI 计时。「倒计时」渠道默认为「始终」；设为「按需」后，计时中自动显示，暂停、复位或结束后恢复按需唤出。到期后可选「再来一次」或关闭 |

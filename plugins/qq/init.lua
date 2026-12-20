@@ -2,8 +2,8 @@
 ==IslandPlugin==
 @id          qq
 @name        QQ 消息
-@description 好友、群、频道、新邮件和运营活动提醒可单独开关，支持调节提醒时长，点带红点的 QQ 图标查看积压通知
-@version     0.2.4
+@description 分别设置好友、群、频道、新邮件和运营提醒，调节提醒时长，点企鹅查看积压通知。支持诊断和修复 Windows 通知通道
+@version     0.2.5
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -32,6 +32,7 @@ local ffi = require "ffi"
 local bit = require "bit"
 local ui = island.ui
 local p = require "island.presentation"
+local probe = require "qq_probe"
 
 ffi.cdef [[
   typedef void *HWND;
@@ -342,6 +343,8 @@ local function withdraw(id)
 end
 
 local function show(item)
+  -- 静默测试也可能先于清理进入宿主快照。只认专用组和标签，不按聊天正文过滤。
+  if item.group == probe.group and item.tag:match("^probe%-") then return false end
   local id, channel = item.id, classify(item)
   -- 同 ID 的更新可能改成已关闭的类型，旧提醒也要撤回。
   if not island.settings[channel] then return withdraw(id) end
@@ -388,6 +391,85 @@ island.on("settings", function(settings)
   if #pending ~= count then publish() end
 end)
 
+-- 监听授权属于宿主进程，不能用诊断进程的权限或 Windows 发送开关代替。
+local listener, refresh_page = "starting"
+local listening = {
+  starting = "正在连接 Windows 通知中心…",
+  ready = "已连接通知中心，只接收新通知。",
+  off = "请开启上方的「接收 QQ 的系统通知」。",
+  standby = "另一插件正在接收 QQ 通知，请先关闭它的 QQ 来源。",
+  denied = "Windows 未授权 Island 读取通知，请在系统隐私设置中允许访问通知。",
+  unavailable = "暂时无法读取 QQ 通知。请诊断通道，随后重新开关上方的接收选项。",
+}
+local results = {
+  [10] = { "Windows 允许 QQ 发送通知", "请在 QQ 中为所需消息选择系统通知，最小化 QQ 后用一条新消息验证。" },
+  [11] = { "QQ 通知已关闭", "请在 Windows「设置 → 系统 → 通知」中开启 QQ。" },
+  [12] = { "Windows 通知已关闭", "请在 Windows「设置 → 系统 → 通知」中打开总开关。" },
+  [13] = { "系统策略禁止通知", "请联系设备管理员检查通知策略。" },
+  [14] = { "此版本的 QQ 未声明通知支持", "请使用腾讯官方安装程序更新 QQ。" },
+  [15] = { "未找到有效的 QQ 应用标识", "请用腾讯官方安装程序恢复开始菜单中的 QQ 快捷方式。" },
+  [16] = { "无法验证 QQ 的腾讯签名", "请检查 QQ 安装来源和系统证书，确认后重新诊断。" },
+  [17] = { "Windows 找不到 QQ 发送者（0x80070490）", "修复会发送并移除一条静默测试通知，不改动通知开关。" },
+  [18] = { "已恢复 QQ 通知通道", "测试通知已送达并移除。请最小化 QQ，用一条新的好友消息验证。" },
+  [19] = { "未能确认修复成功", "请检查 Windows 通知服务和 QQ 安装，稍后重新诊断。" },
+  [20] = { "未能移除测试通知", "测试通知会在 30 秒后过期，请重新诊断通道。" },
+  [21] = { "通知中心未显示 QQ 通知", "请在 Windows 的 QQ 通知设置中勾选「在通知中心显示通知」。" },
+  [22] = { "Windows 已允许通知，但未确认测试送达", "请检查通知中心显示设置，再用一条新的好友消息验证。" },
+  timeout = { "操作超时", "请检查 Windows 通知服务后重新诊断。" },
+}
+island.preferences { mount = function(ctx)
+  local cancel, result
+  -- QQ 来源被停用或让给别的插件时，测试通知也会路由给别的接收方。
+  local function can_repair()
+    return result == 17 and (listener == "ready" or listener == "unavailable")
+  end
+  local function stop()
+    if cancel then cancel(); cancel = nil end
+  end
+  refresh_page = function()
+    if result == 17 and not can_repair() then stop() end
+    if ctx.session:is_open() then ctx.session:set {} end
+  end
+  local function run(repair)
+    if cancel or not ctx.session:is_open() then return end
+    if repair and not can_repair() then return end
+    if not repair then result = nil end
+    cancel = probe.start(repair, function(code)
+      cancel, result = nil, code
+      if ctx.session:is_open() then ctx.session:set {} end
+    end)
+    if not cancel then result = 1 end
+    if ctx.session:is_open() then ctx.session:set {} end
+  end
+  return {
+    actions = { check = function() run(false) end, repair = function() run(true) end },
+    view = function()
+      local prefs = island.prefs
+      local busy = cancel ~= nil
+      local actions = { prefs.action { label = "诊断通道", on_click = "check", style = "secondary",
+        disabled = busy, loading = busy and result == nil } }
+      local rows = { prefs.row { title = "Island 接收", description = listening[listener] } }
+      if result then
+        local info = results[result] or { "无法诊断 Windows 通知", "请检查 Windows PowerShell 和通知服务是否可用。" }
+        rows[2] = prefs.callout { title = info[1], message = info[2],
+          tone = (result == 10 or result == 18) and "positive" or "warning" }
+        if can_repair() then
+          actions[2] = prefs.action { label = "修复通道", on_click = "repair", style = "primary",
+            disabled = busy, loading = busy }
+        end
+      end
+      return prefs.page { tabs = {{ id = "settings", title = "设置", children = {
+        prefs.section { title = "通知通道", actions = actions, children = rows },
+        prefs.settings_section { title = "消息与提醒" },
+      } }} }
+    end,
+    close = function()
+      refresh_page = nil
+      stop()
+    end,
+  }
+end }
+
 island.notifications.watch({
   source = "QQ", default_enabled = true, activation_keys = { "subcmd", "chatType" },
   activation_origins = { "ntqq-notification://ExternalCommand", "guild-notification://ExternalCommand" },
@@ -397,4 +479,9 @@ island.notifications.watch({
   for _, item in ipairs(batch.added) do changed = show(item) or changed end
   for _, item in ipairs(batch.updated) do changed = show(item) or changed end
   if changed then publish() end
+  local status = batch.sources.QQ or "off"
+  if listener ~= status then
+    listener = status
+    if refresh_page then refresh_page() end
+  end
 end)
