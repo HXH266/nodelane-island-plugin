@@ -3,7 +3,7 @@
 @id          notes
 @name        随手记
 @description 写便签、勾选待办，设置一次或每周提醒，把重要的一条钉在胶囊上
-@version     0.2.0
+@version     0.2.2
 @author      NodeLane
 @api         1
 @min_host    0.4.7
@@ -436,21 +436,29 @@ local function start_alarm(item)
   refresh()
 end
 
-local function bell(item, in_row)
+local function bell(item, placement)
   local r = item.alarm
+  local header = placement == "header"
   local recurring = r and r.days ~= 0 and minute(r.due) == r.at
-  local child = ui.symbol(recurring and "RepeatAll" or "Bell", { size = 15, color = r and yellow or color.secondary })
+  local child = ui.symbol(recurring and "RepeatAll" or "Bell", {
+    size = header and 12 or 15, color = r and yellow or color.secondary })
   local label = "编辑提醒 " .. title(item)
   if r then
     local day, time = day_label(r.due), os.date("%H:%M", r.due)
-    local prefix = in_row and day ~= "今天" and day .. " " or ""
-    child = ui.hstack { spacing = 5, padding = { x = 10 }, child,
-      ui.text(prefix .. time, { style = "metric", color = yellow }) }
+    -- 顶栏的日期与时间叠放，让标题和摘要各自从同一列起排。
+    if header then
+      child = ui.vstack { spacing = 1, ui.text(day, { style = "caption", color = yellow }),
+        ui.hstack { spacing = 4, child, ui.text(time, { style = "metric", color = yellow }) } }
+    else
+      local prefix = placement and day ~= "今天" and day .. " " or ""
+      child = ui.hstack { spacing = 5, padding = { x = 8 }, child,
+        ui.text(prefix .. time, { style = "metric", color = yellow }) }
+    end
     label = label .. " " .. repeat_label(r.days) .. " " .. day .. " " .. time
   end
   return ui.button(child, function() start_alarm(item) end, {
-    key = "alarm:" .. item.key, frame = { min_w = r and 78 or 32, h = 32 }, shrink = false,
-    accessible_name = label, accent = r and "#FFD60A66" or nil,
+    key = "alarm:" .. item.key, frame = header and { w = 64, h = 44 } or { min_w = r and 78 or 32, h = 32 },
+    shrink = false, accessible_name = label, accent = r and "#FFD60A66" or nil,
   })
 end
 
@@ -605,7 +613,7 @@ local function editor(s)
   }
 end
 
-local function row(item, first, archived, compact)
+local function row(item, header, archived)
   local label, done = title(item), item.done > 0 or item.alarm and item.alarm.checked
   local function select_item()
     -- 只在打开旧文档时选档，提交长正文不能把按下中的按钮挪走。
@@ -621,80 +629,80 @@ local function row(item, first, archived, compact)
   else
     mark = icon("Edit", "编辑 " .. label, "edit:" .. item.key, select_item, yellow, "#FFFFFF24")
   end
-  local summary = first and item.text:match("^%s*%S[^\n]*\n%s*(%S[^\r\n]*)")
-  local words = ui.vstack { align = "start", spacing = 2, frame = { w = "fill" }, padding = { left = first and 2 or 14, right = 6 },
-    ui.text(label, { key = "title:" .. item.key, style = first and "title" or "label",
+  local summary = header and item.text:match("^%s*%S[^\n]*\n%s*(%S[^\r\n]*)")
+  local words = ui.vstack { align = "start", spacing = 2, frame = { w = "fill" },
+    ui.text(label, { key = "title:" .. item.key, style = header and "title" or "label",
       color = done and color.tertiary or color.primary }),
     summary and ui.text(summary, { style = "subtitle", color = color.secondary }) or nil }
   local text = ui.button(words, select_item, { key = "open:" .. item.key, accessible_name = "打开 " .. label,
     on_long_press = item.done == 0 and function() start_alarm(item) end or nil,
-    frame = { w = "fill", h = first and 48 or 32 }, accent = "#FFFFFF14" })
+    frame = { w = "fill", min_w = 48, h = header and 48 or 32 }, accent = "#FFFFFF14" })
   local action = archived and icon("Delete", "删除 " .. label, "delete:" .. item.key, function() remove(item) end)
     or item.done == 0 and pin_button(item) or nil
-  local time = item.alarm and item.done == 0 and bell(item, not compact) or nil
-  if first then return mark, ui.hstack { key = group_key(item), spacing = 6, text, time, action } end
-  return ui.hstack { frame = { w = "fill", h = 32 }, padding = { left = 12 }, spacing = 12, mark, text, time, action }
+  local time = item.alarm and item.done == 0 and bell(item, header and "header" or "row") or nil
+  local content = ui.hstack { key = header and group_key(item) or nil, spacing = 6, text, time, action }
+  if header then return mark, content end
+  -- 复用宿主 M / L 顶栏的 56 DIP 左槽和 12 DIP 间隔，图标中心、标题和点击区逐列对齐。
+  return ui.hstack { frame = { w = "fill", h = 32 }, spacing = 12,
+    ui.zstack { frame = { w = 56 }, shrink = false, mark }, content }
 end
 
-local function pages(s)
+-- 宿主最多八页，每页三行，给跨组导航留一行。
+local group_size = 8 * 3 - 1
+
+local function pages(s, head)
   local rows, group = s.rows, s.group
-  -- 宿主固定预留顶行。未置顶时每页首条占用它；有图钉时只翻下面三条。
-  local fixed = s.fixed
-  local follow = not s.history and not fixed
-  local from = group + (fixed and 2 or 1)
-  local head = rows[fixed and 1 or from]
-  local list = { key = (s.history and "history:" or fixed and "pinned:" or "notes:") .. group }
-  list.on_change = function(index)
-    if expanded then
-      page = index
-      if follow then act:set { page = page } end
-    end
-  end
-  -- 分页器最多八页，留一页给组间导航，不能截断更早的便签。
-  local i, last = from, math.min(#rows, from + 20)
-  while i <= last do
-    local stack = { key = "page:" .. i, frame = { w = "fill" }, spacing = s.reminders and 12 or 1 }
-    if follow then
-      if #list + 1 <= s.page then head = rows[i] end
-      i = i + 1
-    end
-    local stop = math.min(last, i + 2)
-    -- 剩五条时排成 3 + 2，避免尾页只有顶行、没有可翻动的正文。
-    if follow and stop == last - 1 then stop = stop - 1 end
-    for j = i, stop do stack[#stack + 1] = row(rows[j], false, s.history) end
-    if #stack > 0 then list[#list + 1] = ui.vstack(stack) end
-    i = stop + 1
-  end
-  if group > 0 or #rows >= from + 21 then
+  local from = group + (head and 2 or 1)
+  local last = math.min(#rows, from + group_size - 1)
+  local lines = {}
+  for i = from, last do lines[#lines + 1] = row(rows[i], false, s.history) end
+  if group > 0 or last < #rows then
     local function jump(label, delta)
       return ui.button(ui.text(label), function() offset, page = group + delta, 1; refresh() end,
-        { key = "group:" .. (group + delta), frame = { w = "fill", h = 36 } })
+        { key = "group:" .. (group + delta), frame = { w = "fill", h = 32 } })
     end
-    list[#list + 1] = ui.hstack { key = "more", spacing = 8,
-      group > 0 and jump("较新记录", -21) or nil, #rows >= from + 21 and jump("更早记录", 21) or nil }
+    lines[#lines + 1] = ui.hstack { spacing = 8, frame = { w = "fill" },
+      group > 0 and jump("较新记录", -group_size) or nil, last < #rows and jump("更早记录", group_size) or nil }
+  end
+  local list = { key = (s.history and "history" or group_key(head)) .. ":" .. group,
+    on_change = function(index) if expanded then page = index end end }
+  -- 排满三行再翻页，末页余高留在底部。
+  for i = 1, #lines, 3 do
+    list[#list + 1] = ui.vstack { key = "page:" .. i, frame = { w = "fill" }, spacing = 1,
+      lines[i], lines[i + 1], lines[i + 2] or ui.spacer() }
   end
   -- 编辑或调提醒时分页器离场；重建时恢复原页，删除末页则停在剩余的最后一页。
   list.initial_page = math.min(s.page, #list)
-  return #list > 1 and ui.pager(list) or list[1], head
+  return #list > 1 and ui.pager(list) or list[1]
 end
+
+local cover = ui.symbol("Edit", { key = "pencil", size = 22, color = yellow,
+  badge = "#FFD60A24", frame = { w = 44, h = 44 } })
 
 local function board(s)
   local rows = s.rows
   if s.picker then return schedule(s) end
   if s.edit then return editor(s) end
-  local bottom, head = pages(s)
+  local head = s.fixed and rows[1]
+  local bottom = pages(s, head)
   if s.history then
     return {
       size = #rows > 1 and "l" or "m",
       leading = icon("ChevronLeft", "返回列表", "home", back),
       center = ui.text("已完成 · " .. #rows, { style = "title" }),
       trailing = s.undo and undo_button(s.undo) or nil,
-      bottom = bottom or ui.text("还没有已完成的待办", { color = color.secondary }),
+      bottom = bottom or ui.text("还没有已完成的待办", { color = color.secondary, padding = { left = 68 } }),
     }
   end
-  local mark, text = row(head, true, false, #rows <= 2)
+  local mark, text
+  if head then
+    mark, text = row(head, true)
+  else
+    mark = cover
+    text = ui.hstack { key = "notes", p.titles("随手记", #rows .. " 条记录 · " .. s.pending .. " 项待办") }
+  end
   return {
-    size = #rows == 1 and "s" or #rows == 2 and "m" or s.reminders and "xl" or "l",
+    size = #rows == 1 and "s" or head and #rows == 2 and "m" or "l",
     leading = mark, center = text,
     trailing = ui.hstack { spacing = 6,
       s.undo and undo_button(s.undo) or s.completed and icon("History", "已完成", "history", show_history) or nil,
@@ -742,11 +750,12 @@ local function state()
   elseif not edit and #rows == 0 then
     edit = draft(cfg.default_kind == "todo")
   end
-  local fixed = not history and rows[1] and (rows[1].pin or rows[1].held) or false
+  -- 单条记录直接用 S 档；多条时只把置顶（含暂留的勾选项）放在分页器外。
+  local fixed = not history and rows[1] and (#rows == 1 or rows[1].pin or rows[1].held) or false
   if offset >= #rows - (fixed and 1 or 0) then offset, page = 0, 1 end
   arm(first)
   local s = { rows = rows, count = count, pending = pending, pinned = pinned or false, fixed = fixed,
-    picker = picker or false, reminders = not history and first ~= nil,
+    picker = picker or false,
     edit = edit or false, history = history, group = offset, page = page, undo = undo or false,
     completed = completed or false }
   -- 正文离场后宿主会丢弃旧文档的失焦事件；重开同一条时不能沿用上次焦点。
@@ -789,9 +798,11 @@ island.preview(function(request)
     { key = "b", text = "给小林发设计稿", todo = true, done = 0 },
     { key = "c", text = "咖啡豆 · 水洗耶加雪菲", done = 0 },
     { key = "d", text = "下班取快递", todo = true, done = 0 },
+    { key = "e", text = "读书清单", done = 0 },
+    { key = "f", text = "周末骑行路线", done = 0 },
   }
-  return { view = view { rows = rows, pinned = rows[1], pending = 3, count = 1, group = 0, page = 1,
-    fixed = true, reminders = true }, accent = yellow }
+  return { view = view { rows = rows, pinned = rows[1], pending = 3, count = 3, group = 0, page = 1,
+    fixed = true }, accent = yellow }
 end)
 
 island.on("settings", function(next_cfg)

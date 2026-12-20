@@ -69,6 +69,16 @@ fn compact(s: &ActivitySnapshot) -> String {
 }
 
 #[track_caller]
+fn text_left(view: &Layout, label: &str) -> f32 {
+    view.primitives
+        .iter()
+        .find(|p| matches!(&p.paint, Paint::Text(t) if &*t.text.content == label))
+        .unwrap_or_else(|| panic!("缺少文字 {label}"))
+        .rect
+        .x
+}
+
+#[track_caller]
 fn body(s: &ActivitySnapshot) -> &str {
     match &s.views.expanded.bottom.as_ref().unwrap().kind {
         ViewKind::TextEditor { content, .. } => content,
@@ -169,6 +179,13 @@ fn capture_pin_and_restore_across_restart() {
     let saved = next(&host);
     assert_eq!(compact(&saved), "评审会");
     let list = tap(&host, &saved, "返回列表");
+    let view = expanded(&list);
+    assert_eq!(text_left(&view, "评审会"), text_left(&view, "B306 '📝'"));
+    assert_eq!(text_left(&view, "评审会"), text_left(&view, "带平板"));
+    assert_eq!(
+        button(&view, "编辑 评审会").rect.x,
+        button(&view, "完成 带平板").rect.x
+    );
     let swapped = tap(&host, &list, "置顶 带平板");
     assert_eq!(compact(&swapped), "带平板");
     change(&mut host, toml::toml! {show_pin = false});
@@ -194,6 +211,8 @@ fn capture_pin_and_restore_across_restart() {
     let left = next(&host);
     assert_eq!(left.views.expanded.size, ExpandedSize::S);
     let past = tap(&host, &left, "已完成");
+    let view = expanded(&past);
+    assert_eq!(text_left(&view, "已完成 · 1"), text_left(&view, "带平板"));
     let detail = tap(&host, &past, "打开 带平板");
     let restored = tap(&host, &detail, "恢复待办");
     assert!(restored.active);
@@ -267,7 +286,7 @@ fn continuous_capture_reaches_older_groups_and_keeps_the_pin_visible() {
     let mut host = files.start();
     let mut draft = next(&host);
     present(&host, Some(Presentation::Expanded));
-    for n in 1..=26 {
+    for n in 1..=28 {
         let before = expanded(&draft);
         commit(&host, &before, &format!("记录 {n}"));
         let saved = next(&host);
@@ -279,11 +298,21 @@ fn continuous_capture_reaches_older_groups_and_keeps_the_pin_visible() {
         click(&host, &before, "新建");
         draft = next(&host);
         assert_eq!(body(&draft), "");
+        if n == 4 {
+            let list = tap(&host, &draft, "返回列表");
+            let view = expanded(&list);
+            assert_eq!(button(&view, "打开 记录 2").page, Some(0));
+            assert_eq!(button(&view, "打开 记录 1").page, Some(1));
+            draft = tap(&host, &list, "新建");
+        }
     }
     let list = tap(&host, &draft, "返回列表");
-    assert_eq!(compact(&list), "26");
+    assert_eq!(compact(&list), "28");
+    let view = expanded(&list);
+    assert_eq!(button(&view, "更早记录").page, Some(7));
+    assert_eq!(button(&view, "打开 记录 6").page, Some(7));
     let older = tap(&host, &list, "更早记录");
-    // 余下五条分成 3 + 2。翻页时顶行也换内容，不能把第二页首条藏在固定标题后。
+    // 末组五条记录与返回入口共用两页，翻页时不再单独替换顶行。
     let pager = older.views.expanded.bottom.as_ref().unwrap();
     let ViewKind::Pager {
         pages, generation, ..
@@ -291,6 +320,11 @@ fn continuous_capture_reaches_older_groups_and_keeps_the_pin_visible() {
     else {
         panic!("缺少分页器")
     };
+    assert_eq!(pages.len(), 2);
+    let view = expanded(&older);
+    assert_eq!(button(&view, "打开 记录 5").page, Some(0));
+    assert_eq!(button(&view, "打开 记录 2").page, Some(1));
+    assert_eq!(button(&view, "较新记录").page, Some(1));
     assert!(host.route(StageEvent::PageChanged(PageChange {
         id: activity_id(),
         node: NodeId::Stable(Identity::Key(pager.common.key.clone().unwrap())),
@@ -302,32 +336,49 @@ fn continuous_capture_reaches_older_groups_and_keeps_the_pin_visible() {
         index: 1,
         key: pages[1].common.key.clone(),
     })));
-    let last = next(&host);
-    assert_eq!(
-        button(&expanded(&last), "打开 记录 2").path.slot,
-        Slot::Center
-    );
-    assert_eq!(button(&expanded(&last), "打开 记录 1").page, Some(1));
-    let detail = tap(&host, &last, "打开 记录 2");
+    let detail = tap(&host, &older, "打开 记录 2");
     edit(&host, &expanded(&detail), "记录 2", EditorEvent::Submit);
     let last = next(&host);
-    assert!(matches!(
-        &last.views.expanded.bottom.as_ref().unwrap().kind,
-        ViewKind::Pager {
-            initial_page: 1,
-            ..
+    let picker = hold(&host, &expanded(&last), "打开 记录 2");
+    let scheduled = tap(&host, &picker, "保存");
+    // 编辑和新增提醒都要回到原页，不能因提醒改变整组的档位或行距。
+    for snapshot in [&last, &scheduled] {
+        assert!(matches!(
+            &snapshot.views.expanded.bottom.as_ref().unwrap().kind,
+            ViewKind::Pager {
+                initial_page: 1,
+                ..
+            }
+        ));
+        assert_eq!(snapshot.views.expanded.size, ExpandedSize::L);
+        let view = expanded(snapshot);
+        let left = text_left(&view, "随手记");
+        for n in 1..=5 {
+            assert_eq!(text_left(&view, &format!("记录 {n}")), left);
         }
-    ));
-    assert_eq!(
-        button(&expanded(&last), "打开 记录 2").path.slot,
-        Slot::Center
-    );
-    let pinned = tap(&host, &last, "置顶 记录 1");
+        let first = button(&view, "打开 记录 5").rect;
+        let second = button(&view, "打开 记录 4").rect;
+        assert_eq!(button(&view, "打开 记录 2").rect.y, first.y);
+        assert_eq!(button(&view, "打开 记录 1").rect.y, second.y);
+        assert!((0.0..=2.0).contains(&(second.y - first.bottom())));
+    }
+    let pinned = tap(&host, &scheduled, "置顶 记录 1");
     assert_eq!(compact(&pinned), "记录 1");
     let view = expanded(&pinned);
     assert_eq!(button(&view, "打开 记录 1").path.slot, Slot::Center);
-    assert_eq!(button(&view, "打开 记录 26").page, Some(0));
-    let task = hold(&host, &view, "新建");
+    assert_eq!(button(&view, "打开 记录 28").page, Some(0));
+    let older = tap(&host, &pinned, "更早记录");
+    let view = expanded(&older);
+    assert_eq!(button(&view, "打开 记录 1").path.slot, Slot::Center);
+    assert_eq!(button(&view, "打开 记录 2").page, Some(1));
+    // 短页只有一条记录和导航，首行仍贴顶，提醒和置顶不改变标题列。
+    assert_eq!(
+        button(&view, "打开 记录 2").rect.y,
+        button(&view, "打开 记录 5").rect.y
+    );
+    assert_eq!(text_left(&view, "记录 1"), text_left(&view, "记录 2"));
+    let newer = tap(&host, &older, "较新记录");
+    let task = hold(&host, &expanded(&newer), "新建");
     commit(&host, &expanded(&task), "下班取快递");
     let list = tap(&host, &next(&host), "返回列表");
     assert_eq!(button(&expanded(&list), "完成 下班取快递").page, Some(0));
