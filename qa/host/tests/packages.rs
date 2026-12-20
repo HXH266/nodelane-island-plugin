@@ -139,13 +139,16 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
         let [shot] = r.store.screenshots.as_slice() else {
             panic!("{} 缺少展开截图或数量不符", r.id);
         };
-        assert_eq!(
-            shot.url,
-            format!(
-                "https://island.nodelane.net/store/{}/{}/expanded.png",
-                r.id, r.version
-            )
+        // 旧包绑定官网版本路径；新包绑定开发者平台的不可变原图摘要。
+        let legacy = format!(
+            "https://island.nodelane.net/store/{}/{}/expanded.png",
+            r.id, r.version
         );
+        let hosted = format!(
+            "https://island-dev.nodelane.net/screenshots/{}.png",
+            shot.sha256
+        );
+        assert!(shot.url == legacy || shot.url == hosted, "{}", shot.url);
         assert_eq!(
             shot.sha256,
             package::sha256(&fs::read(dir.join("store/expanded.png"))?)
