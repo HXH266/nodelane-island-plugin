@@ -3,7 +3,7 @@
 @id          wechat
 @name        微信消息
 @description 通过 UI Automation 读取微信 4.x 会话未读消息，分类提醒并支持点按直达或唤醒微信
-@version     0.1.8
+@version     0.1.15
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -112,7 +112,11 @@ local function format_row(item)
   local activate = item.activate
   if activate == nil and item.id then
     local target = item.id
-    activate = function() return wechat.activate(target) end
+    if target:sub(1, 6) == "flash:" then
+      activate = function() return wechat.activate() end
+    else
+      activate = function() return wechat.activate(target) end
+    end
   end
 
   return {
@@ -128,7 +132,7 @@ local function format_row(item)
 end
 
 local pending, alerts, sequence = {}, {}, 0
-local inbox, publish, dismiss_session
+local inbox, publish, dismiss_session, dismiss_alert
 
 local function close_alert(id)
   return function()
@@ -259,7 +263,8 @@ publish = function()
   if inbox then
     inbox:set { rows = pending }
   else
-    inbox = island.activity { id = "inbox", channel = "inbox", accent = green, state = { rows = pending }, view = inbox_view }
+    inbox = island.activity { id = "inbox", channel = "inbox", accent = green,
+      state = { rows = pending }, view = inbox_view }
   end
 end
 
@@ -286,7 +291,7 @@ island.preview(function(request)
   return sample and { accent = green, view = message_view(format_row(sample)) } or nil
 end)
 
-local function dismiss_alert(id)
+dismiss_alert = function(id)
   local active = alerts[id]
   if active then
     alerts[id] = nil
@@ -318,7 +323,7 @@ local function show(item)
   end
 
   -- 固定使用会话稳定 id：在途横幅命中同 Owner::Alert 原位刷新文本、头像零闪烁；
-  -- 已超时落入积压列表的会话因宿主队列已无该 id，会按当前提示时长重新弹出新横幅。
+  -- 点击提醒直接唤醒微信或直达对应会话。
   local handle = island.alert {
     id = id, channel = row.channel, accent = green,
     duration = alert_duration, ttl = math.max(10, alert_duration * 2),

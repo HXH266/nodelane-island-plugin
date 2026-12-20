@@ -2,6 +2,7 @@
 
 mod avatar;
 mod detector;
+mod gate;
 #[allow(dead_code, reason = "复用模块共用的 Lua 5.1 绑定和 ABI 2 校验")]
 #[path = "../../lua.rs"]
 mod lua;
