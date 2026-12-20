@@ -269,6 +269,32 @@ impl Write for Socket<'_> {
     }
 }
 
+pub struct IdleStream<'a>(pub TlsStream<Socket<'a>>, pub Duration);
+
+impl Read for IdleStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for IdleStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl imap::extensions::idle::SetReadTimeout for IdleStream<'_> {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> imap::Result<()> {
+        // imap 在发 DONE 前清除 IDLE 超时；恢复账号时限，避免断网时一直等不到应答。
+        self.0.get_mut().budget.reset(timeout.unwrap_or(self.1));
+        Ok(())
+    }
+}
+
 impl Drop for Socket<'_> {
     fn drop(&mut self) {
         let _ = self.socket.Close();

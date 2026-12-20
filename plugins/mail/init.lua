@@ -3,7 +3,7 @@
 @id          mail
 @name        邮箱
 @description 合并多个 IMAP 邮箱并通过 SMTP 发信、回复与转发，阅读时同步已读，可只显示未读与验证码，点按即可复制
-@version     0.1.16
+@version     0.1.17
 @author      NodeLane
 @api         1
 @min_host    0.4.7
@@ -12,9 +12,9 @@
 
 ==Settings==
 accounts = { type = "custom", label = "邮箱账号", default = [] }
-unread_only = { type = "toggle", label = "只显示未读", default = true, description = "收件箱只显示未读邮件；打开、复制验证码或删除通知后从本机隐藏。关闭后显示最近 12 封邮件（含已读）。" }
+unread_only = { type = "toggle", label = "只显示未读", default = true, description = "收件箱只显示未读邮件；打开、复制验证码或删除通知后从本机隐藏。关闭后也显示最近 12 封中的已读邮件。" }
 code_only = { type = "toggle", label = "只显示验证码", default = false, description = "普通邮件不显示也不弹窗，在本机视为已读；只保留带验证码的邮件。开启期间，打开邮件和复制验证码不会改动邮箱里的已读状态。" }
-interval = { type = "number", label = "收信间隔", default = 30, min = 10, max = 600, step = 5, unit = "秒" }
+interval = { type = "number", label = "收信间隔", default = 30, min = 10, max = 600, step = 5, unit = "秒", description = "没有收到服务器推送时的兜底收信间隔；支持 IMAP IDLE 的邮箱有新信会立即刷新。" }
 ==/Settings==
 
 ==Channels==
@@ -199,6 +199,9 @@ end
 local function close(session)
     if session then cancel(session); session:close() end
 end
+local function close_watch(box)
+    if box.watcher then box.watcher:close(); box.watcher = nil end
+end
 local function check(session, watch, expired)
     if waiting[session] ~= watch then return end
     local result, err = session:poll()
@@ -213,9 +216,6 @@ local function await(session, done)
     -- 原生事件只负责唤醒，队列满丢事件时仍取最后一次结果。
     watch.timer = island.after(16000, function() check(session, watch, true) end)
 end
-island.on("island.mail.ready", function()
-    for session, watch in pairs(waiting) do check(session, watch) end
-end)
 
 local errors = {
     auth = "登录被拒，请检查授权码和 IMAP 开关", invalid = "请检查收信设置",
@@ -791,7 +791,7 @@ local function mail_tab()
     }
     children[#children + 1] = island.prefs.settings_section { keys = { "unread_only", "code_only", "interval" } }
     children[#children + 1] = island.prefs.section { title = "阅读与提醒", children = {
-        island.prefs.row { title = "每个账号预览最近 12 封", description = "首次收信时已有的邮件不亮红点，不改动邮箱。默认只显示未读邮件：打开邮件或成功复制验证码后从本机列表隐藏，并将该封邮件同步为已读。开启「只显示验证码」后普通邮件不显示也不弹窗，仅保留带验证码的邮件。" },
+        island.prefs.row { title = "每个账号同步最近 12 封邮件和最近 12 封未读", description = "首次收信时，已有未读邮件会亮红点，但不弹提醒，也不改动邮箱。默认只显示未读邮件：打开邮件或成功复制验证码后从本机列表隐藏，并将该封邮件同步为已读。开启「只显示验证码」后普通邮件不显示也不弹窗，仅保留带验证码的邮件。" },
         island.prefs.row { title = "删除通知与账号", description = "删除通知只在当前视图隐藏并标记本机已读，不会删除服务器邮件；删除邮箱账号会一并清除已保存的授权码。" },
     } }
     return { id = "mail", title = "收信", children = children }
@@ -968,7 +968,7 @@ local function retract(row)
     if alerts[kind] and alerts[kind].key == row.key then dismiss(kind) end
 end
 
--- 首次接入和 UID 有效期变化时以最新 UID 为起点。重启后仍能看到离线期间的新信。
+-- 首次接入和 UID 有效期变化时记录接入起点，只用于避免旧邮件弹窗；已有未读仍会显示。
 local function load_reads(box, rows)
     local fields, seen = {}, {}
     box.saved = mail.read_state(box.key)
@@ -983,17 +983,25 @@ local function load_reads(box, rows)
     end
 end
 
--- 普通信按 UID 整段静默，验证码只记实际读过的那封。保留 IMAP 未读标志，避免静默变成写入。
+-- 普通模式不自动隐藏已有未读，只记录本机实际读过的邮件；只显示验证码时按水位静默旧普通邮件。保留 IMAP 未读标志。
 local function apply_reads(box)
     if not box.high then return end
     local quiet = island.settings.code_only
     if quiet then box.muted = math.max(box.muted, box.high) end
     local fields = { box.rows.validity, box.baseline, box.muted }
+    local saved_seen = 0
     for _, row in ipairs(box.rows) do
         -- 开启静默时把尚在排队的已读改为本地处理，旧快照回来也不再提交。
-        if quiet and row.pending then row.pending, row.seen = nil, true end
-        if row.uid <= (row.code and box.baseline or box.muted) then row.seen = true
-        elseif row.seen then fields[#fields + 1] = row.uid end
+        if quiet then
+            if row.pending then row.pending, row.seen = nil, true end
+            -- 普通邮件按静默水位隐藏，验证码只认首次接入起点，仍允许新验证码提醒。
+            if row.uid <= (row.code and box.baseline or box.muted) then row.seen = true end
+        end
+        -- 记录最多 12 个本机已读 UID，和 mail.read_state 的格式上限保持一致。
+        if row.seen and saved_seen < 12 then
+            fields[#fields + 1] = row.uid
+            saved_seen = saved_seen + 1
+        end
     end
     local data = table.concat(fields, ":")
     -- 不覆盖无法读取的原记录；存盘失败仍可使用本轮的本机已读。
@@ -1469,7 +1477,7 @@ local function merge(box, rows)
     local known, fresh, pending = {}, nil, nil
     local changed = #rows ~= #box.rows
     for _, row in ipairs(box.rows) do known[row.uid] = row end
-    -- 红点沿用首次接入的起点；弹窗只看本次运行中新到的邮件，重连、删信都不回退。
+    -- 红点按未读状态显示；弹窗只看本次运行中新到的邮件，重连、删信都不回退。
     local same = box.rows.validity == rows.validity
     if not same then load_reads(box, rows) end
     local high = same and box.high
@@ -1512,6 +1520,7 @@ local function receive(box, result, err)
     else
         close(box.session)
         box.session = nil
+        close_watch(box)
         box.blocked = err == "auth" or err == "secret" or err == "invalid"
         box.problem = problem(err)
         -- 刷新失败保留可读邮件，标明是上次结果；相同故障不反复刷新界面。
@@ -1535,7 +1544,7 @@ function start(box, manual, mark)
         local ok
         if mark then ok = box.session:mark_read(box.rows.validity, mark.uid)
         else ok = box.session:refresh() end
-        if not ok then close(box.session); box.session = nil end
+        if not ok then close(box.session); box.session = nil; close_watch(box) end
     end
     if not box.session then
         local ok, password = pcall(island.secrets.get, a.password)
@@ -1546,6 +1555,8 @@ function start(box, manual, mark)
         -- 同一条配置更换登录名也要重新建立起点，换授权码则沿用。
         box.key = table.concat({ a.id, opts.host, opts.port, opts.user }, "\0")
         box.session = session
+        -- 独立的 IDLE 连接只负责推送“有新信”的唤醒，正文与已读仍走上面的主连接。
+        if mail.watch then box.watcher = mail.watch(opts) end
     end
     box.loading = manual or not box.rows.validity
     await(box.session, function(result, err) receive(box, result, err) end)
@@ -1558,10 +1569,18 @@ end
 
 local function stop()
     if timer then timer:cancel(); timer = nil end
-    for _, box in ipairs(boxes) do close(box.session) end
+    for _, box in ipairs(boxes) do close(box.session); close_watch(box) end
     for kind in pairs(alerts) do dismiss(kind) end
     boxes, scope, current = {}, 0, nil
 end
+
+island.on("island.mail.ready", function()
+    for session, watch in pairs(waiting) do check(session, watch) end
+    for _, box in ipairs(boxes) do
+        -- poll 会清除推送标记。主连接空闲后再取，避免收信中的旧快照吞掉新推送。
+        if box.watcher and not waiting[box.session] and box.watcher:poll() then start(box, false) end
+    end
+end)
 
 local function configure(cfg)
     local active, changed = {}, not act
