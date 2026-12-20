@@ -10,7 +10,7 @@ use island_core::{
         ActivityId, ActivitySnapshot, ActivityViews, AlertEndReason, AlertSnapshot, ChannelPolicy,
         ExpandedSize, HostCommand, ON_DEMAND_LEAVE_DELAY,
     },
-    arbiter::{Arbiter, Owner},
+    arbiter::{Arbiter, Notice, Owner},
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot},
     stage::StageEvent,
     view::{Color, ContentTransition, Rect, Ring, Size, SymbolId, Text, TextStyle, View, ViewKind},
@@ -146,10 +146,10 @@ impl Timer {
         &text(keyed(&self.layout, key)).content
     }
 
-    fn compact_time(&self) -> &str {
+    fn compact_text(&self) -> &str {
         let compact = self.snapshot.views.compact_trailing.as_ref().unwrap();
         let ViewKind::Text(time) = &compact.kind else {
-            panic!("expected Compact time")
+            panic!("expected Compact text")
         };
         &time.content
     }
@@ -170,6 +170,20 @@ impl Timer {
         assert_eq!(self.text("sub"), format!("{minutes} 分钟预设"));
         assert_eq!(button_label(&self.layout, "start"), "开始");
         assert_buttons(&self.layout, &["add", "preset", "start"]);
+    }
+
+    fn assert_done(&self, minutes: &str) {
+        assert!(self.snapshot.active);
+        assert_eq!(self.compact_text(), "计时结束");
+        assert_eq!(
+            self.snapshot.views.minimal,
+            Some(View::symbol_with("Bell", Some(16.), self.snapshot.accent).key("icon"))
+        );
+        assert_eq!(self.text("title"), "计时结束");
+        assert_eq!(self.text("sub"), format!("{minutes} 分钟预设"));
+        assert_buttons(&self.layout, &["again", "dismiss"]);
+        assert_eq!(button_label(&self.layout, "again"), "再来一次");
+        assert_eq!(button_label(&self.layout, "dismiss"), "知道了");
     }
 }
 
@@ -460,7 +474,7 @@ fn large_durations_fit_the_side_slot_and_still_allow_a_one_second_tick() {
     zero.assert_preset("0", "00:00");
     zero.click(&host, "preset");
     let long = next_timer(&host);
-    assert_eq!(long.compact_time(), "16666:40:00");
+    assert_eq!(long.compact_text(), "16666:40:00");
     let ViewKind::VStack(column) = &long.snapshot.views.compact_vertical.as_ref().unwrap().kind
     else {
         panic!("expected vertical timer");
@@ -477,11 +491,11 @@ fn large_durations_fit_the_side_slot_and_still_allow_a_one_second_tick() {
     long.click(&host, "add");
     let added = next_timer(&host);
     // 2^53 - 1 seconds, the largest safe integer in a Lua number.
-    assert_eq!(added.compact_time(), "2501999792983:36:31");
+    assert_eq!(added.compact_text(), "2501999792983:36:31");
     assert!(added.snapshot.views.compact_vertical.is_none());
     added.click(&host, "start");
     let tick = wait_timer(&host, "decrement after a large step", |t| {
-        t.compact_time() < added.compact_time()
+        t.compact_text() < added.compact_text()
     });
     assert_eq!(tick.text("sub"), "正在倒计时");
     assert_eq!(host.unload("timer"), UnloadResult::Exited);
@@ -656,37 +670,37 @@ fn running_timer_pauses_resumes_adds_and_resets() {
 fn wait_done(host: &PluginHost) -> Box<AlertSnapshot> {
     // Expiry publishes two distinct subjects. The outbox can coalesce earlier running updates.
     let deadline = Instant::now() + WAIT;
-    let mut reset = false;
+    let mut pending = false;
     let mut done = None;
     loop {
-        match receive(host, deadline, "reset Activity and done Alert") {
+        match receive(host, deadline, "pending Activity and done Alert") {
             HostCommand::Upsert(snapshot) => {
                 let timer = Timer::new(snapshot);
                 if timer.text("sub") == "正在倒计时" {
                     assert!(timer.snapshot.active);
                     assert_eq!(button_label(&timer.layout, "pause"), "暂停");
                 } else {
-                    timer.assert_preset("0.05", "00:03");
-                    reset = true;
+                    timer.assert_done("0.05");
+                    pending = true;
                 }
             }
             HostCommand::Alert(alert) => {
                 assert_eq!(alert.id, ActivityId::new("timer", "done"));
                 assert_eq!(alert.channel.as_ref(), "done");
-                assert_eq!(alert.duration, None);
+                assert_eq!(alert.duration, Some(Duration::from_secs(30)));
                 assert_eq!(alert.views.expanded.size, ExpandedSize::S);
                 assert!(done.replace(alert).is_none(), "duplicate done Alert");
             }
             other => panic!("unexpected command at expiry: {other:?}"),
         }
-        if reset && let Some(alert) = done {
+        if pending && let Some(alert) = done {
             return alert;
         }
     }
 }
 
 #[test]
-fn expiry_resets_and_done_actions_restart_or_dismiss() {
+fn expiry_waits_for_restart_or_acknowledgement_from_the_banner() {
     // In LuaJIT, 0.05 * 60 is exactly three whole seconds.
     let (_files, mut host) = open("minutes = 0.05");
     let timer = next_timer(&host);
@@ -728,7 +742,8 @@ fn expiry_resets_and_done_actions_restart_or_dismiss() {
 
     let mut settings = host.plugins()[0].settings.clone();
     settings.insert("accent".into(), "#64D2FF".into());
-    update_settings(&mut host, settings).assert_preset("0.05", "00:03");
+    settings.insert("minutes".into(), 2.into());
+    update_settings(&mut host, settings).assert_done("0.05");
     let HostCommand::Alert(updated) = receive(&host, Instant::now() + WAIT, "updated done Alert")
     else {
         panic!("expected done Alert after changing its Bell color")
@@ -764,41 +779,68 @@ fn expiry_resets_and_done_actions_restart_or_dismiss() {
         receive(&host, Instant::now() + WAIT, "dismiss"),
         HostCommand::Dismiss(second.id)
     );
+    next_timer(&host).assert_preset("0.05", "00:03");
     assert_quiet(&host, "expired and dismissed");
     assert_eq!(host.unload("timer"), UnloadResult::Exited);
 }
 
 #[test]
-fn zero_length_round_finishes_immediately_and_timeout_retires_the_alert() {
-    let (_files, mut host) = open("minutes = 0");
+fn zero_length_round_stays_in_the_on_demand_dock_after_banner_timeout() {
+    let (_files, mut host) =
+        open("minutes = 0\n[plugins.timer.channels.timer]\nresident = 'on_demand'");
+    let mut dock = Arbiter::default();
+    let now = Duration::ZERO;
+    dock.configure("timer".into(), host.plugins()[0].policy.clone(), now);
     let idle = next_timer(&host);
     idle.assert_preset("0", "00:00");
     idle.click(&host, "start");
-    next_timer(&host).assert_preset("0", "00:00");
+    let pending = next_timer(&host);
+    pending.assert_done("0");
+    dock.command(HostCommand::Upsert(pending.snapshot), now);
     let HostCommand::Alert(done) = receive(&host, Instant::now() + WAIT, "zero-length round")
     else {
         panic!("expected immediate completion")
     };
-    assert_eq!(done.id, ActivityId::new("timer", "done"));
-    assert!(host.route(StageEvent::AlertEnded(
-        done.id,
-        done.revision,
-        AlertEndReason::Timeout
-    )));
+    dock.command(HostCommand::Alert(done), now);
+    let timeout = Duration::from_secs(30);
+    assert_eq!(dock.next_deadline(), Some(timeout));
+    dock.expire(timeout);
+    let Some(Notice::AlertEnded(id, revision, reason)) = dock.drain_notices().next() else {
+        panic!("expected banner timeout")
+    };
+    assert_eq!(reason, AlertEndReason::Timeout);
+    assert!(host.route(StageEvent::AlertEnded(id, revision, reason)));
+    assert_eq!(dock.decision().expanded, None);
+    assert_eq!(
+        dock.decision().dock,
+        [Owner::Activity(idle.snapshot.id.clone())]
+    );
+    assert_eq!(dock.next_deadline(), None);
+
+    // 过期前的按钮事件和设置变化都不能替用户确认。
+    idle.click(&host, "preset");
     let mut settings = host.plugins()[0].settings.clone();
     settings.insert("accent".into(), "#64D2FF".into());
-    update_settings(&mut host, settings).assert_preset("0", "00:00");
+    let pending = update_settings(&mut host, settings);
+    pending.assert_done("0");
     assert_quiet(&host, "done Alert already timed out");
-    idle.click(&host, "start");
+    pending.click(&host, "dismiss");
     let reset = next_timer(&host);
+    reset.assert_preset("0", "00:00");
+    dock.command(HostCommand::Upsert(reset.snapshot.clone()), timeout);
+    assert!(dock.decision().dock.is_empty());
+
+    reset.click(&host, "start");
+    let expired = next_timer(&host);
     let HostCommand::Alert(pending) = receive(&host, Instant::now() + WAIT, "next round") else {
         panic!("expected a new reminder");
     };
-    reset.click(&host, "preset");
+    expired.click(&host, "dismiss");
     assert_eq!(
         receive(&host, Instant::now() + WAIT, "retire old round"),
         HostCommand::Dismiss(pending.id.clone())
     );
+    next_timer(&host).click(&host, "preset");
     next_timer(&host).assert_preset("5", "05:00");
     click(
         &host,

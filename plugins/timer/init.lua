@@ -3,7 +3,7 @@
 @id          timer
 @name        计时器
 @description 常驻倒计时、预设切换、快捷加时与到期提醒
-@version     0.1.4
+@version     0.1.5
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -52,7 +52,7 @@ resident = "always"
 
 [done]
 label = "计时结束"
-description = "倒计时归零时提醒。"
+description = "倒计时归零后横幅提醒 30 秒，未处理时在岛上保留「计时结束」。"
 kind  = "alert"
 level = "banner"
 ==/Channels==
@@ -97,8 +97,7 @@ local function cancel_tick()
   end
 end
 
--- 开始新一轮或改动预设后，旧提醒里的「再来一次」不再适用。
-local function dismiss_done()
+local function dismiss_alert()
   if done_alert then
     done_alert:dismiss()
     done_alert = nil
@@ -106,25 +105,26 @@ local function dismiss_done()
 end
 
 local function reset_to(minutes)
-  dismiss_done()
+  dismiss_alert()
   cancel_tick()
   act:set(preset_state(minutes))
 end
 
-local show_done
-local function finish_round(minutes)
-  reset_to(minutes)
-  show_done(minutes)
-end
-
+local finish_round
 local function start_countdown()
-  dismiss_done()
-  if act.state.left <= 0 then
-    finish_round(act.state.preset_min)
+  local s = act.state
+  if s.phase == "done" then
+    -- 再来一次沿用本轮预设，不带入临时加时，也不先发布空闲态。
+    dismiss_alert()
+    s = preset_state(s.preset_min)
+  end
+  if s.left <= 0 then
+    finish_round(s.preset_min)
     return
   end
   local last_tick = tonumber(ffi.C.GetTickCount64())
-  act:set { phase = "running" }
+  s.phase = "running"
+  act:set(s)
   tick = island.every(1000, function()
     -- 保留不足一秒的余量；消息泵延迟或系统唤醒后一次补齐经过的整秒。
     local now = tonumber(ffi.C.GetTickCount64())
@@ -167,33 +167,48 @@ local function step_seconds()
 end
 
 local function on_add_step()
-  dismiss_done()
   local s = act.state
   -- 超大步长或多次加时后，剩余时间仍须能用 Lua number 精确减去一秒。
   local left = math.min(s.left + step_seconds(), max_seconds)
   act:set { left = left, total = math.max(s.total, left) }
 end
 
-local function done_view(minutes)
-  return p.alert {
-    size = "s", icon = "Bell", color = cfg.accent,
+local function done_view(minutes, kind)
+  local spec = {
+    icon = "Bell", color = cfg.accent,
     title = "计时结束", subtitle = minutes .. " 分钟预设", status = ui.text("计时结束"),
-    trailing = ui.hstack { spacing = p.gap.controls,
-      ui.button(ui.symbol("Refresh"), start_countdown, { key = "again" }),
-      ui.button(ui.symbol("Dismiss"), dismiss_done, { key = "dismiss" }),
-    },
   }
+  if kind == "activity" then
+    spec.size = "m"
+    spec.bottom = p.actions {
+      { key = "again", label = "再来一次", on_click = start_countdown },
+      { key = "dismiss", label = "知道了", on_click = on_reset, accent = cfg.accent },
+    }
+    local view = p.activity(spec)
+    view.active = true
+    return view
+  end
+  spec.size = "s"
+  spec.trailing = ui.hstack { spacing = p.gap.controls,
+    ui.button(ui.symbol("Refresh"), start_countdown, { key = "again", accessible_name = "再来一次" }),
+    ui.button(ui.symbol("Dismiss"), on_reset, { key = "dismiss", accessible_name = "知道了" }),
+  }
+  return p.alert(spec)
 end
 
-show_done = function(minutes)
+finish_round = function(minutes)
+  cancel_tick()
+  -- 横幅超时或被抑制不算确认；按需模式也要保留岛上的处理入口。
+  act:set { phase = "done", left = 0 }
   done_alert = island.alert {
-    id = "done", channel = "done", accent = cfg.accent,
+    id = "done", channel = "done", duration = 30, accent = cfg.accent,
     on_end = function() done_alert = nil end,
-    view = function() return done_view(minutes) end,
+    view = function() return done_view(minutes, "alert") end,
   }
 end
 
 local function timer_view(s)
+  if s.phase == "done" then return done_view(s.preset_min, "activity") end
   local time, vertical = fmt_time(s.left)
   local running, paused = s.phase == "running", s.phase == "paused"
   local icon = paused and "Pause" or "Timer"
@@ -244,7 +259,7 @@ island.preview(function(request)
     s.phase, s.left = "running", math.floor(s.total / 2)
     return { view = timer_view(s), accent = cfg.accent }
   elseif request.kind == "alert" and request.channel == "done" then
-    return { view = done_view(cfg.minutes), accent = cfg.accent }
+    return { view = done_view(cfg.minutes, "alert"), accent = cfg.accent }
   end
 end)
 
@@ -259,7 +274,6 @@ island.on("unload", cancel_tick)
 island.on("settings", function(next_cfg)
   local s = act and act.state or preset_state(next_cfg.minutes)
   if next_cfg.minutes ~= cfg.minutes and at_preset(s) then
-    dismiss_done()
     s = preset_state(next_cfg.minutes)
   end
   local accent_changed = cfg.accent ~= next_cfg.accent
