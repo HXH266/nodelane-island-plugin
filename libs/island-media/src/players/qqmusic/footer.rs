@@ -1,0 +1,549 @@
+//! 底栏定位移植自 Melos 的 QQMusicProgress.cs、QQMusicFooterReader.cs（MIT，Copyright (c) 2026 AmorFate）。
+//! https://github.com/Yourkaikai/Melos/tree/main/src/AFMediaBar/Classes/Services/Media
+//! 参考 ClearDesk 的 QQMusicSeek.cs（MIT，Copyright (c) 2026 visual-life）。
+//! https://github.com/visual-life/ClearDesk/blob/main/src/QQMusicSeek.cs
+use crate::players::window::{Dpi, can_locate_bar, owns, prepare_click};
+use std::time::{Duration, Instant};
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
+    Graphics::Gdi::ClientToScreen,
+    System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+    UI::{
+        Accessibility::{
+            CUIAutomation8, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition,
+            IUIAutomationElement, TreeScope_Children, UIA_BoundingRectanglePropertyId,
+            UIA_CONTROLTYPE_ID, UIA_ControlTypePropertyId, UIA_CustomControlTypeId as CUSTOM,
+            UIA_GroupControlTypeId as GROUP, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+            UIA_PaneControlTypeId as PANE, UIA_ProcessIdPropertyId,
+            UIA_SliderControlTypeId as SLIDER, UIA_TextControlTypeId as TEXT,
+            UIA_WindowControlTypeId as WINDOW,
+        },
+        HiDpi::GetDpiForWindow,
+        WindowsAndMessaging::{
+            CWP_SKIPINVISIBLE, ChildWindowFromPointEx, GetClientRect, IsWindowVisible,
+            SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SendMessageTimeoutW, WM_NULL,
+        },
+    },
+};
+
+fn clock(text: &str) -> Option<u32> {
+    fn number(s: &str, max: u32) -> Option<u32> {
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok().filter(|&n| n <= max)
+    }
+    let (prefix, seconds) = text.trim().rsplit_once(':')?;
+    if seconds.len() != 2 {
+        return None;
+    }
+    // 长音频也可能只显示累计分钟；有小时字段时分钟不能进位。
+    let minutes = match prefix.split_once(':') {
+        Some((h, m)) => number(h, 24)? * 60 + number(m, 59)?,
+        None => number(prefix, 1440)?,
+    };
+    Some(minutes * 60 + number(seconds, 59)?)
+}
+
+fn matches_duration(text: &str, duration: f64) -> bool {
+    // 不同版本按截断或四舍五入显示整秒，不能笼统放宽到前后各一秒。
+    duration.is_finite()
+        && duration > 0.
+        && clock(text)
+            .is_some_and(|s| f64::from(s) == duration.floor() || f64::from(s) == duration.round())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Layout {
+    origin: POINT,
+    width: i32,
+    height: i32,
+    dpi: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Hit {
+    point: POINT,
+    pub step: f64,
+    pub landing: f64,
+}
+
+impl Layout {
+    fn read(host: HWND, pid: u32) -> Option<Self> {
+        let mut origin = POINT::default();
+        let mut rect = RECT::default();
+        // SAFETY: 在 TXGui 的 DPI 上下文读取客户区，移动、缩放、隐藏或更换窗口都使旧坐标失效。
+        unsafe {
+            if !owns(host, pid) || !IsWindowVisible(host).as_bool() || !can_locate_bar(host) {
+                return None;
+            }
+            GetClientRect(host, &mut rect).ok()?;
+            let dpi = GetDpiForWindow(host);
+            (rect.right > 0
+                && rect.bottom > 0
+                && dpi > 0
+                && ClientToScreen(host, &mut origin).as_bool())
+            .then_some(Self {
+                origin,
+                width: rect.right,
+                height: rect.bottom,
+                dpi,
+            })
+        }
+    }
+
+    fn client(&self, r: RECT) -> Option<RECT> {
+        // UIA 返回屏幕坐标，副屏原点可为负。异常的提供方矩形不能回绕到客户区内。
+        Some(RECT {
+            left: r.left.checked_sub(self.origin.x)?,
+            top: r.top.checked_sub(self.origin.y)?,
+            right: r.right.checked_sub(self.origin.x)?,
+            bottom: r.bottom.checked_sub(self.origin.y)?,
+        })
+    }
+
+    fn dock(&self, r: RECT) -> bool {
+        // 只向下查覆盖底部的宽容器，排除侧栏和底栏上方的歌曲列表。
+        let w = f64::from(r.right) - f64::from(r.left);
+        let h = f64::from(r.bottom) - f64::from(r.top);
+        w >= 100.
+            && h > 5.
+            && f64::from(r.bottom) >= f64::from(self.height) * 0.9
+            && r.top < self.height
+            && (h < f64::from(self.height) * 0.5 || w >= f64::from(self.width) * 0.35)
+    }
+
+    fn inside(&self, r: RECT) -> bool {
+        0 <= r.left
+            && r.left < r.right
+            && r.right <= self.width
+            && 0 <= r.top
+            && r.top < r.bottom
+            && r.bottom <= self.height
+    }
+
+    fn brackets(&self, first: RECT, last: RECT) -> bool {
+        self.inside(first)
+            && self.inside(last)
+            && last.left - first.right >= 100
+            && first.top.max(last.top) < first.bottom.min(last.bottom)
+            && f64::from(last.bottom) >= f64::from(self.height) * 0.75
+    }
+
+    // QQ 22.92 实测按逻辑像素命中：两端各留 5 DIP，首尾圆心都算一个刻度。
+    // 例如 150% 下 288 像素宽的条实际只有 181 个间隔，先量化再换回客户区坐标。
+    fn steps(&self, width: i32) -> f64 {
+        (f64::from(width) * 96. / f64::from(self.dpi)).round() - 11.
+    }
+
+    fn point(&self, first: RECT, bar: RECT, last: RECT, ratio: f64, duration: f64) -> Option<Hit> {
+        let row = (f64::from(bar.top) + f64::from(bar.bottom)) * 0.5;
+        if !self.brackets(first, last)
+            || !self.inside(bar)
+            || !(0.0..=1.0).contains(&ratio)
+            || bar.left < first.right
+            || bar.right > last.left
+            || row < f64::from(self.height) * 0.75
+            || row < f64::from(first.top.max(last.top))
+            || row > f64::from(first.bottom.min(last.bottom))
+        {
+            return None;
+        }
+        let width = bar.right - bar.left;
+        let steps = self.steps(width);
+        if width < 100 || f64::from(width) <= f64::from(last.left - first.right) * 0.6 || steps < 1.
+        {
+            return None;
+        }
+        // 半刻度时换算顺序会影响取整。点击坐标与回执判定必须用同一格。
+        let tick = (ratio * steps).round();
+        let step = duration / steps;
+        let dip = 5. + tick;
+        let x = bar
+            .left
+            .checked_add((dip * f64::from(self.dpi) / 96.).round() as i32)?;
+        let y = (row.round_ties_even() as i32).min(bar.bottom - 1);
+        (x <= i32::from(i16::MAX) && y <= i32::from(i16::MAX)).then_some(Hit {
+            point: POINT { x, y },
+            step,
+            landing: step * tick,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Node {
+    element: IUIAutomationElement,
+    kind: UIA_CONTROLTYPE_ID,
+    rect: RECT,
+}
+
+fn covers(r: RECT, p: POINT) -> bool {
+    (r.left..r.right).contains(&p.x) && (r.top..r.bottom).contains(&p.y)
+}
+
+// TXGui 在同一个 HWND 内绘制弹层。逆序沿父链回溯，点上只允许进度条和它的祖先。
+fn unobstructed(boxes: &[(Option<usize>, RECT)], mut owner: Option<usize>, p: POINT) -> bool {
+    for (i, &(parent, r)) in boxes.iter().enumerate().rev() {
+        let hit = covers(r, p);
+        if hit != (owner == Some(i)) {
+            return false;
+        }
+        if hit {
+            owner = parent;
+        }
+    }
+    owner.is_none()
+}
+
+fn volume(name: &str) -> bool {
+    name.contains("音量") || name.to_ascii_lowercase().contains("volume")
+}
+
+struct Reader {
+    uia: IUIAutomation2,
+    view: IUIAutomationCondition,
+    cache: IUIAutomationCacheRequest,
+    host: HWND,
+    pid: u32,
+    layout: Layout,
+    deadline: Instant,
+}
+
+impl Reader {
+    fn open(host: HWND, pid: u32) -> Option<Self> {
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let layout = Layout::read(host, pid)?;
+        // SAFETY: 调用线程已初始化 COM，引用仅在本次手势内使用。TXGui 无响应时不进入 UIA。
+        unsafe {
+            let response = SendMessageTimeoutW(
+                host,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+                120,
+                None,
+            );
+            if response.0 == 0 || !owns(host, pid) {
+                return None;
+            }
+            let uia: IUIAutomation2 =
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+            let view = uia.ControlViewCondition().ok()?;
+            let cache = uia.CreateCacheRequest().ok()?;
+            for property in [
+                UIA_ControlTypePropertyId,
+                UIA_BoundingRectanglePropertyId,
+                UIA_IsOffscreenPropertyId,
+                UIA_IsEnabledPropertyId,
+                UIA_ProcessIdPropertyId,
+            ] {
+                cache.AddProperty(property).ok()?;
+            }
+            Some(Self {
+                uia,
+                view,
+                cache,
+                host,
+                pid,
+                layout,
+                deadline,
+            })
+        }
+    }
+
+    fn budget(&self) -> Option<()> {
+        // 定位和发前复核共用截止时间；同步调用只占剩余预算，不另起可能滞留的线程。
+        let ms = self
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(300) as u32;
+        if ms == 0 {
+            return None;
+        }
+        // SAFETY: 超时只作用于本次创建的 UIA 客户端。
+        unsafe {
+            self.uia.SetConnectionTimeout(ms).ok()?;
+            self.uia.SetTransactionTimeout(ms).ok()
+        }
+    }
+
+    fn children(&self, parent: &IUIAutomationElement, remaining: &mut usize) -> Option<Vec<Node>> {
+        self.budget()?;
+        // SAFETY: 只批量缓存同级控件，按实际返回数量扣减。截断或枚举失败时无法证明唯一性。
+        unsafe {
+            let items = parent
+                .FindAllBuildCache(TreeScope_Children, &self.view, &self.cache)
+                .ok()?;
+            let count = items.Length().ok()?;
+            *remaining = remaining.checked_sub(usize::try_from(count).ok()?)?;
+            (0..count)
+                .map(|i| {
+                    let element = items.GetElement(i).ok()?;
+                    let kind = element.CachedControlType().ok()?;
+                    // 保留隐藏节点的顺序，不把原本不相邻的两个时钟拼成一排。
+                    let rect = if element.CachedIsOffscreen().ok()?.as_bool() {
+                        RECT::default()
+                    } else {
+                        self.layout
+                            .client(element.CachedBoundingRectangle().ok()?)?
+                    };
+                    Some(Node {
+                        element,
+                        kind,
+                        rect,
+                    })
+                })
+                .collect()
+        }
+    }
+
+    fn name(&self, node: &Node) -> Option<String> {
+        self.budget()?;
+        // SAFETY: 只向几何结构匹配的同进程控件请求名字，避免逐个跨进程查询整棵树。
+        unsafe {
+            if node.element.CachedProcessId().ok()? as u32 != self.pid
+                || !node.element.CachedIsEnabled().ok()?.as_bool()
+            {
+                return None;
+            }
+            String::from_utf16(&node.element.CurrentName().ok()?).ok()
+        }
+    }
+
+    fn slider(&self, group: &Node, remaining: &mut usize) -> Option<Node> {
+        // 新版直接公开 Slider，旧版 Pane 下才是实际控件；不从多个子控件中择一。
+        if volume(&self.name(group)?) {
+            return None;
+        }
+        if group.kind == SLIDER {
+            return Some(group.clone());
+        }
+        let children = self.children(&group.element, remaining)?;
+        let [control] = children.as_slice() else {
+            return None;
+        };
+        let label = self.name(control)?;
+        match control.kind {
+            PANE if label.is_empty() => Some(control.clone()),
+            SLIDER if !volume(&label) => Some(control.clone()),
+            _ => None,
+        }
+    }
+
+    fn find(&self, duration: f64, ratio: f64, verify: Option<POINT>) -> Option<(Node, Hit)> {
+        if Layout::read(self.host, self.pid)? != self.layout {
+            return None;
+        }
+        self.budget()?;
+        // SAFETY: 从已核实归属的窗口开始，绝不查询前台或桌面命中的其他应用。
+        let root = unsafe { self.uia.ElementFromHandle(self.host) }.ok()?;
+        let mut stack = vec![(root, None)];
+        let mut remaining = 450;
+        let mut boxes = Vec::new();
+        let mut found = None;
+        while let Some((parent, owner)) = stack.pop() {
+            let children = self.children(&parent, &mut remaining)?;
+            for (i, node) in children.iter().enumerate() {
+                // 初查要在整个底栏判重。复核时只沿原落点查控件和遮挡，缩短发前窗口。
+                if verify.is_some_and(|p| !covers(node.rect, p)) {
+                    continue;
+                }
+                let id = Some(boxes.len());
+                boxes.push((owner, node.rect));
+                if matches!(node.kind, PANE | SLIDER)
+                    && i > 0
+                    && let Some([first, _, last]) = children.get(i - 1..=i + 1)
+                    && first.kind == TEXT
+                    && last.kind == TEXT
+                    && self.layout.brackets(first.rect, last.rect)
+                    && matches_duration(&self.name(last)?, duration)
+                    && clock(&self.name(first)?).is_some_and(|s| f64::from(s) <= duration.ceil())
+                {
+                    let bar = self.slider(node, &mut remaining)?;
+                    let hit = self
+                        .layout
+                        .point(first.rect, bar.rect, last.rect, ratio, duration)?;
+                    if found.replace((id, bar, hit)).is_some() {
+                        return None;
+                    }
+                } else if matches!(node.kind, PANE | GROUP | CUSTOM | WINDOW)
+                    && self.layout.dock(node.rect)
+                {
+                    stack.push((node.element.clone(), id));
+                }
+            }
+        }
+        let (owner, bar, hit) = found?;
+        unobstructed(&boxes, owner, hit.point).then_some((bar, hit))
+    }
+
+    fn current(&self, point: POINT) -> bool {
+        // SAFETY: 向 TXGui 主窗投递。只要可见子窗覆盖该点就放弃，不受其他应用遮住主窗影响。
+        Layout::read(self.host, self.pid) == Some(self.layout)
+            && unsafe { ChildWindowFromPointEx(self.host, point, CWP_SKIPINVISIBLE) == self.host }
+            && Instant::now() < self.deadline
+    }
+}
+
+pub(super) fn prepare(
+    host: HWND,
+    pid: u32,
+    duration: f64,
+    ratio: f64,
+) -> Option<(Hit, impl FnOnce() -> bool)> {
+    if !duration.is_finite() || duration <= 0. || !(0.0..=1.0).contains(&ratio) {
+        return None;
+    }
+    let dpi = Dpi::enter(host)?;
+    let reader = Reader::open(host, pid)?;
+    let (bar, hit) = reader.find(duration, ratio, None)?;
+    let point = hit.point;
+    if !reader.current(point) {
+        return None;
+    }
+    // 即使异步读取 SMTC 和悬停期间出现同窗弹层，也只对原控件按下。
+    let click = prepare_click(pid, (host, LPARAM(((point.y << 16) | point.x) as isize)))?;
+    let (now, at) = reader.find(duration, ratio, Some(point))?;
+    reader.budget()?;
+    // SAFETY: 同一 UIA 客户端内比较两次命中的控件身份。
+    if at != hit
+        || now.rect != bar.rect
+        || now.kind != bar.kind
+        || !unsafe { reader.uia.CompareElements(&bar.element, &now.element) }
+            .ok()?
+            .as_bool()
+    {
+        return None;
+    }
+    Some((hit, move || {
+        let _dpi = dpi;
+        reader.current(point) && click()
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLIENT: Layout = Layout {
+        origin: POINT { x: -1500, y: -850 },
+        width: 1200,
+        height: 800,
+        dpi: 120,
+    };
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn only_whole_clocks_matching_the_recording_are_accepted() {
+        assert_eq!(clock(" 01:03:08 "), Some(3788));
+        assert_eq!(clock("63:08"), Some(3788));
+        assert_eq!(clock("0:00"), Some(0));
+        for bad in [
+            "+3:08",
+            "3:8",
+            "03:60",
+            "1:60:00",
+            "25:00:00",
+            "1441:00",
+            "03:08 / 04:02",
+            "1::08",
+            "1:2:3:04",
+            "999999999999:00",
+        ] {
+            assert_eq!(clock(bad), None, "{bad}");
+        }
+        assert!(matches_duration("03:07", 187.72));
+        assert!(matches_duration("3:08", 187.5));
+        for duration in [187.49, 189., 0., f64::NAN, f64::INFINITY] {
+            assert!(!matches_duration("3:08", duration));
+        }
+    }
+
+    #[test]
+    fn negative_monitor_and_fractional_dpi_use_thumb_centers() {
+        let bar = CLIENT.client(rect(-1230, -105, -569, -95)).unwrap();
+        let first = rect(208, 740, 260, 760);
+        let last = rect(940, 740, 1000, 760);
+        for (ratio, x) in [(0., 276), (0.5, 600), (1., 924)] {
+            assert_eq!(
+                CLIENT.point(first, bar, last, ratio, 240.).map(|h| h.point),
+                Some(POINT { x, y: 750 })
+            );
+        }
+        for ratio in [-0.1, 1.1, f64::NAN] {
+            assert_eq!(CLIENT.point(first, bar, last, ratio, 240.), None);
+        }
+        assert!(CLIENT.client(rect(0, 0, i32::MAX, 1)).is_none());
+        let scaled = Layout { dpi: 144, ..CLIENT };
+        let bar = rect(270, 745, 558, 755);
+        let last = rect(570, 740, 620, 760);
+        assert_eq!(scaled.steps(288), 181.);
+        assert_eq!(
+            scaled.point(first, bar, last, 0.2, 240.).unwrap().point.x,
+            332
+        );
+        let half = scaled.point(first, bar, last, 0.5, 728.).unwrap();
+        assert_eq!(half.point.x, 414);
+        assert_eq!(half.landing, 91. * half.step);
+    }
+
+    #[test]
+    fn reject_sidebars_unrelated_rows_volume_and_unrepresentable_coordinates() {
+        assert!(CLIENT.dock(rect(160, 705, 1100, 800)));
+        assert!(!CLIENT.dock(rect(0, 0, 240, 800)));
+        assert!(!CLIENT.dock(rect(0, 0, 1200, 690)));
+        let first = rect(208, 740, 260, 760);
+        let last = rect(940, 740, 1000, 760);
+        assert!(!CLIENT.brackets(first, rect(940, 706, 1000, 726)));
+        for bar in [
+            rect(270, 710, 931, 720),
+            rect(270, 745, 405, 755),
+            rect(250, 745, 931, 755),
+            rect(270, 745, 931, 810),
+            rect(i32::MAX, 745, i32::MIN, 755),
+        ] {
+            assert_eq!(CLIENT.point(first, bar, last, 0.5, 240.), None);
+        }
+        assert!(volume("音量 40%") && volume("Volume"));
+        let wide = Layout {
+            width: 40000,
+            ..CLIENT
+        };
+        assert_eq!(
+            wide.point(
+                first,
+                rect(270, 745, 39000, 755),
+                rect(39010, 740, 39060, 760),
+                1.,
+                240.
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn only_the_slider_and_its_ancestors_can_cover_the_point() {
+        let mut boxes = vec![
+            (None, rect(0, 0, 1200, 800)),
+            (Some(0), rect(0, 0, 1200, 700)),
+            (Some(0), rect(0, 710, 1200, 800)),
+            (Some(2), rect(270, 745, 931, 755)),
+        ];
+        let point = POINT { x: 600, y: 750 };
+        assert!(unobstructed(&boxes, Some(3), point));
+        assert!(!unobstructed(&boxes, Some(3), POINT { x: 931, y: 750 }));
+        boxes.push((Some(0), rect(550, 620, 700, 760)));
+        assert!(!unobstructed(&boxes, Some(3), point));
+    }
+}

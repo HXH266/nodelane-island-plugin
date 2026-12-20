@@ -22,6 +22,7 @@ use crate::{
     callbacks::Callbacks,
     lua::Host,
     media::{Target, factory_call, read_stream},
+    players,
     runtime::{Apartment, Event, Wait, wait_op},
 };
 
@@ -58,23 +59,33 @@ impl Drop for Lookup {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Source {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
     Qq,
     Kugou,
     Netease,
     Lrclib,
 }
 
-fn lookup(track: &Target, duration: f64, stop: &Event) -> Result<String> {
-    let _apartment = Apartment::init(COINIT_MULTITHREADED)?;
-    let callbacks = Callbacks::new()?;
+fn sources(track: &Target) -> [Source; 4] {
     let mut sources = [Source::Qq, Source::Kugou, Source::Netease, Source::Lrclib];
     if track.title.is_ascii() && track.artist.is_ascii() {
         sources.rotate_right(1);
     }
+    // 播放器自己的曲库优先，其余来源沿用语言排序，每个来源只查一次。
+    if let Some(preferred) = players::preferred_lyrics(&track.app_id)
+        && let Some(index) = sources.iter().position(|&source| source == preferred)
+    {
+        sources[..=index].rotate_right(1);
+    }
+    sources
+}
+
+fn lookup(track: &Target, duration: f64, stop: &Event) -> Result<String> {
+    let _apartment = Apartment::init(COINIT_MULTITHREADED)?;
+    let callbacks = Callbacks::new()?;
     // 每个源的搜索和取词共用一次超时预算；命中即停，切歌或卸载时可中断等待。
-    for source in sources {
+    for source in sources(track) {
         let wait = Wait::new(&callbacks, Some(stop));
         wait.check()?;
         if let Some(lrc) = source.fetch(track, duration, &wait)
@@ -343,6 +354,23 @@ mod tests {
             app_id: String::new(),
             status: "playing".into(),
         }
+    }
+
+    #[test]
+    fn qq_uses_its_catalog_even_for_english_songs() {
+        use Source::*;
+        let mut track = Target {
+            title: "Yellow".into(),
+            artist: "Coldplay".into(),
+            ..song()
+        };
+        for app in ["Tencent.QQMusic", r"C:\Music\QQMusic.EXE", "QQ音乐"] {
+            track.app_id = app.into();
+            assert_eq!(sources(&track), [Qq, Lrclib, Kugou, Netease]);
+        }
+        track.app_id = "other.QQMusic.exe".into();
+        assert_eq!(sources(&track), [Lrclib, Qq, Kugou, Netease]);
+        assert_eq!(sources(&song()), [Qq, Kugou, Netease, Lrclib]);
     }
 
     #[test]

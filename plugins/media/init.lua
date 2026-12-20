@@ -3,7 +3,7 @@
 @id          media
 @name        正在播放
 @description 系统媒体播控、音量与同步歌词
-@version     0.5.0
+@version     0.6.0
 @author      NodeLane
 @api         1
 @min_host    0.4.7
@@ -28,12 +28,12 @@ default = true
 
 [compact_lyrics]
 type = "toggle"
-label = "收起时联网显示网易云歌词"
+label = "收起时联网显示歌词"
 default = false
 
 [cover_theme]
 type = "toggle"
-label = "跟随网易云封面配色和显示壁纸"
+label = "跟随封面配色并显示壁纸"
 default = true
 ==/Settings==
 
@@ -75,22 +75,19 @@ local function prepare(s)
     -- 旧版按钮不提供状态，不能沿用上一首的红心。
     s.like_known = s.can_like and s.liked ~= nil
     s.liked = s.can_like and s.liked == true
-    local app = s.app_id:lower():gsub("^.*[/\\]", ""):gsub("%.exe$", "")
-    local netease = s.netease_id or app == "cloudmusic" or app == "netease.cloudmusic"
-        or app == "neteasecloudmusic" or app == "网易云音乐"
-    s.themed = netease and cfg.cover_theme
-    -- 配置了便携版时，模块只从该目录补图。沿用其授权条件，关闭任一开关都不请求缩略图。
-    if netease and s.cover_url and os.getenv("ISLAND_CLOUDMUSIC_DIR") and not (cfg.online_lyrics and s.themed) then
+    s.themed = cfg.cover_theme and not s.is_video
+    -- cover_url 仅来自网易云日志。便携版须同时开启联网歌词和封面主题才可补图。
+    if s.cover_url and os.getenv("ISLAND_CLOUDMUSIC_DIR") and not (cfg.online_lyrics and s.themed) then
         s.cover_url = nil
     end
     s.can_lookup = cfg.online_lyrics and not s.is_video and s.duration > 0
         and (s.netease_id ~= false or (s.title ~= "" and s.artist ~= ""))
-    s.compact_lyrics = netease and cfg.online_lyrics and cfg.compact_lyrics and not s.is_video
+    s.compact_lyrics = cfg.compact_lyrics and s.can_lookup
     s.caption = timing.single_line(s.title ~= "" and s.title or "正在播放")
 end
 
 local function same_track(a, b)
-    return a.session_id == b.session_id and a.netease_id == b.netease_id and a.app_id == b.app_id
+    return a.netease_id == b.netease_id and a.app_id == b.app_id
         and a.title == b.title and a.artist == b.artist and a.album == b.album
 end
 
@@ -257,7 +254,9 @@ local function refresh(reason)
     local previous = act and act.state
     local missing = not s or s.status == "closed"
     if not missing then prepare(s) end
-    local same = previous and not missing and same_track(previous, s)
+    -- 窗口隐藏会撤销跳转并更新会话凭据，手势须失效，歌词仍可按曲目和时长复用。
+    local track = previous and not missing and same_track(previous, s)
+    local same = track and previous.session_id == s.session_id
     if seek_timer then
         -- 仅保护同一曲目的在途跳转，播放器回读接近目标后立即交还控制权。
         local expected = same and s.can_seek and s.duration == previous.duration
@@ -308,7 +307,7 @@ local function refresh(reason)
     s.like_busy = like_timer ~= nil
     s.track_id, s.details, s.show_lyrics = track_id, details, prefer_lyrics
     s.clock = island.clock { position_ms = s.position * 1000, rate = s.playback_rate }
-    s.lyrics = lyrics.update(s, same and previous, wants_lyrics(s), sync_clock)
+    s.lyrics = lyrics.update(s, track and previous, wants_lyrics(s), sync_clock)
     timing.locate(s, s)
     s.output = media.output() or false
     s.levels = same and s.playback_rate > 0 and s.output and s.output.volume > 0 and previous.levels or quiet
@@ -380,7 +379,7 @@ end
 island.preview(function(request)
     if request.kind ~= "activity" or request.channel ~= activity_id then return end
     local track = {
-        app_id = "cloudmusic.exe", title = "海岸线", artist = "岛屿乐队", album = "沿途",
+        title = "海岸线", artist = "岛屿乐队", album = "沿途",
         is_local_session = true, netease_id = "1", can_like = true, liked = true,
         track_id = 0, position = 96, duration = 243, playing = true, details = true,
         clock = island.clock { position_ms = 96000, rate = 0 },
@@ -414,9 +413,9 @@ island.on("presentation", function(id, mode)
     end
 end)
 island.on("settings", function(settings)
+    -- 补图回调捕获了旧主题；其余请求由 refresh 按新权限和可见性决定是否撤销。
+    if cfg.cover_theme ~= settings.cover_theme then cover.stop() end
     cfg = settings
-    lyrics.stop()
-    cover.stop()
     if act then refresh() end
 end)
 island.on("island.media", function() refresh() end)

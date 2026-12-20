@@ -65,7 +65,7 @@ fn discover_reads_the_media_header_settings_and_channel() {
         Some("系统媒体播控、音量与同步歌词")
     );
     assert_eq!(spec.author.as_deref(), Some("NodeLane"));
-    assert_eq!(spec.version, "0.5.0");
+    assert_eq!(spec.version, "0.6.0");
     assert_eq!(spec.api, 1);
     assert_eq!(spec.min_host.as_deref(), Some("0.4.7"));
     assert_eq!(
@@ -318,25 +318,25 @@ function media.current()
     local liked
     if scenario == "liked" or scenario == "liked-resumed" then liked = true end
     if scenario == "netease:123" then liked = false end
-    local cloud = id or scenario == "buffering"
-    local cover = scenario == "png" and png or (scenario == "corrupt" and "bad PNG" or nil)
+    local qq = scenario:match("^qq:")
+    local cover = (qq or scenario == "png") and png or (scenario == "corrupt" and "bad PNG" or nil)
     if scenario:match("^large:") then
         local file = assert(io.open(island.native("cover.bmp"), "rb"))
         cover = file:read("*a")
         file:close()
-        cloud = true
     end
     return {
         title = art and "海岸线（巡演现场特别纪念版）" or unnamed and "" or (scenario == "pending" and "新歌")
             or scenario:match("^track:(.+)$") or scenario:match("^large:(.+)$") or "夜航",
         artist = unnamed and "" or scenario == "id-only" and "  " or "林声", album = scenario == "untitled" and "" or "潮汐",
-        app_id = cloud and "cloudmusic.exe" or (other and "player.b" or "player.a"), playing = playing,
+        app_id = qq and "QQMusic.exe" or (id or scenario == "buffering") and "cloudmusic.exe"
+            or (other and "player.b" or "player.a"), playing = playing,
         netease_id = id, is_local_session = standalone, can_like = standalone and scenario ~= "no-like", liked = liked,
         playback_rate = playing and scenario ~= "buffering" and (scenario == "double" and 2 or 1) or 0,
         session_id = other and "b" or ((scenario == "session-before-event" or scenario == "other-session"
-            or scenario == "liked-resumed") and "c" or "a"),
+            or scenario == "liked-resumed" or scenario == "qq:readonly") and "c" or "a"),
         status = scenario == "changing" and "changing" or (playing and "playing" or (scenario == "closed" and "closed" or "paused")),
-        is_video = scenario == "video",
+        is_video = scenario == "video" or scenario == "qq:video",
         cover = id and not art and png or cover,
         cover_url = art and ("https://covers.example/" .. art .. ".jpg"),
         position = position, duration = tonumber(scenario:match("^duration:(%d+)$"))
@@ -344,7 +344,8 @@ function media.current()
         can_play = scenario ~= "toggle-paused", can_pause = scenario ~= "no_toggle" and scenario ~= "toggle-only",
         can_toggle = scenario ~= "no_toggle" and scenario ~= "paused",
         can_previous = scenario ~= "no_previous", can_next = scenario ~= "no_next",
-        can_seek = scenario == "seekable" or scenario == "seek-denied" or scenario == "seek-paused" or scenario == "track:新歌",
+        can_seek = scenario == "seekable" or scenario == "seek-denied" or scenario == "seek-paused"
+            or scenario == "track:新歌" or scenario == "qq:seekable",
     }
 end
 for _, name in ipairs({"previous", "toggle", "next", "play", "pause", "seek", "like"}) do
@@ -656,6 +657,18 @@ fn assert_folded(snapshot: &ActivitySnapshot, can_expand_details: bool) -> Layou
     layout
 }
 
+fn assert_cover(layout: &Layout, themed: bool) {
+    assert!(matches!(primitive(layout, "cover").paint, Paint::Image(..)));
+    let background = layout
+        .primitives
+        .iter()
+        .find(|p| p.path.slot == Slot::Background);
+    assert_eq!(background.is_some(), themed);
+    if let Some(image) = background {
+        assert!(matches!(image.paint, Paint::Image(..)));
+    }
+}
+
 #[test]
 fn album_images_follow_the_current_source_and_ignore_late_replies() {
     let p = Playback::start();
@@ -809,12 +822,7 @@ fn compact_lyrics_follow_netease_timing_and_keep_controls_on_the_right_track() {
     assert!(matches!(&primitive(&long, "title").paint, Paint::Text(run)
         if run.text.content.as_ref() == "这是一句 必须滚动才能完整显示的长歌词" && run.natural_width > primitive(&long, "title").rect.width
         && matches!(run.text.scroll, Some(TextScroll::Progress(_)))));
-    assert!(
-        controls
-            .primitives
-            .iter()
-            .any(|b| b.path.slot == Slot::Background && matches!(b.paint, Paint::Image(..)))
-    );
+    assert_cover(&controls, true);
     assert!(
         !controls
             .primitives
@@ -844,16 +852,81 @@ fn compact_lyrics_follow_netease_timing_and_keep_controls_on_the_right_track() {
     assert!(has_text(&compact(&offline, None), "夜航"));
     let layout = expanded(&offline);
     assert!(has_text(&layout, "已关闭联网歌词"));
-    assert!(matches!(
-        primitive(&layout, "cover").paint,
-        Paint::Image(..)
-    ));
-    assert!(
-        !layout
-            .primitives
-            .iter()
-            .any(|b| b.path.slot == Slot::Background)
+    assert_cover(&layout, false);
+}
+
+#[test]
+fn qq_smtc_uses_system_art_and_shared_lyrics_as_seek_support_changes() {
+    // 同名同封面切到 QQ 音乐，浅合并不能沿用网易云编号、喜欢状态或控件。
+    let mut p = Playback::with_session("liked", Clock::Virtual, "");
+    p.present(Some(Presentation::Compact));
+    p.session("qq:seekable");
+    p.advance(300);
+    assert!(!p.trace().contains("lookup "));
+    let mut settings = p.host.plugins()[0].settings.clone();
+    settings.insert("compact_lyrics".into(), true.into());
+    settings.insert("cover_theme".into(), false.into());
+    p.apply(settings.clone());
+    p.advance(300);
+    assert_cover(&expanded(&p.snapshot()), false);
+    assert!(p.trace().contains("lookup island.media.lyrics.1 夜航"));
+
+    // 切换配色不应打断在途的多源查询，收起和展开共用本次结果。
+    settings.insert("cover_theme".into(), true.into());
+    p.apply(settings);
+    let long = "这是一句需要水平滚动才能显示完整的歌词";
+    p.send(
+        "island.media.lyrics.1",
+        Some(&format!("[01:00]{long}\n[01:30]尾声")),
     );
+    p.sync();
+    let single = compact(&p.snapshot(), None);
+    let Paint::Text(run) = &primitive(&single, "title").paint else {
+        panic!()
+    };
+    assert_eq!(run.text.content.as_ref(), long);
+    assert!(matches!(run.text.scroll, Some(TextScroll::Progress(_))));
+    let accent = run.text.color.unwrap();
+    assert_ne!(accent, DEFAULT_ACCENT);
+    bars(&single, accent);
+
+    p.present(Some(Presentation::Expanded));
+    let controls = expanded(&p.snapshot());
+    assert_cover(&controls, true);
+    assert!(!controls.primitives.iter().any(|b| matches!(&b.id,
+        NodeId::Stable(Identity::Key(k)) if k.0.contains(":like"))));
+    p.slide(&controls, "2:seek", 0.75);
+    let jumped = expanded(&p.snapshot());
+    assert!(p.trace().contains("seek 93.75"));
+    assert!(
+        matches!(&primitive(&jumped, "2:line:2").paint, Paint::Text(t)
+        if t.text.content.as_ref() == "尾声" && t.text.color == Some(accent))
+    );
+    p.session("qq:readonly");
+    p.advance(300);
+    let readonly = expanded(&p.snapshot());
+    assert!(has_text(&readonly, "尾声"));
+    assert!(matches!(
+        primitive(&readonly, "bar").paint,
+        Paint::Progress(_)
+    ));
+    p.slide(&controls, "2:seek", 0.5);
+    assert_eq!(p.trace().matches("control seek").count(), 1);
+
+    // 同一会话改报视频时保留原图，撤掉主题和歌词；下一首时长未到也不查词。
+    p.present(Some(Presentation::Compact));
+    p.session("qq:video");
+    p.advance(300);
+    let video = p.snapshot();
+    assert!(has_text(&compact(&video, None), "夜航"));
+    let video = expanded(&video);
+    assert!(has_text(&video, "暂无同步歌词"));
+    assert_cover(&video, false);
+    p.session("pending");
+    p.advance(300);
+    let trace = p.trace();
+    assert_eq!(trace.matches("lookup island").count(), 1);
+    assert!(!trace.contains("direct ") && !trace.contains("fetch "));
 }
 
 #[test]
@@ -1760,7 +1833,7 @@ fn route_page(p: &Playback, stage: &mut Stage<Monospace>, now: Duration) {
 #[test]
 fn next_lyric_scrolls_up_from_its_previous_position_while_growing() {
     let p = Playback::start();
-    p.session("plain");
+    p.session("qq:readonly");
     p.present(Some(Presentation::Expanded));
     p.advance(300);
     p.send(

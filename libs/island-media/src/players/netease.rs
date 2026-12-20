@@ -2,7 +2,10 @@
 //! netease-cloudmusic-detector、Wisland v1.3.0 的 services/netease.py（MIT，随包附许可）。
 mod cleardesk;
 
-use super::{Bridge, LocalControl, LocalTarget, Playback, Profile, STANDARD, Supplement};
+use super::{
+    Bridge, Check, Identity, LocalControl, LocalTarget, Playback, Profile, STANDARD, Supplement,
+    window,
+};
 use crate::{
     media::{Command, Manager, Source, State, Track, changed},
     timeline::{Timeline, now},
@@ -174,7 +177,7 @@ impl Log {
         let resource = song.resource;
         let client = self.client(song)?;
         let (host, pid) = client.host()?;
-        let layout = !song.trial && cleardesk::can_locate_bar(host);
+        let layout = !song.trial && window::can_locate_bar(host);
         let at = now();
         if refresh
             || self.probe.as_ref().is_none_or(|p| {
@@ -409,19 +412,15 @@ struct Target {
 }
 
 impl LocalControl for Target {
-    fn identity(&self) -> (u32, u32, u64) {
-        (self.resource.pid, self.ui_pid, self.resource.id)
+    fn identity(&self) -> Identity {
+        Identity::Resource {
+            pid: self.resource.pid,
+            ui_pid: self.ui_pid,
+            id: self.resource.id,
+        }
     }
 
-    fn matches(&self, native: &Track, local: &Track) -> bool {
-        self.resource.matches(native, local)
-    }
-
-    fn control(
-        &self,
-        command: Command,
-        check: &dyn Fn(&Track, &str) -> Result<()>,
-    ) -> Result<bool> {
+    fn control(&self, command: Command, check: Check<'_>) -> Result<bool> {
         let resource = self.resource;
         let (host, pid) = self
             .client
@@ -452,6 +451,9 @@ impl LocalControl for Target {
         };
         let Command::Seek(seconds) = command else {
             // 查询按钮身份与可用性排在系统校验后，防止投递给刚变成其他动作的控件。
+            let Check::Local(check) = check else {
+                return Ok(false);
+            };
             check(&track, clock.status())?;
             let Some(invoke) = controls.prepare_button(pid, command, timeline.rate > 0.) else {
                 return Ok(false);
@@ -467,7 +469,16 @@ impl LocalControl for Target {
         let post = controls
             .prepare_seek(pid, ratio)
             .ok_or_else(|| Error::new(E_FAIL, "NetEase seek bar unavailable or covered"))?;
-        check(&track, clock.status())?;
+        match check {
+            Check::Local(check) => check(&track, clock.status())?,
+            Check::System(system) => {
+                // 日志时钟仅用于补缺，原生时间轴恢复后必须重新选择跳转方式。
+                let (native, sample) = system.read_seek()?;
+                if sample.duration > 0. || !resource.matches(&native, &track) {
+                    return Err(changed());
+                }
+            }
+        }
         validate(&mut events)?;
         Ok(post())
     }
@@ -975,6 +986,7 @@ impl Song {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::players::LocalAccess;
     use std::{fs, io::Write};
 
     fn event(at: u32, message: &str) -> String {
@@ -1601,7 +1613,7 @@ mod tests {
             seek: local,
             cover_url: image,
             song_id,
-        } = adapter.resolve(&track, false, native, 0., false, false);
+        } = adapter.resolve(&track, LocalAccess::Seek, native, 0., false, false);
         assert_eq!(song_id, Some(75));
         assert_eq!(
             image.as_deref(),
@@ -1615,11 +1627,18 @@ mod tests {
             artist: track.artist.clone(),
             ..Track::default()
         };
-        let mismatch = adapter.resolve(&other, false, Default::default(), 0., true, false);
+        let mismatch = adapter.resolve(
+            &other,
+            LocalAccess::Seek,
+            Default::default(),
+            0.,
+            true,
+            false,
+        );
         assert!(mismatch.cover_url.is_none() && mismatch.song_id.is_none());
         assert!(mismatch.seek.is_none() && mismatch.timeline.duration == 0.);
         other.app_id = "other.cloudmusic.exe".into();
-        adapter.resolve(&other, false, native, 0., false, false);
+        adapter.resolve(&other, LocalAccess::Seek, native, 0., false, false);
         assert!(adapter.signals().next().is_none(), "切换应用释放旧订阅");
         drop(adapter);
         // 加载事件已滑出冷启动范围，但长驻监听与播控须继续使用同一个锚点。

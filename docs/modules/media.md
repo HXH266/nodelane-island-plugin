@@ -31,12 +31,16 @@
 | 播放器 | 处理方式 |
 | --- | --- |
 | 网易云音乐 | 从本机日志补充缺失的进度或专辑图地址；没有系统会话时也可识别播放状态并调用客户端控件。 |
-| QQ 音乐 | 在客户端设置中开启系统媒体传输控制。忽略过旧的时间戳，切歌时丢弃上一首残留的进度。 |
+| QQ 音乐 | 需在客户端设置中开启系统媒体控制（SMTC）。忽略过旧的时间戳和切歌残留进度；有时间轴但系统不允许跳转时，借用可见主窗的播放栏。 |
 | 汽水音乐 | 在系统歌词模式下从 Artist 还原稳定的曲名和歌手，避免每句都识别成切歌。 |
 | Spotify | 识别桌面版和商店版，按稀疏的有效时间戳推算中途接入时的位置。 |
 | Apple Music | 识别桌面版和商店版，吸收整秒采样的抖动。 |
 
-网易云的本地播控移植自 [ClearDesk v2.4.6](https://github.com/visual-life/ClearDesk/tree/v2.4.6/src)（MIT）的 `MusicAccessibility`、`NetEaseMusic` 和 `WindowPeek.PostClick`。通过 Windows 无障碍接口调用同组的上一首、播放/暂停、下一首按钮，跳转只接受附近的「播放进度调节」。发送前复核进程、曲目编号、时长、当前会话和实际命中控件。命令失败后重新检测能力，不重发命令。
+**QQ 音乐**的跳转参考 [ClearDesk 的 QQMusicSeek](https://github.com/visual-life/ClearDesk/blob/a305c01c05a41c50063f24c765b29d4674ad61c3/src/QQMusicSeek.cs) 和 [Melos 的 QQMusicProgress 等实现](https://github.com/Yourkaikai/Melos/tree/ec8e03a52a3b9ffa97dc885fe61a5b854225a3dc/src/AFMediaBar/Classes/Services/Media)（均为 MIT）。仅对正在播放或暂停的非视频会话，核实 `QQMusic.exe` 进程、唯一主窗、曲名和歌手。通过窗口事件更新 `can_seek`，最小化或隐藏到托盘时撤销本地跳转，暂停时也能检测还原。仅在拖动松手时通过 UI Automation 查找底栏同排两个时钟之间的唯一进度条，复核总时长、布局、当前会话和权限后发送一次后台点击。主窗被其他应用覆盖也可操作，不移动鼠标或切换前台。控件不存在、布局过期或探测超时则跳转失败。常规播控和时间轴始终来自 SMTC。
+
+QQ 音乐 22.92 在暂停时点击进度条会自动续播。插件仅在此次操作后的 850 毫秒内，收到同一会话、同一曲目的新进度且确认已跳到目标附近时，通过 SMTC 请求一次暂停。播放状态以客户端回报为准，不重发点击。
+
+**网易云音乐**的本地播控移植自 [ClearDesk v2.4.6](https://github.com/visual-life/ClearDesk/tree/v2.4.6/src)（MIT）的 `MusicAccessibility`、`NetEaseMusic` 和 `WindowPeek.PostClick`。通过 Windows 无障碍接口调用同组的上一首、播放/暂停、下一首按钮，跳转只接受附近的「播放进度调节」。发送前复核进程、曲目编号、时长、当前会话和实际命中控件。命令失败后重新检测能力，不重发命令。
 
 本地跳转精度受进度条宽度和客户端取整影响。试听片段只显示实际片段进度。最小化、控件缺失或被客户端弹层遮挡时不发送点击；按钮能力单独判断。插件不重启客户端、不还原最小化窗口。
 
@@ -52,7 +56,7 @@
 
 扩展播放器时，在 `libs/island-media/src/players.rs` 的 `PLAYERS` 中登记完整标识，按需配置元数据整理和校时参数。未登记的应用走通用 SMTC。应用标识和校时方式参考 [MusicEdgeX](https://github.com/leavestring/MusicEdgeX) 和 [taskbar-lyrics-displayer](https://github.com/H0308/taskbar-lyrics-displayer)。
 
-专有规则放在 `players/` 下的对应模块。`Bridge` 从播放器的 SMTC 属性中提取编号并判断两条会话是否同曲。`Supplement` 提供本地事件和补读间隔：有系统会话时，`matched()` 一次返回同一曲目的时间轴、跳转目标、封面和歌词编号；没有系统会话时，`standalone()` 提供本地快照。`LocalControl` 按日志进程、窗口进程和资源编号绑定操作，发送前复核目标。
+专有规则放在 `players/` 下的对应模块。`Bridge` 从播放器的 SMTC 属性中提取编号并判断两条会话是否同曲。`Supplement` 提供本地事件和补读间隔：有系统会话时，`matched()` 一次返回同一曲目的时间轴、跳转目标、封面和歌词编号；没有系统会话时，`standalone()` 提供本地快照。仅补跳转的播放器在 `Profile.window_seek` 登记窗口绑定，不替换系统时间轴。两种跳转共用 `LocalControl`，发送前复核目标。
 
 ## 输出设备
 
@@ -69,7 +73,7 @@
 
 `current()` 的可选字段 `netease_id` 是网易云本地播放资源或增强会话的十进制歌曲编号字符串。普通 SMTC 借用同曲日志补进度或封面时也可取得编号，不能将它作为播控凭据。[正在播放](../examples/plugins.md#正在播放)仅在允许联网匹配时查询歌词：优先用该编号异步获取 LRC 和 YRC，未取得歌词且曲名、歌手齐全时再使用下面的多源查询。
 
-`lyrics(state, event)` 要求正时长和独立事件名。启动成功返回 `true`，失败返回 `nil, err`。`island.on(event, fn)` 收到整首 UTF-8 LRC 字符串，未命中或查询失败时收到空串。`state.is_video` 表示播放器明确标记为视频。
+`lyrics(state, event)` 要求正时长和独立事件名。QQ 音乐会话优先查 QQ 音乐曲库，纯英文歌也一样；未命中再尝试其余来源。启动成功返回 `true`，失败返回 `nil, err`。`island.on(event, fn)` 收到整首 UTF-8 LRC 字符串，未命中或查询失败时收到空串。`state.is_video` 表示播放器明确标记为视频。
 
 新查询会替换旧查询，`lyrics(nil)` 主动取消并回收线程。先取消旧事件订阅，避免消费已入队的回执。[正在播放](../examples/plugins.md)演示了切歌与歌词页的处理。
 

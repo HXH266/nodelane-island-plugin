@@ -1,6 +1,6 @@
 pub(crate) mod bridge;
 
-use std::{ffi::c_void, ptr, sync::Arc};
+use std::{ffi::c_void, ptr, sync::Arc, time::Instant};
 
 use windows::{
     Foundation::IReference,
@@ -8,6 +8,7 @@ use windows::{
         GlobalSystemMediaTransportControlsSession,
         GlobalSystemMediaTransportControlsSessionManager,
         GlobalSystemMediaTransportControlsSessionMediaProperties,
+        GlobalSystemMediaTransportControlsSessionPlaybackInfo as PlaybackInfo,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
         GlobalSystemMediaTransportControlsSessionTimelineProperties as TimelineProperties,
         IGlobalSystemMediaTransportControlsSessionManagerStatics as ManagerStatics,
@@ -24,7 +25,7 @@ use windows::{
 };
 
 use crate::{
-    players::{self, Adapter, LocalTarget},
+    players::{self, Adapter, Check, LocalAccess, LocalTarget},
     runtime::{Wait, nullable, required, wait_op},
     timeline::{Sample, TICKS_PER_SECOND, Timeline, now},
 };
@@ -67,17 +68,17 @@ pub(crate) struct Target {
 impl Target {
     pub fn check(&self, same_session: bool, track: &Track, status: &str) -> Result<()> {
         // 进度和封面异步更新，不改变播控对象；播放状态变化会改变切换命令的含义。
-        if !same_session
-            || self.app_id != track.app_id
-            || self.title != track.title
-            || self.artist != track.artist
-            || self.album != track.album
-            || self.status != status
-            || status == "closed"
-        {
+        if !same_session || !self.matches(track) || self.status != status || status == "closed" {
             return Err(changed());
         }
         Ok(())
+    }
+
+    fn matches(&self, track: &Track) -> bool {
+        self.app_id == track.app_id
+            && self.title == track.title
+            && self.artist == track.artist
+            && self.album == track.album
     }
 }
 
@@ -86,7 +87,7 @@ pub(crate) fn changed() -> Error {
 }
 
 // 同一应用可同时播放多份相同曲目。用原管理器和会话的 COM 身份区分，不向 Lua 暴露指针。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Source {
     System(Manager, Session, Option<u64>, Option<LocalTarget>),
     Local(Manager, LocalTarget),
@@ -256,29 +257,24 @@ pub(crate) fn snapshot(
                 || !old.artist.is_empty() && !track.artist.is_empty() && old.artist != track.artist)
     });
     let rate = if status == "playing" {
-        playback
-            .PlaybackRate()
-            .and_then(|r| r.Value())
-            .ok()
-            .filter(|&v| v.is_finite() && v > 0. && v <= 16.)
-            .unwrap_or(1.)
+        playback_rate(&playback)
     } else {
         0.
     };
+    let native_seek = sample.duration > 0. && controls.IsPlaybackPositionEnabled()?;
     let players::Playback {
         timeline,
-        seek,
+        seek: local_seek,
         cover_url,
         song_id,
     } = cache.adapter.resolve(
         &track,
-        is_video,
+        LocalAccess::for_session(is_video, status, native_seek),
         sample,
         rate,
         switched,
         playback_update.is_none(),
     );
-    let local_seek = seek.filter(|_| matches!(status, "playing" | "paused"));
     // 补充源先切歌会暂时匹配不上旧标题；即使缺少下一次属性通知也再读一次。
     cache.recheck = switched
         || cache.track.is_none() && track.title.is_empty()
@@ -289,10 +285,7 @@ pub(crate) fn snapshot(
         cache.track = Some(track.clone());
     }
 
-    let can_seek = local_seek.is_some()
-        || sample.duration > 0.
-            && timeline.duration > 0.
-            && controls.IsPlaybackPositionEnabled()?;
+    let can_seek = native_seek && timeline.duration > 0. || local_seek.is_some();
     Ok(Some(State {
         // 同名歌曲也可能是不同版本。编号变化时同时更新 Lua 的动作身份。
         source: Source::System(manager.clone(), session.clone(), track.song_id, local_seek),
@@ -313,6 +306,15 @@ pub(crate) fn snapshot(
         can_seek,
         timeline,
     }))
+}
+
+pub(crate) fn playback_rate(playback: &PlaybackInfo) -> f64 {
+    playback
+        .PlaybackRate()
+        .and_then(|r| r.Value())
+        .ok()
+        .filter(|&v| v.is_finite() && v > 0. && v <= 16.)
+        .unwrap_or(1.)
 }
 
 fn status_name(status: PlaybackStatus) -> Result<&'static str> {
@@ -399,6 +401,73 @@ pub(crate) fn read_stream(
     Ok((!bytes.is_empty()).then_some(bytes))
 }
 
+pub(crate) struct SystemControl<'a> {
+    manager: &'a Manager,
+    pub session: &'a Session,
+    song_id: Option<u64>,
+    pub target: &'a Target,
+    pub wait: &'a Wait<'a>,
+}
+
+impl SystemControl<'_> {
+    // 元数据读取可能异步等待，读完再核对当前会话与状态，不重新读取封面。
+    fn track(&self) -> Result<Track> {
+        let (track, _) = metadata(self.session, self.wait)?;
+        if track.song_id != self.song_id || !self.target.matches(&track) {
+            return Err(changed());
+        }
+        Ok(track)
+    }
+
+    fn playback(&self, current: &Session, expected: &str) -> Result<PlaybackInfo> {
+        self.wait.check()?;
+        let playback = required(self.session.GetPlaybackInfo())?;
+        if expected == "closed"
+            || status_name(playback.PlaybackStatus()?)? != expected
+            || session(self.manager)?.as_ref() != Some(current)
+        {
+            return Err(changed());
+        }
+        Ok(playback)
+    }
+
+    pub fn read_seek(&self) -> Result<(Track, Sample)> {
+        let track = self.track()?;
+        let sample = self.seek_sample(&track)?;
+        Ok((track, sample))
+    }
+
+    pub fn seek_sample(&self, track: &Track) -> Result<Sample> {
+        let info = self.playback(self.session, &self.target.status)?;
+        let sample = sample(self.session)?;
+        let access = LocalAccess::for_session(
+            track.is_video || video(info.PlaybackType()),
+            &self.target.status,
+            sample.duration > 0. && info.Controls()?.IsPlaybackPositionEnabled()?,
+        );
+        if access != LocalAccess::Seek {
+            return Err(changed());
+        }
+        Ok(sample)
+    }
+
+    pub fn restore_pause(&self, confirmed: Sample, deadline: Instant) -> Result<bool> {
+        let track = self.track()?;
+        let info = self.playback(self.session, "playing")?;
+        // 只允许纠正刚刚确认的自动续播，二次拖动或新曲目的采样不再属于本次操作。
+        if self.target.status != "paused"
+            || track.is_video
+            || video(info.PlaybackType())
+            || !info.Controls()?.IsPauseEnabled()?
+            || sample(self.session)? != confirmed
+            || Instant::now() >= deadline
+        {
+            return Ok(false);
+        }
+        wait_op!(self.wait, self.session.TryPauseAsync())
+    }
+}
+
 pub(crate) fn control(
     source: &Source,
     command: Command,
@@ -410,16 +479,18 @@ pub(crate) fn control(
         Source::Local(manager, local) => {
             // 查找控件时可能已有其他播放器接管系统播控，不能把旧手势发给后台应用。
             return local
-                .control(command, &|track, status| {
-                    wait.check()?;
-                    target.check(session(manager)?.is_none(), track, status)
-                })
+                .control(
+                    command,
+                    Check::Local(&|track, status| {
+                        wait.check()?;
+                        target.check(session(manager)?.is_none(), track, status)
+                    }),
+                )
                 .map(Some);
         }
         #[cfg(test)]
         Source::Fixture(_) => return crate::lua::fixture::send(source, command, target),
     };
-    // 读取元数据可能异步等待。等待读取完成后再核对当前会话，不重新读取封面。
     let Some(current) = session(manager)? else {
         return Ok(None);
     };
@@ -428,36 +499,23 @@ pub(crate) fn control(
     {
         return Err(changed());
     }
-    // 查找本地控件时可能切歌；两种路径都在准备好发送时才读取并核对曲目。
-    let validate = || -> Result<_> {
-        let (track, _) = metadata(bound, wait)?;
-        let playback = required(bound.GetPlaybackInfo())?;
-        target.check(
-            track.song_id == song_id && session(manager)?.as_ref() == Some(&current),
-            &track,
-            status_name(playback.PlaybackStatus()?)?,
-        )?;
-        Ok((track, playback))
+    let system = SystemControl {
+        manager,
+        session: bound,
+        song_id,
+        target,
+        wait,
     };
     if matches!(command, Command::Seek(_))
         && let Some(local) = local
     {
-        return local
-            .control(command, &|logged, _| {
-                let (track, info) = validate()?;
-                if &current != bound
-                    || !local.matches(&track, logged)
-                    || track.is_video
-                    || video(info.PlaybackType())
-                    || sample(bound)?.duration > 0.
-                {
-                    return Err(changed());
-                }
-                Ok(())
-            })
-            .map(Some);
+        if &current != bound {
+            return Err(changed());
+        }
+        return local.control(command, Check::System(system)).map(Some);
     }
-    let (_, playback) = validate()?;
+    system.track()?;
+    let playback = system.playback(&current, &target.status)?;
     wait_op!(
         wait,
         match command {

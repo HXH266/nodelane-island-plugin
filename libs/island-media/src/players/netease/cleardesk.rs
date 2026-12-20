@@ -3,29 +3,26 @@
 //! 对应 MusicAccessibility.cs、NetEaseMusic.cs 和 WindowPeek.PostClick。
 use crate::{
     media::Command,
+    players::window::{
+        self, Dpi, alive, can_locate_bar, owner, owns, prepare_click, process, same_path,
+    },
     runtime::Apartment,
     timeline::{TICKS_PER_SECOND, now, utc_ticks},
 };
 use std::{
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::OwnedHandle,
     ptr,
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::{FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_TIMEOUT, WPARAM},
-        Globalization::{CSTR_EQUAL, CompareStringOrdinal},
+        Foundation::{HWND, LPARAM, POINT, RECT},
         Graphics::Gdi::{ClientToScreen, ScreenToClient},
         System::{
             Com::{COINIT_APARTMENTTHREADED, IDispatch},
             Diagnostics::ToolHelp::{
                 CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
                 TH32CS_SNAPPROCESS,
-            },
-            Threading::{
-                GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
-                WaitForSingleObject,
             },
             Variant::{VARIANT, VT_I4},
         },
@@ -35,33 +32,17 @@ use windows::{
                 ROLE_SYSTEM_BUTTONMENU, ROLE_SYSTEM_GROUPING, ROLE_SYSTEM_PUSHBUTTON,
                 ROLE_SYSTEM_STATICTEXT, WindowFromAccessibleObject,
             },
-            HiDpi::{
-                DPI_AWARENESS_CONTEXT, GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext,
-            },
             Input::KeyboardAndMouse::IsWindowEnabled,
             WindowsAndMessaging::{
                 CWP_SKIPINVISIBLE, ChildWindowFromPointEx, EnumChildWindows, FindWindowExW,
-                GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsChild, IsHungAppWindow,
-                IsIconic, OBJID_CLIENT, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_LBUTTONDOWN,
-                WM_LBUTTONUP, WM_MOUSEMOVE,
+                GetClientRect, IsChild, IsHungAppWindow, OBJID_CLIENT,
             },
         },
     },
-    core::{BOOL, HSTRING, Interface, Owned, PWSTR, Type, w},
+    core::{BOOL, HSTRING, Interface, Owned, Type, w},
 };
 
 const SEEK_BAR: &str = "播放进度调节";
-
-fn owner(window: HWND) -> u32 {
-    let mut owner = 0;
-    // SAFETY: 不解引用窗口句柄，失效时系统返回 0。
-    unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
-    owner
-}
-
-fn owns(window: HWND, pid: u32) -> bool {
-    owner(window) == pid
-}
 
 fn document(window: HWND) -> Option<IAccessible> {
     let mut obj = ptr::null_mut();
@@ -317,10 +298,8 @@ pub(super) fn window() -> Option<HWND> {
 }
 
 pub(super) fn caption(host: HWND) -> Option<(String, String)> {
-    let mut buf = [0; 512];
-    // SAFETY: GetWindowTextW 最多写入 buf 容量。按 NetEaseMusic.ParseTitle 从最后一个分隔符切分。
-    let len = unsafe { GetWindowTextW(host, &mut buf) } as usize;
-    let text = String::from_utf16(&buf[..len]).ok()?;
+    // 按 NetEaseMusic.ParseTitle 从最后一个分隔符切分。
+    let text = window::caption(host)?;
     let (title, artist) = text.rsplit_once(" - ")?;
     let (title, artist) = (title.trim(), artist.trim());
     (!title.is_empty() && !artist.is_empty()).then(|| (title.into(), artist.into()))
@@ -339,59 +318,6 @@ fn parent_pid(pid: u32) -> Option<u32> {
             Process32NextW(*snapshot, &mut entry).ok()?;
         }
         Some(entry.th32ParentProcessID)
-    }
-}
-
-fn alive(process: &OwnedHandle) -> bool {
-    // SAFETY: 零等待原进程句柄；即使系统复用了 PID，旧句柄也不会重新变成运行中。
-    unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 0) == WAIT_TIMEOUT }
-}
-
-fn image_matches(path: &[u16], image: Option<&[u16]>) -> bool {
-    if let Some(expected) = image {
-        // SAFETY: 便携版按 Windows 不区分大小写的完整 UTF-16 路径比较，不能只匹配文件名。
-        return unsafe { CompareStringOrdinal(path, expected, true) == CSTR_EQUAL };
-    }
-    let name = path
-        .rsplit(|&c| c == b'\\' as u16)
-        .next()
-        .unwrap_or_default();
-    String::from_utf16_lossy(name).eq_ignore_ascii_case(super::APP)
-}
-
-fn process(pid: u32, image: Option<&[u16]>) -> Option<(OwnedHandle, i64, HSTRING)> {
-    let mut path = vec![0; 32768];
-    let mut len = path.len() as u32;
-    let mut created = FILETIME::default();
-    // SAFETY: 只查询映像和创建时间，接管本次打开的句柄，保留到绑定失效或命令结束。
-    unsafe {
-        let handle = OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-            false,
-            pid,
-        )
-        .ok()?;
-        let process = OwnedHandle::from_raw_handle(handle.0);
-        QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(path.as_mut_ptr()),
-            &mut len,
-        )
-        .ok()?;
-        if !image_matches(&path[..len as usize], image) {
-            return None;
-        }
-        GetProcessTimes(
-            handle,
-            &mut created,
-            &mut FILETIME::default(),
-            &mut FILETIME::default(),
-            &mut FILETIME::default(),
-        )
-        .ok()?;
-        let start = (i64::from(created.dwHighDateTime) << 32) | i64::from(created.dwLowDateTime);
-        alive(&process).then(|| (process, start, HSTRING::from_wide(&path[..len as usize])))
     }
 }
 
@@ -427,7 +353,7 @@ pub(super) struct Client {
 
 impl Client {
     pub(super) fn open(pid: u32, image: Option<&[u16]>) -> Option<Self> {
-        let (log, created, path) = process(pid, image)?;
+        let (log, created, path) = process(pid, super::APP, image)?;
         // 仅便携版允许日志进程的直接父进程持有主窗。父 PID 可能已被复用，须同路径且先创建。
         let parent = if image.is_some() {
             Some(parent_pid(pid)?)
@@ -435,7 +361,7 @@ impl Client {
             None
         };
         let ui = parent.and_then(|id| {
-            let (process, start, _) = process(id, image)?;
+            let (process, start, _) = process(id, super::APP, image)?;
             (start <= created).then_some(process)
         });
         let started = now() - (utc_ticks() - created) as f64 / TICKS_PER_SECOND;
@@ -459,7 +385,7 @@ impl Client {
     }
 
     pub(super) fn matches_path(&self, app_id: &str) -> bool {
-        image_matches(&self.image, Some(&HSTRING::from(app_id.replace('/', "\\"))))
+        same_path(&self.image, &HSTRING::from(app_id.replace('/', "\\")))
     }
 
     pub(super) fn host(&self) -> Option<(HWND, u32)> {
@@ -470,15 +396,6 @@ impl Client {
         let (host, pid) = unique_window(windows.map(|h| (h, owner(h))), self.pid, self.parent)?;
         (self.running() && (pid == self.pid || self.ui.as_ref().is_some_and(alive)))
             .then_some((host, pid))
-    }
-}
-
-pub(super) fn can_locate_bar(host: HWND) -> bool {
-    // SAFETY: 最小化时 CEF 没有可靠的坐标，按钮的无障碍动作仍可用。
-    unsafe {
-        !IsIconic(host).as_bool()
-            && IsWindowEnabled(host).as_bool()
-            && !IsHungAppWindow(host).as_bool()
     }
 }
 
@@ -633,12 +550,7 @@ impl Controls {
         })
         .take(4)
         .find_map(|region| self.search.seek_bar(&region, 3))?;
-        // SAFETY: 换算和发送鼠标消息都必须处于播放器的 DPI 上下文。
-        let previous = unsafe { SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(host)) };
-        if previous.0.is_null() {
-            return None;
-        }
-        let dpi = Dpi(previous);
+        let dpi = Dpi::enter(host)?;
         let point = Bounds::read(&bar)?.point(ratio)?;
         let mut view = HWND::default();
         // SAFETY: 从具名进度条取得所属 CEF 视图，命中时另行核对进程和子窗。
@@ -652,7 +564,8 @@ impl Controls {
         Some(move || {
             let _dpi = dpi;
             // 复核期间窗口可能移动或出现弹层，只向仍命中原位置的子窗投递。
-            hit_test() == Some(hit) && post_click(pid, hit)
+            can_locate_bar(host)
+                && prepare_click(pid, hit).is_some_and(|click| hit_test() == Some(hit) && click())
         })
     }
 }
@@ -718,15 +631,6 @@ fn hits_bar(window: HWND, point: POINT) -> Option<bool> {
     }
 }
 
-struct Dpi(DPI_AWARENESS_CONTEXT);
-
-impl Drop for Dpi {
-    fn drop(&mut self) {
-        // SAFETY: 不跨线程，无论命中失败、曲目变化还是发送完成，都恢复原来的 DPI。
-        unsafe { SetThreadDpiAwarenessContext(self.0) };
-    }
-}
-
 // WindowPeek.PostClick：沿播放器自身的子窗逐级命中，不依赖桌面前台窗口或移动系统鼠标。
 fn locate(host: HWND, pid: u32, view: HWND, point: POINT) -> Option<(HWND, LPARAM)> {
     let mut target = host;
@@ -766,22 +670,6 @@ fn locate(host: HWND, pid: u32, view: HWND, point: POINT) -> Option<(HWND, LPARA
         }
     }
     None
-}
-
-fn post_click(pid: u32, (target, at): (HWND, LPARAM)) -> bool {
-    // SAFETY: 发送前逐次确认目标子窗仍属于同一进程。
-    let send = |msg, keys| {
-        if !owns(target, pid) {
-            return false;
-        }
-        unsafe { SendMessageTimeoutW(target, msg, keys, at, SMTO_ABORTIFHUNG, 500, None).0 != 0 }
-    };
-    if !send(WM_MOUSEMOVE, WPARAM(0)) {
-        return false;
-    }
-    // 即使按下超时也尝试在原窗口释放，避免留下拖动状态。
-    let down = send(WM_LBUTTONDOWN, WPARAM(1));
-    send(WM_LBUTTONUP, WPARAM(0)) && down
 }
 
 #[cfg(test)]
@@ -877,11 +765,11 @@ mod tests {
         let expected = HSTRING::from(r"C:\便携版\cloudmusic.exe");
         let same = HSTRING::from(r"c:\便携版\CloudMusic.EXE");
         let other = HSTRING::from(r"D:\便携版\cloudmusic.exe");
-        assert!(image_matches(&same, Some(&expected)));
-        assert!(!image_matches(&other, Some(&expected)));
-        assert!(image_matches(&other, None));
+        assert!(same_path(&same, &expected));
+        assert!(!same_path(&other, &expected));
         let pid = std::process::id();
-        assert!(process(pid, Some(&expected)).is_none());
+        assert!(process(pid, "cloudmusic.exe", None).is_none());
+        assert!(process(pid, "cloudmusic.exe", Some(&expected)).is_none());
         // 用测试自身的映像验证真实的路径、父 PID 查询和旧日志拒绝边界。
         let exe = HSTRING::from(std::env::current_exe().unwrap().as_path());
         let client = Client::open(pid, Some(&exe)).unwrap();

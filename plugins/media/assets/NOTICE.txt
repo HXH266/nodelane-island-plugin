@@ -6,10 +6,18 @@ NetEase Cloud Music log preload and playback state:
 https://github.com/AsamiAkito/wisland/blob/v1.3.0/wisland/services/netease.py
 Copyright (c) 2026 wisland contributors
 
-NetEase Cloud Music accessible controls (Rust port of MusicAccessibility.cs,
-NetEaseMusic.cs and WindowPeek.cs from ClearDesk v2.4.6):
+NetEase Cloud Music accessible controls and background clicks (Rust port of
+MusicAccessibility.cs, NetEaseMusic.cs and WindowPeek.cs from ClearDesk v2.4.6):
 https://github.com/visual-life/ClearDesk/tree/v2.4.6/src
+QQ Music seek bar (QQMusicSeek.cs):
+https://github.com/visual-life/ClearDesk/blob/a305c01c05a41c50063f24c765b29d4674ad61c3/src/QQMusicSeek.cs
 Copyright (c) 2026 visual-life
+
+QQ Music window matching, seek bar detection and pause confirmation (adapted
+from Melos QQMusicPlaybackMode.cs, QQMusicTrackPreview.cs, QQMusicProgress.cs,
+QQMusicFooterReader.cs and QQMusicSeekConfirmation.cs):
+https://github.com/Yourkaikai/Melos/tree/ec8e03a52a3b9ffa97dc885fe61a5b854225a3dc/src/AFMediaBar/Classes/Services/Media
+Copyright (c) 2026 AmorFate
 
 MIT License
 

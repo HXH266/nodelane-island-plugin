@@ -1,11 +1,14 @@
 //! 适配入口：普通播放器只登记 SMTC 标识和校时参数；独有数据源放到同名子模块。
 mod netease;
+mod qqmusic;
+mod window;
 
 use std::{fmt::Debug, sync::Arc};
 use windows::{Win32::Foundation::HANDLE, core::Result};
 
 use crate::{
-    media::{Command, Manager, MediaProperties, State, Track},
+    lyrics,
+    media::{Command, Manager, MediaProperties, State, SystemControl, Track},
     timeline::{Calibration, Clock, Sample, Timeline, now, utc_ticks},
 };
 
@@ -21,6 +24,8 @@ struct Profile {
     normalize: Option<fn(&mut Track)>,
     calibration: Calibration,
     supplement: Option<OpenSupplement>,
+    window_seek: Option<fn(&Track, f64) -> Option<WindowSeek>>,
+    lyrics: Option<lyrics::Source>,
     bridge: Option<Bridge>,
 }
 
@@ -32,20 +37,14 @@ const STANDARD: Profile = Profile {
         max_age: f64::INFINITY,
     },
     supplement: None,
+    window_seek: None,
+    lyrics: None,
     bridge: None,
 };
 
 static PLAYERS: &[Profile] = &[
     netease::PROFILE,
-    Profile {
-        ids: &["qqmusic", "tencent.qqmusic", "QQ音乐"],
-        // QQ 音乐在恢复播放时可能给新位置附上过期时间戳。
-        calibration: Calibration {
-            tolerance: 0.35,
-            max_age: 2.,
-        },
-        ..STANDARD
-    },
+    qqmusic::PROFILE,
     Profile {
         ids: &["汽水音乐", "sodamusic", "qishui", "qishuimusic"],
         normalize: Some(soda_metadata),
@@ -91,6 +90,10 @@ fn profile(id: &str) -> &'static Profile {
 
 pub fn has_bridge(app: &str) -> bool {
     profile(app).bridge.is_some()
+}
+
+pub fn preferred_lyrics(app: &str) -> Option<lyrics::Source> {
+    profile(app).lyrics
 }
 
 pub fn same_song(current: &Track, other: &Track) -> bool {
@@ -139,27 +142,71 @@ fn soda_metadata(track: &mut Track) {
 // 只跨线程传递曲目身份和播控实现；窗口、无障碍对象在执行时重新获取。
 pub type LocalTarget = Arc<dyn LocalControl>;
 
+#[derive(PartialEq)]
+pub enum Identity {
+    Resource {
+        pid: u32,
+        ui_pid: u32,
+        id: u64,
+    },
+    Window {
+        pid: u32,
+        created: i64,
+        duration: f64,
+    },
+}
+
+// 独立播放用本地曲目校验快照；借用跳转必须反过来核对最新系统曲目和原生时长。
+pub enum Check<'a> {
+    Local(&'a dyn Fn(&Track, &str) -> Result<()>),
+    System(SystemControl<'a>),
+}
+
 pub trait LocalControl: Debug + Send + Sync {
-    fn identity(&self) -> (u32, u32, u64);
-    fn matches(&self, native: &Track, local: &Track) -> bool;
-    fn control(&self, command: Command, check: &dyn Fn(&Track, &str) -> Result<()>)
-    -> Result<bool>;
+    fn identity(&self) -> Identity;
+    fn control(&self, command: Command, check: Check<'_>) -> Result<bool>;
 }
 
 impl PartialEq for dyn LocalControl {
     fn eq(&self, other: &Self) -> bool {
-        // 日志进程和窗口进程可能不同；任一切换都要让旧手势失效。
+        // 进程、资源或跳转比例所依据的时长改变时撤销旧手势。
         self.identity() == other.identity()
     }
 }
-
-impl Eq for dyn LocalControl {}
 
 pub struct Playback {
     pub timeline: Timeline,
     pub seek: Option<LocalTarget>,
     pub cover_url: Option<Arc<str>>,
     pub song_id: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalAccess {
+    Disabled,
+    ReadOnly,
+    Seek,
+}
+
+impl LocalAccess {
+    // 快照和发送前复核共用同一规则。时长只决定从哪里取进度，不代表系统支持跳转。
+    pub fn for_session(is_video: bool, status: &str, native_seek: bool) -> Self {
+        if is_video {
+            Self::Disabled
+        } else if native_seek || !matches!(status, "playing" | "paused") {
+            Self::ReadOnly
+        } else {
+            Self::Seek
+        }
+    }
+}
+
+// 记住已探测的时长。进程未找到时不监听，窗口隐藏时只监听还原，不授予跳转。
+#[derive(Default)]
+struct WindowSeek {
+    pid: Option<u32>,
+    duration: f64,
+    target: Option<LocalTarget>,
 }
 
 // 时间轴、跳转目标、封面和歌词编号必须来自同一份已匹配的快照，不能在两次读日志之间切歌。
@@ -182,6 +229,7 @@ trait Supplement {
 pub struct Adapter {
     clock: Clock,
     sources: Vec<(&'static Profile, Box<dyn Supplement>)>,
+    window: WindowSeek,
 }
 
 impl Adapter {
@@ -208,10 +256,14 @@ impl Adapter {
         self.clock.possible_switch(sample, now())
     }
 
+    pub fn window_pid(&self) -> Option<u32> {
+        self.window.pid
+    }
+
     pub fn resolve(
         &mut self,
         track: &Track,
-        is_video: bool,
+        access: LocalAccess,
         sample: Sample,
         rate: f64,
         switched: bool,
@@ -222,7 +274,8 @@ impl Adapter {
         let mut cover_url = None;
         let mut song_id = track.song_id;
         let need_timeline = sample.duration == 0.;
-        let needs_source = !is_video && (need_timeline || track.cover.is_none());
+        let needs_source =
+            access != LocalAccess::Disabled && (need_timeline || track.cover.is_none());
         self.sources
             .retain(|(p, _)| needs_source && std::ptr::eq(*p, profile));
         if needs_source {
@@ -237,6 +290,10 @@ impl Adapter {
             // 单独补图不能覆盖原生时间轴，也不能授予本地跳转。
             if need_timeline {
                 self.clock = Clock::default();
+                self.window = WindowSeek::default();
+                if access != LocalAccess::Seek {
+                    matched.seek = None;
+                }
                 return matched;
             }
             cover_url = matched.cover_url;
@@ -250,9 +307,25 @@ impl Adapter {
             utc_ticks(),
             now,
         );
+        // 补跳转不替换 SMTC 时间轴。纯进度事件复用已绑定进程，切歌过渡期拒绝旧时长。
+        if !need_timeline
+            && access == LocalAccess::Seek
+            && timeline.duration == sample.duration
+            && let Some(bind) = profile.window_seek
+        {
+            if refresh || switched || self.window.duration != sample.duration {
+                // 探测失败也缓存到下次完整刷新，避免逐条进度通知重新枚举窗口。
+                self.window = bind(track, sample.duration).unwrap_or(WindowSeek {
+                    duration: sample.duration,
+                    ..Default::default()
+                });
+            }
+        } else {
+            self.window = WindowSeek::default();
+        }
         Playback {
             timeline,
-            seek: None,
+            seek: self.window.target.clone(),
             cover_url,
             song_id,
         }
@@ -299,7 +372,7 @@ mod tests {
             updated: 0,
         };
         song.cover = Some(vec![1]);
-        let playback = adapter.resolve(&song, false, native, 0., false, true);
+        let playback = adapter.resolve(&song, LocalAccess::Seek, native, 0., false, true);
         assert!(playback.seek.is_none());
         assert_eq!(playback.timeline.position_at(now()), 13.);
         assert!(

@@ -1,3 +1,5 @@
+mod window;
+
 use std::{
     collections::BTreeMap,
     ffi::{CStr, CString},
@@ -22,7 +24,7 @@ use crate::{
     callbacks::Callbacks,
     lua::Host,
     media::{self, Cache, Manager, Session, Source, State, bridge},
-    runtime::{Apartment, Event, Wait, wait_for, wait_handles},
+    runtime::{Apartment, Event, Wait, wait_for},
 };
 
 pub(crate) type Snapshot = Arc<std::result::Result<Option<State>, String>>;
@@ -248,7 +250,7 @@ impl Drop for Worker {
 
 type Revoke<S> = fn(&S, i64) -> Result<()>;
 
-struct Events<S> {
+pub(crate) struct Events<S> {
     source: S,
     tokens: Vec<(i64, Revoke<S>)>,
 }
@@ -281,7 +283,7 @@ impl<S> Drop for Events<S> {
     }
 }
 
-fn bind_session(
+pub(crate) fn bind_session(
     session: Session,
     callbacks: &Callbacks,
     changed: &Arc<Event>,
@@ -329,6 +331,7 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
     let mut cache = Cache::default();
     let mut reload = true;
     let mut recheck = Recheck::default();
+    let mut windows = window::Events::default();
     let mut handles = vec![
         stop.handle(),
         changed.handle(),
@@ -411,6 +414,8 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
         if stop.signaled() {
             return Ok(());
         }
+        // 首次探测与装好钩子之间可能错过还原事件，暂停时也补读一次。
+        cache.recheck |= windows.bind(cache.adapter.window_pid());
         if std::mem::take(&mut cache.recheck) {
             recheck.settle = Some(Instant::now() + SETTLE);
         }
@@ -440,7 +445,7 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
                     .adapter
                     .poll_ms(readback)
                     .unwrap_or(if retry { 3000 } else { INFINITE });
-            let event = wait_handles(&handles, timeout.min(interval));
+            let event = windows.wait(&handles, timeout.min(interval));
             if let Err(e) = &event
                 && e.code() == ERROR_TIMEOUT.to_hresult()
             {
@@ -460,6 +465,17 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
                     }
                     shared.notify(false, |name| host.post(name));
                     readback = true;
+                }
+                index if index == handles.len() => {
+                    // 最小化通知可能早于布局变更，合并一轮后再读。暂停时也不依赖播放事件。
+                    if windows.changed() {
+                        recheck
+                            .settle
+                            .get_or_insert_with(|| Instant::now() + SETTLE);
+                    }
+                    if recheck.deadline().is_some_and(|at| at <= Instant::now()) {
+                        break;
+                    }
                 }
                 index => {
                     cache.adapter.rearm(handles[index]);

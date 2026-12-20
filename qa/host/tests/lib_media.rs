@@ -718,6 +718,17 @@ fn live_music_session_keeps_time_between_events() -> Result {
 #[test]
 #[ignore = "手动验证网易云跳转：先暂停一首歌，按 ClearDesk 的四个位置跳转并尝试恢复原位置"]
 fn live_netease_seek_round_trip() -> Result {
+    live_seek_round_trip("cloudmusic.exe", 1.)
+}
+
+#[test]
+#[ignore = "手动验证 QQ 音乐跳转：开启 SMTC，暂停一首歌并保持主窗口展开，测试后尝试恢复原位置"]
+fn live_qqmusic_seek_round_trip() -> Result {
+    // 进度条按逻辑像素取整，暂停前还会短暂续播。
+    live_seek_round_trip("Tencent.QQMusic", 1.75)
+}
+
+fn live_seek_round_trip(app: &str, tolerance: f64) -> Result {
     let files = test_files()?;
     let vm = HostedVm::new(&files)?;
     vm.lua.load("sub = assert(media.watch())").exec()?;
@@ -727,7 +738,7 @@ fn live_netease_seek_round_trip() -> Result {
         .load(
             r#"
         song = assert(media.current())
-        assert(song.app_id == "cloudmusic.exe" and song.status == "paused" and not song.is_video)
+        assert(song.app_id == ... and song.status == "paused" and not song.is_video)
         assert(song.can_seek and song.duration > 20)
         assert(not media.seek(song, song.duration + 1))
         -- 同一会话的旧标题必须在投递前被拒绝。
@@ -739,20 +750,24 @@ fn live_netease_seek_round_trip() -> Result {
         return song.position, song.duration
     "#,
         )
-        .eval::<(f64, f64)>()?;
+        .call::<(f64, f64)>(app)?;
     let seek = |seconds: f64| -> Result {
         let start = Instant::now();
         vm.lua
             .load("assert(media.seek(song, ...))")
             .call::<()>(seconds)?;
         let sent = start.elapsed();
+        // QQ 音乐先短暂报 Playing，暂停位置还会在约 300 ms 后校正。
+        if app == "Tencent.QQMusic" {
+            thread::sleep(Duration::from_millis(450));
+        }
         loop {
-            let position = vm.lua.load(r#"
+            let (position, paused) = vm.lua.load(r#"
                 local s = assert(media.current())
-                assert(s.session_id == song.session_id and s.title == song.title and s.status == "paused")
-                return s.position
-            "#).eval::<f64>()?;
-            if (position - seconds).abs() < 1. {
+                assert(s.session_id == song.session_id and s.title == song.title and s.artist == song.artist)
+                return s.position, s.status == "paused"
+            "#).eval::<(f64, bool)>()?;
+            if paused && (position - seconds).abs() < tolerance {
                 eprintln!(
                     "target={seconds:.3}s actual={position:.3}s sent={sent:?} readback={:?}",
                     start.elapsed()

@@ -25,7 +25,7 @@
 ---@field can_previous boolean
 ---@field can_like boolean # The verified local player exposes a unique like button; not the current like state.
 ---@field liked? boolean # True if liked, false if unliked; nil for SMTC or when the local button does not report a state.
----@field can_seek boolean # Seekable SMTC timeline or a verified local player control.
+---@field can_seek boolean # Native seek or a local target. QQ Music's fallback requires its visible, non-minimized player window.
 
 ---@class IslandMediaOutput
 ---@field id string # Opaque default playback endpoint ID.
@@ -47,7 +47,8 @@
 ---@field set_volume fun(id: string, level: number): IslandMediaOutput?, string? # Set [0, 1] only if id is still the default; positive values unmute.
 local media = {}
 
----Post full UTF-8 LRC or "" to event asynchronously. Replaces the previous lookup; pass nil to cancel.
+---Post full UTF-8 LRC or "" to event asynchronously. QQ Music sessions try their own catalog first.
+---Replaces the previous lookup; pass nil to cancel.
 ---@overload fun(state: nil): boolean
 ---@param state IslandMediaState
 ---@param event string
