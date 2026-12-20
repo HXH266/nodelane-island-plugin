@@ -353,6 +353,7 @@ mod tests {
             session_id: 1,
             app_id: String::new(),
             status: "playing".into(),
+            liked: None,
         }
     }
 

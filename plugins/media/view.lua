@@ -131,12 +131,13 @@ local function controls_page(s, xl, timeline, accent, tint, actions)
             accent = clear, frame = frame })
     end
     local heart, speaker
-    if s.is_local_session and s.netease_id then
+    if s.supports_like then
         -- 只按客户端回读点亮红心，命令送达不代表喜欢成功。
         local icon = ui.symbol(s.liked and "HeartFill" or "Heart", {
             size = 22, color = s.liked and color.destructive or color.primary,
         })
-        heart = button(":like", s.liked and "在网易云取消喜欢" or "在网易云切换喜欢", icon, "like")
+        local name = s.liked and "取消喜欢" or (s.like_known and "喜欢" or "切换喜欢")
+        heart = button(":like", name, icon, "like")
     end
     if xl and s.output and timeline then
         local icon = ui.symbol(s.output.volume == 0 and "Mute" or "Volume", {

@@ -3,7 +3,7 @@
 @id          media
 @name        正在播放
 @description 系统媒体播控、音量与同步歌词
-@version     0.6.0
+@version     0.8.1
 @author      NodeLane
 @api         1
 @min_host    0.4.7
@@ -71,10 +71,11 @@ local function prepare(s)
     local id = s.netease_id
     s.netease_id = type(id) == "string" and #id <= 20 and id:match("^[1-9]%d*$") or false
     s.is_local_session = s.is_local_session == true
-    s.can_like = s.can_like == true
-    -- 旧版按钮不提供状态，不能沿用上一首的红心。
-    s.like_known = s.can_like and s.liked ~= nil
-    s.liked = s.can_like and s.liked == true
+    -- 展示、可操作和状态回读彼此独立；未知状态不能沿用上一首的红心。
+    s.supports_like = s.supports_like == true
+    s.can_like = s.supports_like and s.can_like == true
+    s.like_known = s.supports_like and type(s.liked) == "boolean"
+    s.liked = s.like_known and s.liked
     s.themed = cfg.cover_theme and not s.is_video
     -- cover_url 仅来自网易云日志。便携版须同时开启联网歌词和封面主题才可补图。
     if s.cover_url and os.getenv("ISLAND_CLOUDMUSIC_DIR") and not (cfg.online_lyrics and s.themed) then
@@ -217,12 +218,20 @@ local function control(name)
         if gap or not act then return end
         local s = act.state
         if s[busy] or not s["can_" .. name] then return end
-        if s.is_local_session then act:set { [busy] = true, control_failed = false } end
-        local ok, err = media[name](s)
+        -- 喜欢是切换操作，系统会话也要拦截重复点击。
+        local guarded = name == "like" or s.is_local_session
+        if guarded then act:set { [busy] = true, control_failed = false } end
+        -- 旧版按钮的空心只是显示占位，向原生层传回快照时必须保留「未知」。
+        local target = s
+        if name == "like" and not s.like_known then
+            target = {}
+            for k, v in pairs(s) do if k ~= "liked" then target[k] = v end end
+        end
+        local ok, err = media[name](target)
         if err then island.log.warn("media." .. name .. ": " .. err) end
         -- 只反馈命令结果，播放状态等播放器事件确认。
         local failed = not ok
-        if s.is_local_session then
+        if guarded then
             -- 给原生补读留出时间。旧版不报告状态，只防一秒内的连点。
             local pending = name == "like" and not failed
             if pending then
@@ -296,13 +305,16 @@ local function refresh(reason)
     -- 即使恢复后曲名相同，也撤销断开前的手势。普通进度和电平更新保留操作 Key。
     if not same or resumed then track_id = track_id + 1 end
     if like_timer then
-        -- 断开重连后会话编号会变，同曲仍要防连点。按钮暂时消失不代表取消喜欢。
-        local returned = resumed and s.netease_id and s.netease_id == previous.netease_id
-        if not s.is_local_session or not (same or returned) or s.like_known and previous.liked ~= s.liked then
+        -- 窗口隐藏或重连会更新会话编号，同一播放器同曲仍要防连点。按钮消失不代表取消喜欢。
+        if not track or not s.supports_like or s.like_known and previous.liked ~= s.liked then
             stop_like()
         elseif not s.like_known then
             s.liked = previous.liked
         end
+    elseif same and previous.can_like and (not s.can_like
+        or previous.like_known ~= s.like_known or previous.liked ~= s.liked) then
+        -- 在客户端操作也会改变按钮含义，丢弃岛上排队中的旧手势。
+        s.like_revision = (previous.like_revision or 0) + 1
     end
     s.like_busy = like_timer ~= nil
     s.track_id, s.details, s.show_lyrics = track_id, details, prefer_lyrics
@@ -380,7 +392,7 @@ island.preview(function(request)
     if request.kind ~= "activity" or request.channel ~= activity_id then return end
     local track = {
         title = "海岸线", artist = "岛屿乐队", album = "沿途",
-        is_local_session = true, netease_id = "1", can_like = true, liked = true,
+        supports_like = true, can_like = true, liked = true,
         track_id = 0, position = 96, duration = 243, playing = true, details = true,
         clock = island.clock { position_ms = 96000, rate = 0 },
         can_previous = true, can_toggle = true, can_next = true, can_seek = true,

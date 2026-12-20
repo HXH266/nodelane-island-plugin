@@ -3,6 +3,7 @@
 //! 参考 ClearDesk 的 QQMusicSeek.cs（MIT，Copyright (c) 2026 visual-life）。
 //! https://github.com/visual-life/ClearDesk/blob/main/src/QQMusicSeek.cs
 use crate::players::window::{Dpi, can_locate_bar, owns, prepare_click};
+use crate::runtime::Event;
 use std::time::{Duration, Instant};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
@@ -11,10 +12,14 @@ use windows::Win32::{
     UI::{
         Accessibility::{
             CUIAutomation8, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition,
-            IUIAutomationElement, TreeScope_Children, UIA_BoundingRectanglePropertyId,
-            UIA_CONTROLTYPE_ID, UIA_ControlTypePropertyId, UIA_CustomControlTypeId as CUSTOM,
-            UIA_GroupControlTypeId as GROUP, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
-            UIA_PaneControlTypeId as PANE, UIA_ProcessIdPropertyId,
+            IUIAutomationElement, IUIAutomationInvokePattern,
+            IUIAutomationLegacyIAccessiblePattern, TreeScope_Children,
+            UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId as BUTTON, UIA_CONTROLTYPE_ID,
+            UIA_ControlTypePropertyId, UIA_CustomControlTypeId as CUSTOM,
+            UIA_GroupControlTypeId as GROUP, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+            UIA_IsInvokePatternAvailablePropertyId,
+            UIA_IsLegacyIAccessiblePatternAvailablePropertyId, UIA_IsOffscreenPropertyId,
+            UIA_LegacyIAccessiblePatternId, UIA_PaneControlTypeId as PANE, UIA_ProcessIdPropertyId,
             UIA_SliderControlTypeId as SLIDER, UIA_TextControlTypeId as TEXT,
             UIA_WindowControlTypeId as WINDOW,
         },
@@ -122,6 +127,28 @@ impl Layout {
             && r.bottom <= self.height
     }
 
+    fn song_row(&self, row: [RECT; 4]) -> bool {
+        let [cover, heart, comment, more] = row;
+        let p = center(heart);
+        // 只认底栏左侧封面旁的同排三键。QQ 的按钮边缘略有交叠，但不能盖住相邻中心。
+        row.iter()
+            .all(|&r| self.inside(r) && (r.top..r.bottom).contains(&p.y))
+            && cover.top < heart.top
+            && [comment, more]
+                .iter()
+                .all(|r| r.top == heart.top && r.bottom == heart.bottom)
+            && row.windows(2).all(|pair| {
+                let (left, right) = (pair[0], pair[1]);
+                center(left).x < right.left
+                    && left.right <= center(right).x
+                    && right.left - left.right <= (left.right - left.left) / 2
+            })
+            && p.x < self.width / 2
+            && f64::from(p.y) >= f64::from(self.height) * 0.9
+            && p.x <= i32::from(i16::MAX)
+            && p.y <= i32::from(i16::MAX)
+    }
+
     fn brackets(&self, first: RECT, last: RECT) -> bool {
         self.inside(first)
             && self.inside(last)
@@ -178,11 +205,40 @@ struct Node {
     rect: RECT,
 }
 
+fn center(r: RECT) -> POINT {
+    POINT {
+        x: r.left.midpoint(r.right),
+        y: r.top.midpoint(r.bottom),
+    }
+}
+
+fn packed(point: POINT) -> LPARAM {
+    LPARAM(((point.y << 16) | point.x) as isize)
+}
+
+fn liked(action: &str) -> Option<bool> {
+    // QQ 暴露的是下一步动作，而非当前状态。
+    match action {
+        "我喜欢" => Some(false),
+        "取消喜欢" => Some(true),
+        _ => None,
+    }
+}
+
+fn comments(name: &str) -> bool {
+    // 允许「评论」「评论123」「评论1w+」，不能把评论管理等菜单项当作底栏锚点。
+    name.strip_prefix("评论").is_some_and(|suffix| {
+        let count = suffix.strip_suffix('+').unwrap_or(suffix);
+        let count = count.strip_suffix('w').unwrap_or(count);
+        suffix.is_empty() || !count.is_empty() && count.bytes().all(|c| c.is_ascii_digit())
+    })
+}
+
 fn covers(r: RECT, p: POINT) -> bool {
     (r.left..r.right).contains(&p.x) && (r.top..r.bottom).contains(&p.y)
 }
 
-// TXGui 在同一个 HWND 内绘制弹层。逆序沿父链回溯，点上只允许进度条和它的祖先。
+// TXGui 在同一个 HWND 内绘制弹层。逆序沿父链回溯，点上只允许目标和它的祖先。
 fn unobstructed(boxes: &[(Option<usize>, RECT)], mut owner: Option<usize>, p: POINT) -> bool {
     for (i, &(parent, r)) in boxes.iter().enumerate().rev() {
         let hit = covers(r, p);
@@ -200,7 +256,12 @@ fn volume(name: &str) -> bool {
     name.contains("音量") || name.to_ascii_lowercase().contains("volume")
 }
 
-struct Reader {
+enum Candidate<T> {
+    Skip,
+    Found(POINT, T),
+}
+
+struct Reader<'a> {
     uia: IUIAutomation2,
     view: IUIAutomationCondition,
     cache: IUIAutomationCacheRequest,
@@ -208,10 +269,14 @@ struct Reader {
     pid: u32,
     layout: Layout,
     deadline: Instant,
+    stop: Option<&'a Event>,
 }
 
-impl Reader {
-    fn open(host: HWND, pid: u32) -> Option<Self> {
+impl<'a> Reader<'a> {
+    fn open(host: HWND, pid: u32, stop: Option<&'a Event>) -> Option<Self> {
+        if stop.is_some_and(Event::signaled) {
+            return None;
+        }
         let deadline = Instant::now() + Duration::from_millis(1500);
         let layout = Layout::read(host, pid)?;
         // SAFETY: 调用线程已初始化 COM，引用仅在本次手势内使用。TXGui 无响应时不进入 UIA。
@@ -225,7 +290,7 @@ impl Reader {
                 120,
                 None,
             );
-            if response.0 == 0 || !owns(host, pid) {
+            if response.0 == 0 || !owns(host, pid) || stop.is_some_and(Event::signaled) {
                 return None;
             }
             let uia: IUIAutomation2 =
@@ -249,6 +314,7 @@ impl Reader {
                 pid,
                 layout,
                 deadline,
+                stop,
             })
         }
     }
@@ -260,7 +326,8 @@ impl Reader {
             .saturating_duration_since(Instant::now())
             .as_millis()
             .min(300) as u32;
-        if ms == 0 {
+        // 卸载只等正在进行的那次查询，不再发起后续跨进程调用。
+        if ms == 0 || self.stop.is_some_and(Event::signaled) {
             return None;
         }
         // SAFETY: 超时只作用于本次创建的 UIA 客户端。
@@ -333,7 +400,11 @@ impl Reader {
         }
     }
 
-    fn find(&self, duration: f64, ratio: f64, verify: Option<POINT>) -> Option<(Node, Hit)> {
+    fn walk<T>(
+        &self,
+        in_scope: impl Fn(RECT) -> bool,
+        candidate: impl Fn(&[Node], usize, &mut usize) -> Option<Candidate<T>>,
+    ) -> Option<T> {
         if Layout::read(self.host, self.pid)? != self.layout {
             return None;
         }
@@ -347,26 +418,13 @@ impl Reader {
         while let Some((parent, owner)) = stack.pop() {
             let children = self.children(&parent, &mut remaining)?;
             for (i, node) in children.iter().enumerate() {
-                // 初查要在整个底栏判重。复核时只沿原落点查控件和遮挡，缩短发前窗口。
-                if verify.is_some_and(|p| !covers(node.rect, p)) {
+                if !in_scope(node.rect) {
                     continue;
                 }
                 let id = Some(boxes.len());
                 boxes.push((owner, node.rect));
-                if matches!(node.kind, PANE | SLIDER)
-                    && i > 0
-                    && let Some([first, _, last]) = children.get(i - 1..=i + 1)
-                    && first.kind == TEXT
-                    && last.kind == TEXT
-                    && self.layout.brackets(first.rect, last.rect)
-                    && matches_duration(&self.name(last)?, duration)
-                    && clock(&self.name(first)?).is_some_and(|s| f64::from(s) <= duration.ceil())
-                {
-                    let bar = self.slider(node, &mut remaining)?;
-                    let hit = self
-                        .layout
-                        .point(first.rect, bar.rect, last.rect, ratio, duration)?;
-                    if found.replace((id, bar, hit)).is_some() {
+                if let Candidate::Found(point, item) = candidate(&children, i, &mut remaining)? {
+                    if found.replace((id, point, item)).is_some() {
                         return None;
                     }
                 } else if matches!(node.kind, PANE | GROUP | CUSTOM | WINDOW)
@@ -376,8 +434,91 @@ impl Reader {
                 }
             }
         }
-        let (owner, bar, hit) = found?;
-        unobstructed(&boxes, owner, hit.point).then_some((bar, hit))
+        let (owner, point, item) = found?;
+        unobstructed(&boxes, owner, point).then_some(item)
+    }
+
+    fn find(&self, duration: f64, ratio: f64, verify: Option<POINT>) -> Option<(Node, Hit)> {
+        // 跳转复核只沿原落点查控件和遮挡，缩短发前窗口。
+        let in_scope = |r| verify.is_none_or(|p| covers(r, p));
+        self.walk(in_scope, |children, i, remaining| {
+            let node = &children[i];
+            if matches!(node.kind, PANE | SLIDER)
+                && i > 0
+                && let Some([first, _, last]) = children.get(i - 1..=i + 1)
+                && first.kind == TEXT
+                && last.kind == TEXT
+                && self.layout.brackets(first.rect, last.rect)
+                && matches_duration(&self.name(last)?, duration)
+                && clock(&self.name(first)?).is_some_and(|s| f64::from(s) <= duration.ceil())
+            {
+                let bar = self.slider(node, remaining)?;
+                let hit = self
+                    .layout
+                    .point(first.rect, bar.rect, last.rect, ratio, duration)?;
+                return Some(Candidate::Found(hit.point, (bar, hit)));
+            }
+            Some(Candidate::Skip)
+        })
+    }
+
+    fn heart(&self) -> Option<(Node, bool)> {
+        // 两次都对整个候选区判重，右半区的分支不可能遮住红心。
+        let left = |r: RECT| r.left < self.layout.width / 2;
+        self.walk(left, |children, i, _| {
+            if children.len() != 4 || children[i].kind != BUTTON {
+                return Some(Candidate::Skip);
+            }
+            // UIA 枚举顺序不是屏幕顺序。先按几何结构筛选，只跨进程读这一组的名字。
+            let mut order = [0, 1, 2, 3];
+            order.sort_unstable_by_key(|&j| children[j].rect.left);
+            let [cover, heart, comment, more] = order.map(|j| &children[j]);
+            if i != order[1]
+                || cover.kind != PANE
+                || comment.kind != BUTTON
+                || more.kind != BUTTON
+                || !self
+                    .layout
+                    .song_row([cover.rect, heart.rect, comment.rect, more.rect])
+                || self.name(more)? != "更多"
+                || !comments(&self.name(comment)?)
+            {
+                return Some(Candidate::Skip);
+            }
+            let state = liked(&self.name(heart)?)?;
+            Some(Candidate::Found(center(heart.rect), (heart.clone(), state)))
+        })
+    }
+
+    fn same(&self, first: &Node, now: &Node) -> bool {
+        // SAFETY: 同一 UIA 客户端内比较两次命中的控件身份。
+        first.rect == now.rect
+            && first.kind == now.kind
+            && self.budget().is_some()
+            && unsafe { self.uia.CompareElements(&first.element, &now.element) }
+                .is_ok_and(|same| same.as_bool())
+    }
+
+    fn can_invoke(&self, element: &IUIAutomationElement) -> Option<bool> {
+        // SAFETY: QQ 22.92 的 MSAA 按钮虽有 Invoke，默认动作却为空。查询失败不能当成不支持。
+        unsafe {
+            let available = |property| {
+                self.budget()?;
+                bool::try_from(&element.GetCurrentPropertyValue(property).ok()?).ok()
+            };
+            if !available(UIA_IsInvokePatternAvailablePropertyId)? {
+                return Some(false);
+            }
+            if !available(UIA_IsLegacyIAccessiblePatternAvailablePropertyId)? {
+                return Some(true);
+            }
+            self.budget()?;
+            let legacy: IUIAutomationLegacyIAccessiblePattern = element
+                .GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId)
+                .ok()?;
+            self.budget()?;
+            Some(!legacy.CurrentDefaultAction().ok()?.is_empty())
+        }
     }
 
     fn current(&self, point: POINT) -> bool {
@@ -385,6 +526,74 @@ impl Reader {
         Layout::read(self.host, self.pid) == Some(self.layout)
             && unsafe { ChildWindowFromPointEx(self.host, point, CWP_SKIPINVISIBLE) == self.host }
             && Instant::now() < self.deadline
+    }
+}
+
+// 与本次探测的 UIA 客户端和 DPI 上下文同寿命，只能在原线程执行一次。
+pub(super) struct Heart<'a> {
+    pub liked: bool,
+    button: Node,
+    reader: Reader<'a>,
+    _dpi: Dpi,
+}
+
+impl<'a> Heart<'a> {
+    pub(super) fn find(host: HWND, pid: u32, stop: Option<&'a Event>) -> Option<Self> {
+        let dpi = Dpi::enter(host)?;
+        let reader = Reader::open(host, pid, stop)?;
+        let (button, liked) = reader.heart()?;
+        reader.current(center(button.rect)).then_some(Self {
+            liked,
+            button,
+            reader,
+            _dpi: dpi,
+        })
+    }
+
+    pub(super) fn toggle(self, verify: impl Fn() -> bool) -> Option<()> {
+        let reader = &self.reader;
+        let button = &self.button;
+        let point = center(button.rect);
+        // 每次 UIA 查询后再确认系统会话和主窗，悬停期间切歌或换播放器也要作废。
+        let ready = || {
+            reader.budget()?;
+            // SAFETY: 悬停前和执行前都直接核对原按钮，不能沿用初查时的启用状态。
+            let enabled = unsafe { button.element.CurrentIsEnabled() }.ok()?.as_bool();
+            reader.budget()?;
+            let rect = unsafe { button.element.CurrentBoundingRectangle() }.ok()?;
+            (enabled
+                && reader.layout.client(rect)? == button.rect
+                && liked(&reader.name(button)?)? == self.liked
+                && verify()
+                && reader.current(point))
+            .then_some(())
+        };
+        let click = if reader.can_invoke(&button.element)? {
+            None
+        } else {
+            ready()?;
+            // prepare_click 会先发悬停消息，必须等到执行时再调用，再重新定位排除弹层。
+            Some(prepare_click(reader.pid, (reader.host, packed(point)))?)
+        };
+        let (now, current) = reader.heart()?;
+        if current != self.liked || !reader.same(button, &now) {
+            return None;
+        }
+        if let Some(click) = click {
+            ready()?;
+            return click().then_some(());
+        }
+        reader.budget()?;
+        // SAFETY: 只调用复核过的原控件一次；即使超时也不能改用点击重试。
+        unsafe {
+            let invoke: IUIAutomationInvokePattern = button
+                .element
+                .GetCurrentPatternAs(UIA_InvokePatternId)
+                .ok()?;
+            ready()?;
+            reader.budget()?;
+            invoke.Invoke().ok()
+        }
     }
 }
 
@@ -398,24 +607,16 @@ pub(super) fn prepare(
         return None;
     }
     let dpi = Dpi::enter(host)?;
-    let reader = Reader::open(host, pid)?;
+    let reader = Reader::open(host, pid, None)?;
     let (bar, hit) = reader.find(duration, ratio, None)?;
     let point = hit.point;
     if !reader.current(point) {
         return None;
     }
     // 即使异步读取 SMTC 和悬停期间出现同窗弹层，也只对原控件按下。
-    let click = prepare_click(pid, (host, LPARAM(((point.y << 16) | point.x) as isize)))?;
+    let click = prepare_click(pid, (host, packed(point)))?;
     let (now, at) = reader.find(duration, ratio, Some(point))?;
-    reader.budget()?;
-    // SAFETY: 同一 UIA 客户端内比较两次命中的控件身份。
-    if at != hit
-        || now.rect != bar.rect
-        || now.kind != bar.kind
-        || !unsafe { reader.uia.CompareElements(&bar.element, &now.element) }
-            .ok()?
-            .as_bool()
-    {
+    if at != hit || !reader.same(&bar, &now) {
         return None;
     }
     Some((hit, move || {
@@ -442,6 +643,42 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    #[test]
+    fn only_the_two_exact_heart_actions_reveal_state() {
+        assert_eq!(liked("我喜欢"), Some(false));
+        assert_eq!(liked("取消喜欢"), Some(true));
+        for action in ["我喜欢的音乐", "取消喜欢？", " 我喜欢", "收藏到歌单"] {
+            assert_eq!(liked(action), None, "{action}");
+        }
+        assert!(comments("评论") && comments("评论123") && comments("评论1w+"));
+        assert!(!comments("评论管理") && !comments("查看评论"));
+    }
+
+    #[test]
+    fn footer_buttons_may_overlap_at_edges_but_not_centers() {
+        let layout = Layout {
+            width: 1650,
+            height: 1110,
+            dpi: 144,
+            ..CLIENT
+        };
+        let cover = rect(369, 997, 444, 1072);
+        let heart = rect(444, 1025, 507, 1078);
+        let comment = rect(502, 1025, 579, 1078);
+        let more = rect(574, 1025, 637, 1078);
+        let row = [cover, heart, comment, more];
+        assert!(layout.song_row(row));
+        assert_eq!(center(heart), POINT { x: 475, y: 1051 });
+        assert!(!layout.song_row([cover, heart, rect(475, 1025, 579, 1078), more]));
+        assert!(!layout.song_row([cover, heart, comment, RECT { top: 1040, ..more }]));
+        assert!(!layout.song_row([cover, heart, heart, more]));
+        let taller = Layout {
+            height: 1400,
+            ..layout
+        };
+        assert!(!taller.song_row(row));
     }
 
     #[test]

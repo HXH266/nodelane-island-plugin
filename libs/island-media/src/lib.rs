@@ -13,6 +13,7 @@ mod watch;
 use callbacks::Callbacks;
 use lua::{Host, Lua};
 use media::{Command, Source, State, Target};
+use players::Like;
 use runtime::{Apartment, Wait};
 use std::{
     ffi::{CStr, CString, c_int},
@@ -33,7 +34,7 @@ struct Module {
     output: Option<audio::Output>,
     callbacks: Option<Callbacks>,
     source: Option<Source>,
-    liked: Option<bool>,
+    like: Like,
     session_id: u64,
     // 会话跨调用保留，须先释放所有 WinRT 引用，再平衡本线程的 COM 初始化。
     _apartment: Option<Apartment>,
@@ -48,7 +49,7 @@ impl Module {
             output: None,
             callbacks: None,
             source: None,
-            liked: None,
+            like: Like::Unsupported,
             session_id: 0,
             _apartment: Apartment::for_query()?,
         })
@@ -143,7 +144,7 @@ extern "C-unwind" fn current(lua: Lua) -> c_int {
         let snapshot = m.current(media::current);
         // 喜欢的基准和播控目标取自同一份已交给 Lua 的快照。
         let state = snapshot.as_ref().as_ref().ok().and_then(Option::as_ref);
-        m.liked = state.and_then(|s| s.liked);
+        m.like = state.map_or(Like::Unsupported, |s| s.like);
         let id = m.bind(state.map(|s| &s.source));
         (snapshot, id)
     }) else {
@@ -158,7 +159,7 @@ extern "C-unwind" fn current(lua: Lua) -> c_int {
 }
 
 fn push_state(lua: Lua, state: &State, id: u64) {
-    lua.table(22);
+    lua.table(23);
     lua.bytes(id.to_string().as_bytes());
     lua.set(c"session_id");
     for (key, value) in [
@@ -176,7 +177,7 @@ fn push_state(lua: Lua, state: &State, id: u64) {
         lua.bytes(song.to_string().as_bytes());
         lua.set(c"netease_id");
     }
-    if let Some(liked) = state.liked {
+    if let Some(liked) = state.like.liked() {
         lua.boolean(liked);
         lua.set(c"liked");
     }
@@ -196,7 +197,7 @@ fn push_state(lua: Lua, state: &State, id: u64) {
     for (name, value) in [
         (c"playing", state.status == "playing"),
         (c"is_video", state.is_video),
-        // SMTC 借用本地跳转时仍是系统会话。
+        // SMTC 借用本地控件时仍是系统会话。
         (
             c"is_local_session",
             matches!(state.source, Source::Local(..)),
@@ -206,7 +207,8 @@ fn push_state(lua: Lua, state: &State, id: u64) {
         (c"can_toggle", state.can_toggle),
         (c"can_next", state.can_next),
         (c"can_previous", state.can_previous),
-        (c"can_like", state.can_like),
+        (c"supports_like", state.like != Like::Unsupported),
+        (c"can_like", matches!(state.like, Like::Toggle(_))),
         (c"can_seek", state.can_seek),
     ] {
         lua.boolean(value);
@@ -237,6 +239,10 @@ fn control(lua: Lua, command: Command) -> c_int {
     let result = lua.with_module(|m| {
         let result = if target.session_id != m.session_id {
             Err(media::changed())
+        } else if command == Command::Like && !matches!(m.like, Like::Toggle(_)) {
+            Ok(Some(false))
+        } else if command == Command::Like && target.liked != m.like.liked() {
+            Err(media::changed())
         } else {
             m.query(|wait, source| match source {
                 Some(source) => media::control(source, command, &target, wait),
@@ -247,7 +253,7 @@ fn control(lua: Lua, command: Command) -> c_int {
         if let Some(worker) = &m.worker {
             if command == Command::Like
                 && matches!(result, Ok(Some(true)))
-                && let (Some(source @ Source::Local(..)), Some(liked)) = (&m.source, m.liked)
+                && let (Some(source), Some(liked)) = (&m.source, m.like.liked())
             {
                 worker.follow_like(source.clone(), liked);
             } else {

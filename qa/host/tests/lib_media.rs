@@ -286,10 +286,11 @@ fn check_current(lua: &Lua) -> mlua::Result<bool> {
                 local seconds = s[key]
                 assert(type(seconds) == "number" and seconds >= 0 and seconds < math.huge, key)
             end
-            for _, key in ipairs({"is_video", "is_local_session", "can_play", "can_pause", "can_toggle", "can_next", "can_previous", "can_seek", "can_like"}) do
+            for _, key in ipairs({"is_video", "is_local_session", "can_play", "can_pause", "can_toggle", "can_next", "can_previous", "can_seek", "supports_like", "can_like"}) do
                 assert(type(s[key]) == "boolean", key)
             end
-            assert(not s.can_like or s.is_local_session, "like requires a local session")
+            assert(not s.can_like or s.supports_like, "an actionable heart must be visible")
+            assert(not s.is_video or not s.supports_like, "video must not borrow a heart")
             assert(s.liked == nil or (s.can_like and type(s.liked) == "boolean"), "liked")
             return true
         end
@@ -319,8 +320,9 @@ fn lua_state_and_all_controls_follow_the_session_and_watchdog_contract() -> Resu
             assert(s.netease_id == (command == "like" and "9007199254740993" or nil))
             -- 夹具始终是 Source::Fixture，模拟网易云编号和喜欢能力也不能改变会话来源。
             assert(s.is_local_session == false)
+            assert(s.supports_like == (command == "like"))
             -- 明确未喜欢的 false 和无法判断的 nil 必须能区分。
-            if s.can_like then assert(s.liked == false) else assert(s.liked == nil) end
+            if s.can_like and outcome ~= "legacy" then assert(s.liked == false) else assert(s.liked == nil) end
             assert(s.artist == "artist" and s.album == "album")
             assert(s.status == (playing and "playing" or "paused") and s.playing == playing)
             assert(s.is_video == false)
@@ -335,7 +337,7 @@ fn lua_state_and_all_controls_follow_the_session_and_watchdog_contract() -> Resu
 
             local function check_result(...)
                 local ok, err = ...
-                if outcome == "accepted" then
+                if outcome == "accepted" or outcome == "legacy" then
                     assert(select('#', ...) == 1 and ok == true)
                 else
                     local expected = outcome == "declined" and "media session declined the command"
@@ -352,7 +354,10 @@ fn lua_state_and_all_controls_follow_the_session_and_watchdog_contract() -> Resu
     for command in [
         "play", "pause", "toggle", "next", "previous", "seek", "like",
     ] {
-        for outcome in ["accepted", "declined", "absent"] {
+        for outcome in ["accepted", "declined", "absent"]
+            .into_iter()
+            .chain((command == "like").then_some("legacy"))
+        {
             check.call::<()>((&open, command, outcome))?;
             let dispatched = vm.posts.try_recv()?;
             assert_eq!(dispatched.name, "fixture.command");
@@ -368,7 +373,22 @@ fn lua_state_and_all_controls_follow_the_session_and_watchdog_contract() -> Resu
         .load(
             r#"
         local open = ...
+        local media, s = open("like", "accepted")
+        -- 已经变色或丢失状态的旧快照不能反向切换喜欢。
+        for _, value in ipairs({true, "false"}) do
+            s.liked = value
+            local ok, err = media.like(s)
+            assert(not ok and err:find("media target changed", 1, true))
+        end
+        local media, s = open("like", "legacy")
+        assert(s.can_like and s.liked == nil)
+        for _, value in ipairs({true, false}) do
+            s.liked = value
+            assert(not media.like(s))
+        end
         local media, s = open("toggle", "accepted")
+        s.can_like, s.supports_like = true, true
+        assert(not media.like(s))
         for _, key in ipairs({"app_id", "title", "artist", "album", "status"}) do
             local original = s[key]
             s[key] = key == "status" and "paused" or "changed"
@@ -719,6 +739,33 @@ fn live_music_session_keeps_time_between_events() -> Result {
 #[ignore = "手动验证网易云跳转：先暂停一首歌，按 ClearDesk 的四个位置跳转并尝试恢复原位置"]
 fn live_netease_seek_round_trip() -> Result {
     live_seek_round_trip("cloudmusic.exe", 1.)
+}
+
+#[test]
+#[ignore = "只读验证 QQ 音乐红心：开启 SMTC 并保持主窗口展开，不修改真实收藏"]
+fn live_qqmusic_heart_is_available_on_a_system_session() -> Result {
+    let files = test_files()?;
+    let vm = HostedVm::new(&files)?;
+    let start = Instant::now();
+    vm.lua.load("sub = assert(media.watch())").exec()?;
+    vm.first_post("island.media");
+    let (liked, seek) = vm
+        .lua
+        .load(
+            r#"
+        local s = assert(media.current())
+        assert(s.app_id == "Tencent.QQMusic" and not s.is_local_session and not s.is_video)
+        assert(s.supports_like and s.can_like and type(s.liked) == "boolean")
+        return s.liked, s.can_seek
+    "#,
+        )
+        .eval::<(bool, bool)>()?;
+    eprintln!(
+        "QQ Music liked={liked}, seek={seek}, first snapshot={:?}",
+        start.elapsed()
+    );
+    vm.lua.load("sub:cancel()").exec()?;
+    Ok(())
 }
 
 #[test]

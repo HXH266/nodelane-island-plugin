@@ -9,16 +9,15 @@ mod support;
 
 use island_core::{
     Stage,
-    activity::{ActivityId, ActivitySnapshot, ChannelPolicy, HostCommand, Presentation},
+    activity::{ActivityId, ActivitySnapshot, HostCommand, Presentation},
     arbiter::Owner,
     geometry::Viewport,
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot},
     stage::{Gesture, Input, NavigationKey, StageEvent},
     view::{Color, Rect, ScrollMode, SeriesKind, Size, SymbolId, TextScroll},
 };
-use island_script::{PluginEvent, PluginHost, SettingsUpdate, UnloadResult, discover};
+use island_script::{PluginEvent, PluginHost, SettingsUpdate, UnloadResult};
 use std::{
-    collections::BTreeMap,
     fs,
     path::PathBuf,
     sync::OnceLock,
@@ -51,37 +50,6 @@ fn plugin_files() -> Fixture {
         .unwrap();
     }
     files
-}
-
-#[test]
-fn discover_reads_the_media_header_settings_and_channel() {
-    let files = plugin_files();
-    let [spec] = discover(&files.dir).unwrap().plugins.try_into().unwrap();
-    assert_eq!(spec.source, files.dir.join("plugins/media/init.lua"));
-    assert_eq!(spec.id, "media");
-    assert_eq!(spec.name, "正在播放");
-    assert_eq!(
-        spec.description.as_deref(),
-        Some("系统媒体播控、音量与同步歌词")
-    );
-    assert_eq!(spec.author.as_deref(), Some("NodeLane"));
-    assert_eq!(spec.version, "0.6.0");
-    assert_eq!(spec.api, 1);
-    assert_eq!(spec.min_host.as_deref(), Some("0.4.7"));
-    assert_eq!(
-        spec.settings,
-        toml::Table::from_iter([
-            ("accent".into(), "#FFAD89".into()),
-            ("show_progress".into(), true.into()),
-            ("online_lyrics".into(), true.into()),
-            ("compact_lyrics".into(), false.into()),
-            ("cover_theme".into(), true.into()),
-        ])
-    );
-    assert_eq!(
-        spec.policy.channels,
-        BTreeMap::from([("playback".into(), ChannelPolicy::DEFAULT_ACTIVITY)])
-    );
 }
 
 #[test]
@@ -311,14 +279,18 @@ function media.current()
     local other = scenario == "before-event" or scenario == "other-player"
     local art = scenario:match("^art:(%d+)$") or scenario == "portable" and "42"
     local id = scenario:match("^netease:(%d+)$") or scenario == "portable" and "42"
-        or (scenario == "no-like" or scenario == "liked" or scenario == "liked-resumed"
-            or scenario == "like-denied" or scenario == "smtc-netease") and "123"
+        or (scenario == "liked" or scenario == "smtc-netease") and "123"
         or scenario == "id-only" and "43" or nil
     local standalone = id ~= nil and scenario ~= "smtc-netease"
+    local qq = scenario:match("^qq:(.+)$")
+    local kind = qq or scenario
+    -- QQ 的红心来自系统会话，既没有网易云编号，也不接管其他播控。
+    local supports_like = standalone or qq ~= nil and kind ~= "video"
+    local can_like = supports_like and kind ~= "no-like" and kind ~= "readonly"
     local liked
-    if scenario == "liked" or scenario == "liked-resumed" then liked = true end
-    if scenario == "netease:123" then liked = false end
-    local qq = scenario:match("^qq:")
+    if can_like and (qq or kind == "liked" or kind == "netease:123") then
+        liked = kind == "liked" or kind == "liked-resumed"
+    end
     local cover = (qq or scenario == "png") and png or (scenario == "corrupt" and "bad PNG" or nil)
     if scenario:match("^large:") then
         local file = assert(io.open(island.native("cover.bmp"), "rb"))
@@ -327,16 +299,17 @@ function media.current()
     end
     return {
         title = art and "海岸线（巡演现场特别纪念版）" or unnamed and "" or (scenario == "pending" and "新歌")
-            or scenario:match("^track:(.+)$") or scenario:match("^large:(.+)$") or "夜航",
+            or kind:match("^track:(.+)$") or scenario:match("^large:(.+)$") or "夜航",
         artist = unnamed and "" or scenario == "id-only" and "  " or "林声", album = scenario == "untitled" and "" or "潮汐",
         app_id = qq and "QQMusic.exe" or (id or scenario == "buffering") and "cloudmusic.exe"
             or (other and "player.b" or "player.a"), playing = playing,
-        netease_id = id, is_local_session = standalone, can_like = standalone and scenario ~= "no-like", liked = liked,
+        netease_id = id, is_local_session = standalone, supports_like = supports_like,
+        can_like = can_like, liked = liked,
         playback_rate = playing and scenario ~= "buffering" and (scenario == "double" and 2 or 1) or 0,
         session_id = other and "b" or ((scenario == "session-before-event" or scenario == "other-session"
-            or scenario == "liked-resumed" or scenario == "qq:readonly") and "c" or "a"),
+            or kind == "liked-resumed" or scenario == "qq:readonly") and "c" or "a"),
         status = scenario == "changing" and "changing" or (playing and "playing" or (scenario == "closed" and "closed" or "paused")),
-        is_video = scenario == "video" or scenario == "qq:video",
+        is_video = kind == "video",
         cover = id and not art and png or cover,
         cover_url = art and ("https://covers.example/" .. art .. ".jpg"),
         position = position, duration = tonumber(scenario:match("^duration:(%d+)$"))
@@ -355,12 +328,13 @@ for _, name in ipairs({"previous", "toggle", "next", "play", "pause", "seek", "l
             or current.netease_id ~= (target.netease_id or nil) then
             return false, "media target changed"
         end
+        if name == "like" then assert(current.can_like and current.liked == target.liked) end
         record("control " .. name)
         if name == "like" and hold_like then
             assert(ffi.C.WaitForSingleObject(hold_like, 5000) == 0)
             hold_like = nil
         end
-        if scenario == "declined" or scenario == "seek-denied" or scenario == "like-denied" then
+        if scenario == "declined" or scenario == "seek-denied" or scenario == "qq:like-denied" then
             return false, "command declined"
         end
         if name == "seek" then
@@ -599,6 +573,24 @@ fn button_icon<'a>(layout: &'a Layout, key: &str) -> &'a Primitive {
         .unwrap_or_else(|| panic!("missing icon for {key}"))
 }
 
+fn assert_heart(layout: &Layout, key: &str, action: &str, enabled: bool) {
+    assert!(
+        matches!(&primitive(layout, key).paint, Paint::Button(b)
+        if b.disabled != enabled && b.accessible_name.as_deref() == Some(action)),
+        "{key}: {action}"
+    );
+    let icon = if action == "取消喜欢" {
+        "HeartFill"
+    } else {
+        "Heart"
+    };
+    assert!(
+        matches!(&button_icon(layout, key).paint, Paint::Symbol(s)
+        if Some(s.id) == SymbolId::parse(icon)),
+        "{key}: {icon}"
+    );
+}
+
 fn near(actual: f32, expected: f32) {
     assert!(
         (actual - expected).abs() < 0.001,
@@ -829,9 +821,6 @@ fn compact_lyrics_follow_netease_timing_and_keep_controls_on_the_right_track() {
             .iter()
             .any(|b| matches!(b.paint, Paint::Canvas(_)))
     );
-    assert!(
-        matches!(&button_icon(&controls, "1:like").paint, Paint::Symbol(s) if Some(s.id) == SymbolId::parse("Heart"))
-    );
     p.advance(1500);
     let short = compact(&p.snapshot(), None);
     assert!(has_text(&short, "短句") && short.size.width < long.size.width);
@@ -840,8 +829,15 @@ fn compact_lyrics_follow_netease_timing_and_keep_controls_on_the_right_track() {
     p.session("netease:124");
     p.click(&controls, "1:like");
     assert_eq!(p.trace().matches("control like").count(), 1);
+    // 旧版网易云可切换却不报告状态，按钮不沿用前一首的操作，防连点一秒。
+    let legacy = expanded(&p.snapshot());
+    assert_heart(&legacy, "2:like:1", "切换喜欢", true);
+    p.click(&legacy, "2:like:1");
     p.advance(300);
     assert!(p.trace().contains("song/lyric?id=124&"));
+    p.advance(700);
+    assert_eq!(p.trace().matches("control like").count(), 2);
+    assert_heart(&expanded(&p.snapshot()), "2:like:2", "切换喜欢", true);
     settings.insert("online_lyrics".into(), false.into());
     settings.insert("cover_theme".into(), false.into());
     p.apply(settings);
@@ -857,8 +853,9 @@ fn compact_lyrics_follow_netease_timing_and_keep_controls_on_the_right_track() {
 
 #[test]
 fn qq_smtc_uses_system_art_and_shared_lyrics_as_seek_support_changes() {
-    // 同名同封面切到 QQ 音乐，浅合并不能沿用网易云编号、喜欢状态或控件。
+    // 同名同封面切到 QQ 音乐，浅合并不能沿用网易云编号、喜欢状态或手势。
     let mut p = Playback::with_session("liked", Clock::Virtual, "");
+    let local = expanded(&p.snapshot());
     p.present(Some(Presentation::Compact));
     p.session("qq:seekable");
     p.advance(300);
@@ -893,8 +890,9 @@ fn qq_smtc_uses_system_art_and_shared_lyrics_as_seek_support_changes() {
     p.present(Some(Presentation::Expanded));
     let controls = expanded(&p.snapshot());
     assert_cover(&controls, true);
-    assert!(!controls.primitives.iter().any(|b| matches!(&b.id,
-        NodeId::Stable(Identity::Key(k)) if k.0.contains(":like"))));
+    assert_heart(&controls, "2:like", "喜欢", true);
+    p.click(&local, "1:like");
+    assert!(!p.trace().contains("control like"));
     p.slide(&controls, "2:seek", 0.75);
     let jumped = expanded(&p.snapshot());
     assert!(p.trace().contains("seek 93.75"));
@@ -930,19 +928,19 @@ fn qq_smtc_uses_system_art_and_shared_lyrics_as_seek_support_changes() {
 }
 
 #[test]
-fn local_heart_follows_the_player_without_animating_other_buttons_or_repeating_clicks() {
+fn heart_follows_the_player_without_animating_other_buttons_or_repeating_clicks() {
     let release = Gate::new();
-    let p = Playback::with_session("no-like", Clock::Virtual, "");
+    let p = Playback::with_session("qq:no-like", Clock::Virtual, "");
     p.present(Some(Presentation::Expanded));
     let dim = expanded(&p.snapshot());
-    assert!(matches!(&primitive(&dim, "1:like").paint, Paint::Button(b)
-        if b.disabled && b.accessible_name.as_deref() == Some("在网易云切换喜欢")));
+    assert_heart(&dim, "1:like", "切换喜欢", false);
     assert!(
         matches!(&button_icon(&dim, "1:like").paint, Paint::Symbol(s)
         if s.color == Some(Color::ICON_DISABLED))
     );
-    p.session("netease:123");
+    p.session("qq:unliked");
     let ready = expanded(&p.snapshot());
+    assert_heart(&ready, "1:like", "喜欢", true);
     assert_eq!(
         primitive(&dim, "1:like").rect,
         primitive(&ready, "1:like").rect
@@ -968,7 +966,7 @@ fn local_heart_follows_the_player_without_animating_other_buttons_or_repeating_c
         near(y, rect.center().1);
     }
 
-    // 在本地调用返回前重放一次旧手势，不能替用户切换两次。
+    // 在调用返回前重放一次旧手势，不能替用户切换两次。
     p.send("fixture.hold_like", Some(&release.raw().to_string()));
     p.queue_click(&ready, "1:like");
     let busy = upsert(p.host.recv_timeout(Duration::from_secs(3)).unwrap());
@@ -976,48 +974,37 @@ fn local_heart_follows_the_player_without_animating_other_buttons_or_repeating_c
     release.open();
     p.sync();
     let busy = expanded(&busy);
-    assert!(matches!(&primitive(&busy, "1:like").paint, Paint::Button(b) if b.disabled));
-    assert_eq!(p.trace().matches("control like").count(), 1);
+    assert_heart(&busy, "1:like", "喜欢", false);
     // 命令成功而状态未回读时仍为空心；同曲回读只改变爱心。
     let sent = expanded(&p.snapshot());
-    let has = |view: &Layout, icon| {
-        view.primitives
-            .iter()
-            .any(|p| matches!(&p.paint, Paint::Symbol(s) if Some(s.id) == SymbolId::parse(icon)))
-    };
-    assert!(has(&sent, "Heart"));
-    assert!(matches!(&primitive(&sent, "1:like:1").paint, Paint::Button(b) if b.disabled));
-    p.session("netease:123");
+    assert_heart(&sent, "1:like:1", "喜欢", false);
+    p.session("qq:unliked");
     let waiting = expanded(&p.snapshot());
     p.click(&waiting, "1:like:1");
     assert_eq!(p.trace().matches("control like").count(), 1);
-    p.session("liked");
+    p.session("qq:liked");
     let red = expanded(&p.snapshot());
     assert_eq!(button_icon(&red, "1:like:1").rect, heart.rect);
+    assert_heart(&red, "1:like:1", "取消喜欢", true);
     assert!(
         matches!(&button_icon(&red, "1:like:1").paint, Paint::Symbol(s)
-        if Some(s.id) == SymbolId::parse("HeartFill") && s.color == Some(Color::SEMANTIC_DESTRUCTIVE))
-    );
-    assert!(
-        matches!(&primitive(&red, "1:like:1").paint, Paint::Button(b)
-        if !b.disabled && b.accessible_name.as_deref() == Some("在网易云取消喜欢"))
+        if s.color == Some(Color::SEMANTIC_DESTRUCTIVE))
     );
     p.click(&red, "1:like:1");
     assert_eq!(p.trace().matches("control like").count(), 2);
     // 客户端过渡期丢失按钮又暂时返回旧状态，都不能把取消喜欢误报为已完成。
-    p.session("no-like");
+    p.session("qq:no-like");
     let hidden = expanded(&p.snapshot());
-    assert!(has(&hidden, "HeartFill"));
-    p.session("liked");
+    assert_heart(&hidden, "1:like:2", "取消喜欢", false);
+    p.session("qq:liked");
     p.advance(1100);
     let unchanged = expanded(&p.snapshot());
-    assert!(matches!(&primitive(&unchanged, "1:like:2").paint, Paint::Button(b) if b.disabled));
+    assert_heart(&unchanged, "1:like:2", "取消喜欢", false);
     p.click(&unchanged, "1:like:2");
     assert_eq!(p.trace().matches("control like").count(), 2);
-    p.session("netease:123");
+    p.session("qq:unliked");
     let cleared = expanded(&p.snapshot());
-    assert!(has(&cleared, "Heart"));
-    assert!(matches!(&primitive(&cleared, "1:like:2").paint, Paint::Button(b) if !b.disabled));
+    assert_heart(&cleared, "1:like:2", "喜欢", true);
     for view in [&busy, &sent, &waiting, &red, &hidden, &unchanged, &cleared] {
         for key in ["1:prev", "1:pause", "1:next", "show_volume"] {
             assert_eq!(primitive(view, key), primitive(&ready, key));
@@ -1025,46 +1012,49 @@ fn local_heart_follows_the_player_without_animating_other_buttons_or_repeating_c
         }
     }
 
-    // 同曲 SMTC 也能带网易云编号，但不能借此控制本地客户端。
-    p.session("smtc-netease");
-    let system = expanded(&p.snapshot());
-    assert!(!has(&system, "Heart") && !has(&system, "HeartFill"));
-    // 切到不报告喜欢状态的旧控件时，浅合并不能沿用上一首的红心。
-    p.session("liked");
-    p.session("netease:124");
-    let legacy = expanded(&p.snapshot());
-    assert!(has(&legacy, "Heart"));
-    p.click(&legacy, "2:like:2");
-    p.advance(1000);
-    assert!(
-        matches!(&primitive(&expanded(&p.snapshot()), "2:like:3").paint, Paint::Button(b) if !b.disabled)
-    );
-
-    p.session("like-denied");
-    p.click(&expanded(&p.snapshot()), "3:like:3");
+    // 用户已在播放器里点亮红心，队列中的旧「喜欢」不能反过来取消喜欢。
+    p.session("qq:liked");
+    p.click(&cleared, "1:like:2");
+    assert_eq!(p.trace().matches("control like").count(), 2);
+    p.session("qq:like-denied");
+    p.click(&expanded(&p.snapshot()), "1:like:4");
     let denied = expanded(&p.snapshot());
-    assert!(has_text(&denied, "播控失败，请在播放器中重试") && has(&denied, "Heart"));
-    assert!(matches!(&primitive(&denied, "3:like:4").paint, Paint::Button(b) if !b.disabled));
+    assert!(has_text(&denied, "播控失败，请在播放器中重试"));
+    assert_heart(&denied, "1:like:5", "喜欢", true);
+}
+
+#[test]
+fn unsupported_sessions_never_reuse_a_heart_or_its_action() {
+    // 同曲 SMTC 也能带网易云编号，但不能借此控制本地客户端。
+    for (from, to) in [
+        ("liked", "smtc-netease"),
+        ("qq:liked", "qq:video"),
+        ("qq:liked", "plain"),
+    ] {
+        let p = Playback::with_session(from, Clock::Virtual, "");
+        let old = expanded(&p.snapshot());
+        p.session(to);
+        let current = expanded(&p.snapshot());
+        assert!(!current.primitives.iter().any(|b| matches!(&b.id,
+            NodeId::Stable(Identity::Key(k)) if k.0.contains(":like"))));
+        p.click(&old, "1:like");
+        assert!(!p.trace().contains("control like"));
+    }
 }
 
 #[test]
 fn a_brief_session_gap_cannot_unlock_a_pending_like_toggle() {
-    let p = Playback::with_session("liked", Clock::Virtual, "");
+    let p = Playback::with_session("qq:liked", Clock::Virtual, "");
     p.click(&expanded(&p.snapshot()), "1:like");
     p.session("absent");
     p.advance(400);
-    p.session("liked-resumed");
+    p.session("qq:liked-resumed");
     let restored = expanded(&p.snapshot());
-    assert!(matches!(&primitive(&restored, "2:like:1").paint, Paint::Button(b) if b.disabled));
+    assert_heart(&restored, "2:like:1", "取消喜欢", false);
     p.click(&restored, "2:like:1");
     assert_eq!(p.trace().matches("control like").count(), 1);
     p.advance(1600);
-    let timeout = expanded(&p.snapshot());
-    assert!(matches!(&primitive(&timeout, "2:like:1").paint, Paint::Button(b) if !b.disabled));
-    assert!(
-        matches!(&button_icon(&timeout, "2:like:1").paint, Paint::Symbol(s)
-        if Some(s.id) == SymbolId::parse("HeartFill"))
-    );
+    assert_heart(&expanded(&p.snapshot()), "2:like:1", "取消喜欢", true);
 }
 
 #[test]

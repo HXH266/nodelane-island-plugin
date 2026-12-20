@@ -3,6 +3,7 @@
 //! 对应 MusicAccessibility.cs、NetEaseMusic.cs 和 WindowPeek.PostClick。
 use crate::{
     media::Command,
+    players::Like,
     players::window::{
         self, Dpi, alive, can_locate_bar, owner, owns, prepare_click, process, same_path,
     },
@@ -384,6 +385,10 @@ impl Client {
         alive(&self.log)
     }
 
+    pub(super) fn portable(&self) -> bool {
+        self.parent.is_some()
+    }
+
     pub(super) fn matches_path(&self, app_id: &str) -> bool {
         same_path(&self.image, &HSTRING::from(app_id.replace('/', "\\")))
     }
@@ -512,9 +517,9 @@ impl Controls {
         self.button(command).is_some()
     }
 
-    pub(super) fn like_state(&self) -> (bool, Option<bool>) {
+    pub(super) fn like_state(&self) -> Like {
         self.button(Command::Like)
-            .map_or((false, None), |b| (true, liked(&b.label)))
+            .map_or(Like::Unavailable, |b| Like::Toggle(liked(&b.label)))
     }
 
     pub(super) fn prepare_button(
@@ -522,10 +527,14 @@ impl Controls {
         pid: u32,
         command: Command,
         playing: bool,
+        expected_like: Option<bool>,
     ) -> Option<impl FnOnce() -> bool> {
         let button = self.button(command)?;
         // NetEaseMusic.CommandAsync：只执行同一播控组的默认动作，不发送全局媒体键。
-        if command == Command::Toggle && button.label != if playing { "pause" } else { "play" } {
+        // 只接受与原快照含义一致的动作；旧版 like 两侧的状态都应为未知。
+        if command == Command::Toggle && button.label != if playing { "pause" } else { "play" }
+            || command == Command::Like && liked(&button.label) != expected_like
+        {
             return None;
         }
         Some(move || {

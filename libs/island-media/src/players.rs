@@ -3,16 +3,18 @@ mod netease;
 mod qqmusic;
 mod window;
 
+pub(crate) use netease::Reader;
 use std::{fmt::Debug, sync::Arc};
-use windows::{Win32::Foundation::HANDLE, core::Result};
+use windows::{Media::MediaPlaybackType, Win32::Foundation::HANDLE, core::Result};
 
 use crate::{
     lyrics,
-    media::{Command, Manager, MediaProperties, State, SystemControl, Track},
+    media::{Command, Manager, MediaProperties, State, SystemControl, Target, Track},
+    runtime::{Event, Wait},
     timeline::{Calibration, Clock, Sample, Timeline, now, utc_ticks},
 };
 
-type OpenSupplement = fn() -> Option<Box<dyn Supplement>>;
+type BindWindow = fn(&Track, f64, Option<&Event>) -> Option<WindowControls>;
 
 struct Bridge {
     song_id: fn(&MediaProperties) -> Option<u64>,
@@ -23,8 +25,8 @@ struct Profile {
     ids: &'static [&'static str],
     normalize: Option<fn(&mut Track)>,
     calibration: Calibration,
-    supplement: Option<OpenSupplement>,
-    window_seek: Option<fn(&Track, f64) -> Option<WindowSeek>>,
+    local_log: bool,
+    window_controls: Option<BindWindow>,
     lyrics: Option<lyrics::Source>,
     bridge: Option<Bridge>,
 }
@@ -36,8 +38,8 @@ const STANDARD: Profile = Profile {
         tolerance: 0.15,
         max_age: f64::INFINITY,
     },
-    supplement: None,
-    window_seek: None,
+    local_log: false,
+    window_controls: None,
     lyrics: None,
     bridge: None,
 };
@@ -92,14 +94,22 @@ pub fn has_bridge(app: &str) -> bool {
     profile(app).bridge.is_some()
 }
 
+pub fn adapted(app: &str) -> bool {
+    !profile(app).ids.is_empty()
+}
+
+pub fn has_local_log(app: &str) -> bool {
+    profile(app).local_log
+}
+
 pub fn preferred_lyrics(app: &str) -> Option<lyrics::Source> {
     profile(app).lyrics
 }
 
 pub fn same_song(current: &Track, other: &Track) -> bool {
     current.app_id == other.app_id
-        && !current.is_video
-        && !other.is_video
+        && current.kind != Some(MediaPlaybackType::Video)
+        && other.kind != Some(MediaPlaybackType::Video)
         && current.song_id.is_none()
         && other.song_id.is_some()
         && profile(&current.app_id)
@@ -156,9 +166,13 @@ pub enum Identity {
     },
 }
 
-// 独立播放用本地曲目校验快照；借用跳转必须反过来核对最新系统曲目和原生时长。
+// 独立播放用本地曲目校验快照；借用控件必须反过来核对最新系统曲目和原生时长。
 pub enum Check<'a> {
-    Local(&'a dyn Fn(&Track, &str) -> Result<()>),
+    Local {
+        manager: &'a Manager,
+        target: &'a Target,
+        wait: &'a Wait<'a>,
+    },
     System(SystemControl<'a>),
 }
 
@@ -174,9 +188,28 @@ impl PartialEq for dyn LocalControl {
     }
 }
 
+// 不支持、暂时不可操作、可切换但状态未知是三种不同的界面语义。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Like {
+    #[default]
+    Unsupported,
+    Unavailable,
+    Toggle(Option<bool>),
+}
+
+impl Like {
+    pub fn liked(self) -> Option<bool> {
+        match self {
+            Self::Toggle(value) => value,
+            _ => None,
+        }
+    }
+}
+
 pub struct Playback {
     pub timeline: Timeline,
-    pub seek: Option<LocalTarget>,
+    pub local: Option<LocalTarget>,
+    pub like: Like,
     pub cover_url: Option<Arc<str>>,
     pub song_id: Option<u64>,
 }
@@ -185,6 +218,7 @@ pub struct Playback {
 pub enum LocalAccess {
     Disabled,
     ReadOnly,
+    NativeSeek,
     Seek,
 }
 
@@ -193,63 +227,83 @@ impl LocalAccess {
     pub fn for_session(is_video: bool, status: &str, native_seek: bool) -> Self {
         if is_video {
             Self::Disabled
-        } else if native_seek || !matches!(status, "playing" | "paused") {
+        } else if !matches!(status, "playing" | "paused") {
             Self::ReadOnly
+        } else if native_seek {
+            Self::NativeSeek
         } else {
             Self::Seek
         }
     }
+
+    pub fn allows(self, command: Command) -> bool {
+        match command {
+            Command::Seek(_) => self == Self::Seek,
+            Command::Like => matches!(self, Self::Seek | Self::NativeSeek),
+            _ => false,
+        }
+    }
 }
 
-// 记住已探测的时长。进程未找到时不监听，窗口隐藏时只监听还原，不授予跳转。
+// 未找到进程时也保留复查时间；只有拿到 PID 后才能安装窗口钩子。
 #[derive(Default)]
-struct WindowSeek {
+struct WindowControls {
     pid: Option<u32>,
     duration: f64,
     target: Option<LocalTarget>,
-}
-
-// 时间轴、跳转目标、封面和歌词编号必须来自同一份已匹配的快照，不能在两次读日志之间切歌。
-trait Supplement {
-    fn matched(
-        &mut self,
-        track: &Track,
-        rate: f64,
-        now: f64,
-        need_timeline: bool,
-        refresh: bool,
-    ) -> Option<Playback>;
-    fn standalone(&mut self, manager: &Manager, refresh: bool) -> Option<State>;
-    fn poll_ms(&self, readback: bool) -> Option<u32>;
-    fn signal(&self) -> Option<HANDLE>;
-    fn rearm(&mut self) -> bool;
+    like: Like,
+    next_probe: f64,
 }
 
 #[derive(Default)]
-pub struct Adapter {
+pub struct Adapter<'a> {
+    pub stop: Option<&'a Event>,
     clock: Clock,
-    sources: Vec<(&'static Profile, Box<dyn Supplement>)>,
-    window: WindowSeek,
+    log: Option<netease::Log>,
+    cursor: Option<Arc<Reader>>,
+    window: WindowControls,
 }
 
-impl Adapter {
-    fn open(&mut self, player: &'static Profile) {
-        if let Some(open) = player.supplement
-            && !self.sources.iter().any(|(p, _)| std::ptr::eq(*p, player))
-            && let Some(source) = open()
-        {
-            self.sources.push((player, source));
+impl Adapter<'_> {
+    // 默认会话可在浏览器之间切换，本地日志游标仍须连续；窗口和校时则只属于原会话。
+    pub fn reset(&mut self) {
+        self.clock = Clock::default();
+        self.window = WindowControls::default();
+    }
+
+    fn log(&mut self) -> Option<&mut netease::Log> {
+        if self.log.is_none() {
+            self.log = netease::open(self.cursor.as_ref());
+        }
+        self.log.as_mut()
+    }
+
+    pub fn suspend_log(&mut self) {
+        // 其他音乐接管时释放目录句柄和窗口，仅保留增量读取位置。
+        if let Some(log) = self.log.take() {
+            self.cursor = Some(log.reader.clone());
         }
     }
 
-    pub fn standalone(&mut self, manager: &Manager, refresh: bool) -> Option<State> {
-        // 已安装不等于正在播放。监听所有本地源，按登记顺序选第一份有效快照。
-        for player in PLAYERS {
-            self.open(player);
-        }
-        self.sources
-            .iter_mut()
-            .find_map(|(_, s)| s.standalone(manager, refresh))
+    pub fn reader(&self) -> Option<Arc<Reader>> {
+        self.log
+            .as_ref()
+            .map(|log| &log.reader)
+            .or(self.cursor.as_ref())
+            .cloned()
+    }
+
+    pub fn standalone(
+        &mut self,
+        manager: &Manager,
+        refresh: bool,
+        competing: bool,
+    ) -> Option<State> {
+        self.log()?.standalone(manager, refresh, competing)
+    }
+
+    pub fn loading(&self) -> bool {
+        self.log.as_ref().is_some_and(netease::Log::loading)
     }
 
     pub fn possible_switch(&self, sample: Sample) -> bool {
@@ -274,25 +328,23 @@ impl Adapter {
         let mut cover_url = None;
         let mut song_id = track.song_id;
         let need_timeline = sample.duration == 0.;
-        let needs_source =
-            access != LocalAccess::Disabled && (need_timeline || track.cover.is_none());
-        self.sources
-            .retain(|(p, _)| needs_source && std::ptr::eq(*p, profile));
-        if needs_source {
-            self.open(profile);
-        }
-        if let Some((_, source)) = self.sources.first_mut()
-            && let Some(mut matched) = source.matched(track, rate, now, need_timeline, refresh)
+        // 用同一次日志匹配补齐时间轴、跳转目标、封面和歌词编号。
+        if profile.local_log
+            && (access == LocalAccess::Disabled || !need_timeline && track.cover.is_some())
+        {
+            self.suspend_log();
+        } else if profile.local_log
+            && let Some(log) = self.log()
+            && let Some(mut matched) = log.matched(track, rate, now, need_timeline, refresh)
         {
             if track.cover.is_some() {
                 matched.cover_url = None;
             }
             // 单独补图不能覆盖原生时间轴，也不能授予本地跳转。
             if need_timeline {
-                self.clock = Clock::default();
-                self.window = WindowSeek::default();
+                self.reset();
                 if access != LocalAccess::Seek {
-                    matched.seek = None;
+                    matched.local = None;
                 }
                 return matched;
             }
@@ -307,45 +359,71 @@ impl Adapter {
             utc_ticks(),
             now,
         );
-        // 补跳转不替换 SMTC 时间轴。纯进度事件复用已绑定进程，切歌过渡期拒绝旧时长。
-        if !need_timeline
-            && access == LocalAccess::Seek
+        // 红心独立于跳转权限，能原生跳转的会话也可使用。纯进度通知复用探测结果。
+        let window = profile
+            .window_controls
+            .filter(|_| access != LocalAccess::Disabled);
+        if let Some(bind) = window
+            && access.allows(Command::Like)
             && timeline.duration == sample.duration
-            && let Some(bind) = profile.window_seek
         {
-            if refresh || switched || self.window.duration != sample.duration {
-                // 探测失败也缓存到下次完整刷新，避免逐条进度通知重新枚举窗口。
-                self.window = bind(track, sample.duration).unwrap_or(WindowSeek {
+            if refresh
+                || switched
+                || self.window.duration != sample.duration
+                || now >= self.window.next_probe
+            {
+                // 探测失败也缓存，避免逐条进度通知重新枚举窗口。
+                self.window = bind(track, sample.duration, self.stop).unwrap_or(WindowControls {
                     duration: sample.duration,
+                    like: Like::Unavailable,
                     ..Default::default()
                 });
+                self.window.next_probe = now + 7.;
             }
         } else {
-            self.window = WindowSeek::default();
+            self.window = WindowControls {
+                like: if window.is_some() {
+                    Like::Unavailable
+                } else {
+                    Like::Unsupported
+                },
+                ..Default::default()
+            };
         }
         Playback {
             timeline,
-            seek: self.window.target.clone(),
+            local: self.window.target.clone(),
+            like: self.window.like,
             cover_url,
             song_id,
         }
     }
 
     pub fn poll_ms(&self, readback: bool) -> Option<u32> {
-        self.sources
-            .iter()
-            .filter_map(|(_, s)| s.poll_ms(readback))
+        // 播放栏可能晚于 SMTC 就绪，客户端改喜欢或解除禁用也不一定有通知。
+        let window = (self.window.next_probe > 0.).then(|| {
+            // 快照读取失败时也保留最小间隔，避免过期的截止点触发空转。
+            ((self.window.next_probe - now()).max(0.3) * 1000.).ceil() as u32
+        });
+        window
+            .into_iter()
+            .chain(self.log.as_ref().map(|log| log.poll_ms(readback)))
             .min()
     }
 
-    pub fn signals(&self) -> impl Iterator<Item = HANDLE> + '_ {
-        self.sources.iter().filter_map(|(_, s)| s.signal())
+    pub fn signal(&self) -> Option<HANDLE> {
+        self.log.as_ref()?.signal()
     }
 
-    pub fn rearm(&mut self, signal: HANDLE) {
-        self.sources
-            .retain_mut(|(_, s)| s.signal() != Some(signal) || s.rearm());
+    pub fn rearm(&mut self) {
+        if self.log.as_mut().is_some_and(|log| !log.rearm()) {
+            self.suspend_log();
+        }
     }
+}
+
+pub fn competing(reader: Option<&Arc<Reader>>) -> bool {
+    netease::competing(reader).is_some()
 }
 
 #[cfg(test)]
@@ -362,8 +440,8 @@ mod tests {
         };
         profile(&song.app_id).normalize.unwrap()(&mut song);
         assert_eq!((&*song.title, &*song.artist), ("临海", "岛屿乐队"));
-        assert!(profile("other.cloudmusic.exe").supplement.is_none());
-        assert!(profile(r"C:\NetEase\CloudMusic.EXE").supplement.is_some());
+        assert!(!has_local_log("other.cloudmusic.exe"));
+        assert!(has_local_log(r"C:\NetEase\CloudMusic.EXE"));
         song.app_id = "cloudmusic.exe".into();
         let mut adapter = Adapter::default();
         let native = Sample {
@@ -373,10 +451,10 @@ mod tests {
         };
         song.cover = Some(vec![1]);
         let playback = adapter.resolve(&song, LocalAccess::Seek, native, 0., false, true);
-        assert!(playback.seek.is_none());
+        assert!(playback.local.is_none());
         assert_eq!(playback.timeline.position_at(now()), 13.);
         assert!(
-            playback.cover_url.is_none() && adapter.sources.is_empty(),
+            playback.cover_url.is_none() && adapter.log.is_none(),
             "系统已提供时间轴和封面时不打开本地补充源"
         );
     }
@@ -404,9 +482,9 @@ mod tests {
         native.album = "现场版".into();
         assert!(!same_song(&native, &other));
         native.album.clear();
-        other.is_video = true;
+        other.kind = Some(MediaPlaybackType::Video);
         assert!(!same_song(&native, &other));
-        other.is_video = false;
+        other.kind = None;
         other.title = "新歌".into();
         assert!(!same_song(&native, &other));
         other.title = native.title.clone();

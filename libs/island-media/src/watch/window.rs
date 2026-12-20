@@ -1,4 +1,4 @@
-//! 仅在借用窗口跳转时，监听目标进程的可见性和标题变化。复用媒体线程，不轮询 UIA。
+//! 借用窗口控件时，复用媒体线程监听目标进程的可见性和标题变化。
 use crate::runtime::wait_handles;
 use std::cell::Cell;
 use windows::{

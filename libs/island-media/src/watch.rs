@@ -23,13 +23,56 @@ use windows::{
 use crate::{
     callbacks::Callbacks,
     lua::Host,
-    media::{self, Cache, Manager, Session, Source, State, bridge},
+    media::{self, Cache, Manager, Session, Source, State, sessions},
     runtime::{Apartment, Event, Wait, wait_for},
 };
 
 pub(crate) type Snapshot = Arc<std::result::Result<Option<State>, String>>;
 
 const SETTLE: Duration = Duration::from_millis(300);
+const RETRY: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+enum Focus {
+    #[default]
+    Other,
+    // 新标题的首次稳定复查前，纯进度事件不能抹掉切歌证据。
+    Music {
+        stable_at: Instant,
+    },
+    Leaving {
+        deadline: Instant,
+        limit: Instant,
+    },
+}
+
+impl Focus {
+    // 只确认音乐优先级的丢失。恢复播放或另一款音乐接管时立即放行，普通进度通知不续期。
+    fn update(&mut self, music: bool, changing: bool, now: Instant) -> Option<Instant> {
+        if music {
+            if !matches!(self, Self::Music { .. }) {
+                *self = Self::Music { stable_at: now };
+            }
+            return None;
+        }
+        let (deadline, limit) = match *self {
+            Self::Other => return None,
+            Self::Music { stable_at } => {
+                let delay = if now < stable_at { RETRY } else { SETTLE };
+                (now + delay, now + RETRY)
+            }
+            Self::Leaving { deadline, limit } => (deadline, limit),
+        };
+        // 确认切歌后，迟到的暂停、停止不能缩短等待；始终受首次降级时的恢复期限约束。
+        let deadline = if changing { limit } else { deadline };
+        if now >= deadline {
+            *self = Self::Other;
+            return None;
+        }
+        *self = Self::Leaving { deadline, limit };
+        Some(deadline)
+    }
+}
 
 #[derive(Default)]
 struct Recheck {
@@ -58,14 +101,12 @@ impl LikeReadback {
 }
 
 impl Recheck {
-    fn receive(&mut self, shared: &Shared, local: bool) {
+    fn receive(&mut self, shared: &Shared) {
         // 自动重置事件会合并多次通知，普通播控和喜欢各自保留截止点。
         let pending = std::mem::take(&mut *shared.pending.lock().expect("media recheck lock"));
         self.settle = pending.settle.or(self.settle);
-        if let Some(check) = pending.like
-            && local
-            && Instant::now() < check.last
-        {
+        // 首次消费时可能已过期，仍交给 take_due 合并为最后一次补读。
+        if let Some(check) = pending.like {
             self.like = Some(check);
         }
     }
@@ -96,9 +137,22 @@ impl Recheck {
     }
 
     fn observe(&mut self, state: &State) {
-        // 本地来源包含管理器、两端进程和歌曲编号。短暂缺失不代表已切换。
+        // SMTC 切换跳转方式或临时丢失窗口会更新播控凭据，但不代表换了红心。
         self.like.take_if(|check| {
-            state.source != check.source || state.liked.is_some_and(|v| v != check.liked)
+            let changed = match (&check.source, &state.source) {
+                (
+                    Source::System {
+                        session, song_id, ..
+                    },
+                    Source::System {
+                        session: next,
+                        song_id: id,
+                        ..
+                    },
+                ) => session != next || song_id != id,
+                (old, new) => old != new,
+            };
+            changed || state.like.liked().is_some_and(|v| v != check.liked)
         });
     }
 }
@@ -288,6 +342,7 @@ pub(crate) fn bind_session(
     callbacks: &Callbacks,
     changed: &Arc<Event>,
     playback: &Arc<Event>,
+    timeline: bool,
 ) -> Result<Events<Session>> {
     let mut events = Events::new(session);
     events.subscribe(
@@ -300,11 +355,13 @@ pub(crate) fn bind_session(
         |s, h| s.PlaybackInfoChanged(h),
         Session::RemovePlaybackInfoChanged,
     )?;
-    events.subscribe(
-        callbacks.changed::<_, TimelinePropertiesChangedEventArgs>(playback.clone())?,
-        |s, h| s.TimelinePropertiesChanged(h),
-        Session::RemoveTimelinePropertiesChanged,
-    )?;
+    if timeline {
+        events.subscribe(
+            callbacks.changed::<_, TimelinePropertiesChangedEventArgs>(playback.clone())?,
+            |s, h| s.TimelinePropertiesChanged(h),
+            Session::RemoveTimelinePropertiesChanged,
+        )?;
+    }
     Ok(events)
 }
 
@@ -312,6 +369,7 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
     let _apartment = Apartment::init(COINIT_MULTITHREADED)?;
     let callbacks = Callbacks::new()?;
     let changed = Event::new(false)?;
+    let candidates = Event::new(false)?;
     let playback = Event::new(false)?;
     let mut manager = Events::new(media::manager(&Wait::new(&callbacks, Some(stop)))?);
     manager.subscribe(
@@ -324,11 +382,13 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
         |m, h| m.CurrentSessionChanged(h),
         Manager::RemoveCurrentSessionChanged,
     )?;
-    let mut bound: Option<Events<Session>> = None;
-    let mut pair: Vec<Events<Session>> = Vec::new();
-    let mut companion = None;
+    let mut sessions = Vec::new();
+    let mut subscriptions: Vec<Events<Session>> = Vec::new();
+    let mut rescan = false;
     let mut selected = None;
+    let mut focus = Focus::default();
     let mut cache = Cache::default();
+    cache.adapter.stop = Some(stop);
     let mut reload = true;
     let mut recheck = Recheck::default();
     let mut windows = window::Events::default();
@@ -337,106 +397,139 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
         changed.handle(),
         playback.handle(),
         added.handle(),
+        candidates.handle(),
     ];
     let fixed = handles.len();
     loop {
         let wait = Wait::new(&callbacks, Some(stop));
         wait.check()?;
+        // 进度句柄排在 added 前面，连续唤醒时也要接收已经排队的回读请求。
+        if added.signaled() {
+            recheck.receive(shared);
+        }
         // 句柄持续有信号时，即便等待 0 毫秒也不会超时，须在读取前检查截止点。
-        if recheck.deadline().is_some() && recheck.take_due(Instant::now()) {
-            reload = true;
-        }
-        // A failed manager cannot deliver future session changes. Reactivate it on retry.
-        let session = media::session(&manager.source)?;
-        let binding = if bound.as_ref().map(|b| &b.source) != session.as_ref() {
-            bound.take();
-            pair.clear();
-            companion = None;
-            reload = true;
-            session
-                .map(|s| bind_session(s, &callbacks, &changed, &playback))
-                .transpose()
-                .map(|events| bound = events)
-        } else {
-            Ok(())
-        };
-        if reload && let Some(b) = &bound {
-            // 只在会话或属性变化时发现同应用的第二条会话。两侧都订阅，等候迟到的时间轴或权限。
-            let candidates = bridge::pair(&manager.source, &b.source);
-            if !pair
-                .iter()
-                .map(|p| &p.source)
-                .eq(candidates.iter().flatten())
-            {
-                pair = candidates
-                    .iter()
-                    .flatten()
-                    .map(|s| bind_session(s.clone(), &callbacks, &changed, &playback))
-                    .collect::<Result<_>>()
-                    .unwrap_or_default();
-            }
-            companion = candidates
-                .filter(|_| !pair.is_empty())
-                .and_then(|p| bridge::find(&b.source, &p, &wait));
-        }
-        let active = bound
-            .as_ref()
-            .map(|b| bridge::preferred(&b.source, companion.as_ref()));
-        if selected.as_ref() != active {
-            selected = active.cloned();
-            cache = Cache::default();
-            recheck = Recheck::default();
-            reload = true;
-        }
-        let update = active.filter(|_| !reload).map(media::sample);
-        if let Some(Ok(sample)) = &update
-            && cache.adapter.possible_switch(*sample)
+        let now = Instant::now();
+        if recheck.take_due(now)
+            || matches!(focus, Focus::Leaving { deadline, .. } if now >= deadline)
         {
-            // 时间轴先换时合并紧随其后的标题事件。先保留旧锚点，待重读时一起切换。
-            match wait_for([stop, &changed], 120) {
-                Ok(0) => return Ok(()),
-                Err(e) if e.code() != ERROR_TIMEOUT.to_hresult() => return Err(e),
-                _ => {}
+            reload = true;
+        }
+        if std::mem::take(&mut rescan) || reload || candidates.signaled() {
+            sessions = sessions::list(&manager.source)?;
+            // 先订阅再异步读曲目。后台属性只触发重选，避免歌词变化导致前台重读封面和播放栏。
+            if !subscriptions
+                .iter()
+                .map(|s| &s.source)
+                .eq(sessions.iter().map(|c| &c.session))
+            {
+                subscriptions = sessions
+                    .iter()
+                    .filter_map(|c| {
+                        let active = selected.as_ref() == Some(&c.session);
+                        bind_session(
+                            c.session.clone(),
+                            &callbacks,
+                            if active { &changed } else { &candidates },
+                            &playback,
+                            active || c.bridge(),
+                        )
+                        .ok()
+                    })
+                    .collect();
             }
+        }
+        let choice = sessions::select(&sessions, &wait)?;
+        let local = choice.local(&manager.source, &mut cache.adapter, reload);
+        let active = choice.system.filter(|_| local.is_none());
+        let music = choice.playing_music || local.as_ref().is_some_and(|s| s.status == "playing");
+        // 等待期间复用候选属性，恢复或到期时完整重选一次，不能让进度通知带回缓存的旧标题。
+        if music && matches!(focus, Focus::Leaving { .. }) && !reload {
             reload = true;
             continue;
         }
-        let value = binding.and_then(|()| match active {
-            Some(active) => media::snapshot(
-                &manager.source,
-                active,
-                &wait,
-                &mut cache,
-                update.transpose()?,
-            ),
-            None => Ok(cache.adapter.standalone(&manager.source, reload)),
-        });
-        if stop.signaled() {
-            return Ok(());
-        }
-        // 首次探测与装好钩子之间可能错过还原事件，暂停时也补读一次。
-        cache.recheck |= windows.bind(cache.adapter.window_pid());
-        if std::mem::take(&mut cache.recheck) {
-            recheck.settle = Some(Instant::now() + SETTLE);
-        }
-        // 异步读封面时又切了歌，直接重取，避免发布旧封面和新时间轴的混合快照。
-        if changed.signaled() {
-            reload = true;
-            continue;
-        }
-        // 丢弃的快照不会通知 Lua，不能用它提前结束喜欢回读。
-        if let Ok(Some(state)) = &value {
-            recheck.observe(state);
-        }
-        reload = !matches!(&value, Ok(Some(state)) if !state.track.title.is_empty());
-        let retry = value.is_err();
-        shared.publish(value, |name| host.post(name));
+        let changing = !music
+            && !matches!(focus, Focus::Other)
+            && sessions::changing(&sessions, selected.as_ref(), &cache, &wait);
+        let release = focus.update(music, changing, Instant::now());
+        let switching = selected.as_ref() != active.map(|c| &c.session);
+        let retry = if release.is_some() && (switching || active.is_none() && local.is_none()) {
+            // 保留原会话和订阅，连短暂的空候选也不发布。原会话自己的暂停仍正常显示。
+            reload = false;
+            false
+        } else {
+            if switching {
+                selected = active.map(|c| c.session.clone());
+                cache.reset();
+                recheck = Recheck::default();
+                subscriptions.clear();
+                reload = true;
+                continue;
+            }
+            let update = active
+                .filter(|_| !reload)
+                .map(|c| media::sample(&c.session));
+            if let Some(Ok(sample)) = &update
+                && cache.adapter.possible_switch(*sample)
+            {
+                // 时间轴先换时合并紧随其后的标题事件。先保留旧锚点，待重读时一起切换。
+                match wait_for([stop, &changed], 120) {
+                    Ok(0) => return Ok(()),
+                    Err(e) if e.code() != ERROR_TIMEOUT.to_hresult() => return Err(e),
+                    _ => {}
+                }
+                reload = true;
+                continue;
+            }
+            let value = match active {
+                Some(active) => update.transpose().and_then(|sample| {
+                    media::snapshot(&manager.source, active, &wait, &mut cache, sample)
+                }),
+                None => Ok(local),
+            };
+            if stop.signaled() {
+                return Ok(());
+            }
+            // QQ 等会话没有曲目编号，沿用校时的切歌判定，不给新曲补读旧红心。
+            if std::mem::take(&mut cache.switched) {
+                recheck.like = None;
+                if music {
+                    focus = Focus::Music {
+                        stable_at: Instant::now() + SETTLE,
+                    };
+                }
+            }
+            // 首次探测与装好钩子之间可能错过还原事件，暂停时也补读一次。
+            cache.recheck |= windows.bind(cache.adapter.window_pid());
+            if std::mem::take(&mut cache.recheck) {
+                recheck.settle = Some(Instant::now() + SETTLE);
+            }
+            // 订阅或属性暂时不可用时保留候选，避免与同步读取和播控选择分叉。
+            if subscriptions.len() != sessions.len()
+                || sessions.iter().any(sessions::Candidate::failed)
+            {
+                recheck.settle.get_or_insert_with(|| Instant::now() + RETRY);
+            }
+            // 异步读封面时又切了歌，直接重取，避免发布旧封面和新时间轴的混合快照。
+            if changed.signaled() {
+                reload = true;
+                continue;
+            }
+            // 丢弃的快照不会通知 Lua，不能用它提前结束喜欢回读。
+            if let Ok(Some(state)) = &value {
+                recheck.observe(state);
+            }
+            reload = !matches!(&value, Ok(Some(state)) if !state.track.title.is_empty());
+            let retry = value.is_err();
+            shared.publish(value, |name| host.post(name));
+            retry
+        };
         handles.truncate(fixed);
-        handles.extend(cache.adapter.signals());
+        handles.extend(cache.adapter.signal());
         let mut readback = false;
+        let deadline = |check: &Recheck| check.deadline().into_iter().chain(release).min();
         loop {
             // 完整补读保留原定时间，频繁的位置和目录通知不能撤销或顺延它。
-            let timeout = recheck.deadline().map_or(INFINITE, |at| {
+            let timeout = deadline(&recheck).map_or(INFINITE, |at| {
                 at.saturating_duration_since(Instant::now()).as_millis() as u32 + 1
             });
             // 本地源决定补读间隔；没有补读需求的正常会话只等系统事件。
@@ -459,12 +552,16 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
                 }
                 2 => break,
                 3 => {
-                    recheck.receive(shared, active.is_none());
+                    recheck.receive(shared);
                     if retry {
                         break;
                     }
                     shared.notify(false, |name| host.post(name));
                     readback = true;
+                }
+                4 => {
+                    rescan = true;
+                    break;
                 }
                 index if index == handles.len() => {
                     // 最小化通知可能早于布局变更，合并一轮后再读。暂停时也不依赖播放事件。
@@ -473,12 +570,12 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
                             .settle
                             .get_or_insert_with(|| Instant::now() + SETTLE);
                     }
-                    if recheck.deadline().is_some_and(|at| at <= Instant::now()) {
+                    if deadline(&recheck).is_some_and(|at| at <= Instant::now()) {
                         break;
                     }
                 }
-                index => {
-                    cache.adapter.rearm(handles[index]);
+                _ => {
+                    cache.adapter.rearm();
                     break;
                 }
             }
@@ -488,6 +585,37 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn music_handoff_waits_for_stable_loss_and_cannot_starve() {
+        use super::*;
+        let mut focus = Focus::default();
+        let start = Instant::now();
+        assert_eq!(focus.update(false, false, start), None, "首次显示无需等待");
+        focus.update(true, false, start);
+        // 先报暂停，随后新标题到达。原截止点不能把卡片交给视频。
+        assert_eq!(focus.update(false, false, start), Some(start + SETTLE));
+        assert!(focus.update(false, true, start + SETTLE / 2).is_some());
+        assert!(focus.update(false, false, start + SETTLE * 2).is_some());
+        let resumed = start + SETTLE * 2;
+        assert_eq!(focus.update(true, false, resumed), None);
+        // 真正暂停后即使不断收到进度事件，也只确认一次。
+        for i in 0..10 {
+            let now = resumed + SETTLE * i / 10;
+            assert_eq!(focus.update(false, false, now), Some(resumed + SETTLE));
+        }
+        let paused = resumed + SETTLE;
+        assert_eq!(focus.update(false, false, paused), None);
+        assert_eq!(focus.update(false, true, paused), None);
+        // 先换标题，再报进度、暂停。播放器失联也不能无限等待。
+        focus = Focus::Music {
+            stable_at: paused + SETTLE,
+        };
+        focus.update(true, false, paused);
+        let lost = paused + SETTLE / 2;
+        assert_eq!(focus.update(false, false, lost), Some(lost + RETRY));
+        assert_eq!(focus.update(false, true, lost + RETRY), None);
+    }
+
     #[test]
     fn like_readbacks_survive_frequent_notifications_and_stop_after_two_retries() {
         use super::*;
@@ -509,7 +637,7 @@ mod tests {
                 assert_eq!(deadline, Some(now));
                 reads.push(ms);
             }
-            state.liked = (ms < 700).then_some(false);
+            state.like = crate::Like::Toggle((ms < 700).then_some(false));
             check.observe(&state);
         }
         assert_eq!(reads, [300, 500, 700, 1400]);
@@ -531,16 +659,27 @@ mod tests {
             worker.retry_listen();
             assert!(worker.added.signaled() && !worker.added.signaled());
             let mut check = Recheck::default();
-            check.receive(&worker.shared, true);
+            check.receive(&worker.shared);
             assert!(check.like.is_some());
             let settle = check.settle.unwrap();
             state.source = Source::Fixture(id);
-            state.liked = liked;
+            state.like = crate::Like::Toggle(liked);
             check.observe(&state);
             assert_eq!(check.deadline(), Some(settle));
             assert!(check.take_due(settle));
             assert_eq!(check.deadline(), None);
         }
+        // 持续收到进度通知，首次接收请求已错过所有截止点时仍补读一次。
+        let now = Instant::now();
+        worker.shared.pending.lock().unwrap().like = Some(LikeReadback::new(
+            Source::Fixture(1),
+            true,
+            now - Duration::from_secs(2),
+        ));
+        let mut delayed = Recheck::default();
+        delayed.receive(&worker.shared);
+        assert!(delayed.take_due(now));
+        assert!(!delayed.take_due(now));
     }
 
     #[test]
@@ -618,8 +757,7 @@ mod tests {
             (None, 10),
         ] {
             let mut s = state("paused", 50, 120);
-            s.can_like = true;
-            s.liked = liked;
+            s.like = crate::Like::Toggle(liked);
             publish(s, expected);
         }
     }

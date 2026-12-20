@@ -271,6 +271,9 @@ impl Lua {
             }
             String::from_utf8(self.string(-1)).ok()
         };
+        self.field(1, c"liked");
+        // SAFETY: 只接受布尔值，未提供状态和明确未喜欢不能混用。
+        let liked = (self.kind(-1) == BOOLEAN).then(|| unsafe { lua_toboolean(self, -1) != 0 });
         Some(crate::Target {
             session_id: field(c"session_id")?.parse().ok()?,
             app_id: field(c"app_id")?,
@@ -278,6 +281,7 @@ impl Lua {
             artist: field(c"artist")?,
             album: field(c"album")?,
             status: field(c"status")?,
+            liked,
         })
     }
 

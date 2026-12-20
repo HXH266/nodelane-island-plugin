@@ -3,11 +3,10 @@
 mod cleardesk;
 
 use super::{
-    Bridge, Check, Identity, LocalControl, LocalTarget, Playback, Profile, STANDARD, Supplement,
-    window,
+    Bridge, Check, Identity, Like, LocalControl, LocalTarget, Playback, Profile, STANDARD, window,
 };
 use crate::{
-    media::{Command, Manager, Source, State, Track, changed},
+    media::{Command, Manager, Source, State, Track, changed, sessions},
     timeline::{Timeline, now},
 };
 use serde_json::Value;
@@ -39,7 +38,7 @@ pub(super) const PROFILE: Profile = Profile {
         "neteasecloudmusic",
         "网易云音乐",
     ],
-    supplement: Some(open),
+    local_log: true,
     bridge: Some(Bridge {
         // InfLink-rs 将曲目编号写入流派。标记只用于匹配同曲，不授予播控权限。
         song_id: |p| {
@@ -80,8 +79,8 @@ fn same_song(native: &Track, enhanced: &Track) -> bool {
         && (native.album.is_empty() || enhanced.album.is_empty() || native.album == enhanced.album)
 }
 
-struct Log {
-    reader: Arc<Reader>,
+pub(super) struct Log {
+    pub(super) reader: Arc<Reader>,
     image: Option<HSTRING>,
     client: Option<Arc<cleardesk::Client>>,
     change: Option<HANDLE>,
@@ -90,9 +89,16 @@ struct Log {
 }
 
 #[derive(Debug)]
-struct Reader {
+pub(crate) struct Reader {
     path: PathBuf,
     events: Mutex<Events>,
+}
+
+impl PartialEq for Reader {
+    fn eq(&self, other: &Self) -> bool {
+        // 日志游标是复核用的缓存，追加事件不会改变系统会话身份。
+        self.path == other.path
+    }
 }
 
 impl Reader {
@@ -129,8 +135,7 @@ struct Probe {
     toggle: bool,
     previous: bool,
     next: bool,
-    like: bool,
-    liked: Option<bool>,
+    like: Like,
     seek: bool,
 }
 
@@ -182,8 +187,11 @@ impl Log {
         if refresh
             || self.probe.as_ref().is_none_or(|p| {
                 // CEF 刚启动或换页时可能暂时不提供控件，不能永久记住一次失败。
-                let incomplete =
-                    !p.toggle || !p.previous || !p.next || !p.like || layout && !p.seek;
+                let incomplete = !p.toggle
+                    || !p.previous
+                    || !p.next
+                    || p.like == Like::Unavailable
+                    || layout && !p.seek;
                 p.target.resource != resource
                     || !Arc::ptr_eq(&p.target.client, &client)
                     || p.host != host
@@ -194,7 +202,6 @@ impl Log {
         {
             let controls = cleardesk::Controls::find(host, pid);
             let can = |command| controls.as_ref().is_some_and(|c| c.can(command));
-            let (like, liked) = controls.as_ref().map_or((false, None), |c| c.like_state());
             self.probe = Some(Probe {
                 target: Arc::new(Target {
                     resource,
@@ -208,8 +215,9 @@ impl Log {
                 toggle: can(Command::Toggle),
                 previous: can(Command::Previous),
                 next: can(Command::Next),
-                like,
-                liked,
+                like: controls
+                    .as_ref()
+                    .map_or(Like::Unavailable, cleardesk::Controls::like_state),
                 seek: layout && controls.is_some_and(|c| c.prepare_seek(pid, 0.5).is_some()),
             });
         }
@@ -233,7 +241,7 @@ fn portable_dir(root: &str) -> Option<PathBuf> {
     Some(PathBuf::from(root))
 }
 
-fn open() -> Option<Box<dyn Supplement>> {
+pub(super) fn open(reader: Option<&Arc<Reader>>) -> Option<Log> {
     // 显式配置无效时不回退到另一份安装的日志。
     let (root, image) = match env::var_os("ISLAND_CLOUDMUSIC_DIR") {
         Some(root) => {
@@ -247,12 +255,18 @@ fn open() -> Option<Box<dyn Supplement>> {
         None => (PathBuf::from(env::var_os("LOCALAPPDATA")?), None),
     };
     let dir = root.join(r"NetEase\CloudMusic");
-    (dir.is_absolute() && (image.is_some() || dir.is_dir()))
-        .then(|| Box::new(listen(dir, image)) as Box<dyn Supplement>)
+    if !dir.is_absolute() || image.is_none() && !dir.is_dir() {
+        return None;
+    }
+    let mut log = listen(dir, image);
+    if let Some(reader) = reader.filter(|r| r.path == log.reader.path) {
+        log.reader = reader.clone();
+    }
+    Some(log)
 }
 
 fn listen(dir: PathBuf, image: Option<HSTRING>) -> Log {
-    let mut log = Log {
+    Log {
         reader: Arc::new(Reader {
             path: dir.join("cloudmusic.elog"),
             events: Mutex::default(),
@@ -262,9 +276,17 @@ fn listen(dir: PathBuf, image: Option<HSTRING>) -> Log {
         change: None,
         buffering: false,
         probe: None,
-    };
-    log.watch_directory();
-    log
+    }
+}
+
+// 发送系统命令前复用监听游标；即使加载行已滑出预读窗口也能发现恢复播放的本地歌曲。
+pub(super) fn competing(reader: Option<&Arc<Reader>>) -> Option<()> {
+    cleardesk::window()?;
+    let mut log = open(reader)?;
+    let song = log.song(now(), true)?;
+    let host = log.client(&song)?.host()?.0;
+    song.track(Some(host))?;
+    Some(())
 }
 
 impl Drop for Log {
@@ -276,31 +298,31 @@ impl Drop for Log {
     }
 }
 
-impl Supplement for Log {
-    fn poll_ms(&self, readback: bool) -> Option<u32> {
+impl Log {
+    pub(super) fn poll_ms(&self, readback: bool) -> u32 {
         // 常驻写入句柄会合并目录通知。SMTC 借用日志进度期间即使主窗暂时消失，缓冲也要能超时恢复。
         if self.buffering
             || self.client.as_ref().is_some_and(|c| c.running())
             || cleardesk::window().is_some()
         {
-            Some(if readback { 60 } else { 300 })
+            if readback { 60 } else { 300 }
         } else {
             // 目录通知可能被常驻写入句柄合并或延迟，恢复时不能只等句柄唤醒。
-            Some(3000)
+            3000
         }
     }
 
-    fn signal(&self) -> Option<HANDLE> {
+    pub(super) fn signal(&self) -> Option<HANDLE> {
         self.change
     }
 
-    fn rearm(&mut self) -> bool {
+    pub(super) fn rearm(&mut self) -> bool {
         // SAFETY: 本线程独占目录通知句柄，等待完成后再重新布防。
         self.change
             .is_some_and(|handle| unsafe { FindNextChangeNotification(handle) }.is_ok())
     }
 
-    fn matched(
+    pub(super) fn matched(
         &mut self,
         track: &Track,
         rate: f64,
@@ -343,36 +365,53 @@ impl Supplement for Log {
         };
         Some(Playback {
             timeline,
-            seek,
+            local: seek,
+            like: Like::Unsupported,
             cover_url: song.cover_url,
             song_id: Some(song.resource.id),
         })
     }
 
-    fn standalone(&mut self, manager: &Manager, refresh: bool) -> Option<State> {
+    fn song(&self, at: f64, competing: bool) -> Option<Song> {
+        let mut events = self.reader.read(at).ok()?;
+        let song = events.song.as_mut()?;
+        // 独立播放后再接入 SMTC 时从此刻的日志进度校时，不能接着旧的暂停点走。
+        song.smtc = None;
+        song.clock?
+            .eligible(at, competing, self.image.is_some())
+            .then(|| song.clone())
+    }
+
+    pub(super) fn loading(&self) -> bool {
+        // 只看本轮已读到的实际点播，预查下一首权限的 pending 不代表切歌。
+        let events = self.reader.events.lock().expect("NetEase log lock");
+        events
+            .song
+            .as_ref()
+            .is_some_and(|song| song.clock.is_none())
+    }
+
+    pub(super) fn standalone(
+        &mut self,
+        manager: &Manager,
+        refresh: bool,
+        competing: bool,
+    ) -> Option<State> {
         self.watch_directory();
         // 仅有旧日志不能激活卡片；须核实日志进程、唯一主窗和实际加载的播放资源。
         cleardesk::window()?;
         let at = now();
-        let song = self.reader.read(at).ok()?.song.clone()?;
+        let song = self.song(at, competing)?;
         let clock = song.clock?;
         let timeline = clock.snapshot(at);
-        if self.image.is_some()
-            && timeline.rate > 0.
-            && timeline.position_at(at) >= timeline.duration
-        {
-            return None;
-        }
-        // 直接在客户端点喜欢不一定写播放日志。仅本地会话在补读时低频刷新，SMTC 不需要喜欢状态。
+        // 直接在客户端点喜欢不一定写播放日志。网易云仅本地会话需要低频刷新。
         let refresh = refresh || self.probe.as_ref().is_some_and(|p| at - p.at >= 7.);
         let probe = self.probe(&song, refresh)?;
         let track = song.track(Some(probe.host))?;
-        let liked = song.liked(probe.at, probe.liked);
         Some(State {
             source: Source::Local(manager.clone(), probe.target.clone()),
             netease_id: track.song_id,
             track,
-            cover_url: song.cover_url,
             is_video: false,
             status: clock.status(),
             can_play: false,
@@ -380,8 +419,11 @@ impl Supplement for Log {
             can_toggle: probe.toggle,
             can_previous: probe.previous,
             can_next: probe.next,
-            can_like: probe.like,
-            liked,
+            like: match probe.like {
+                Like::Toggle(value) => Like::Toggle(song.liked(probe.at, value)),
+                other => other,
+            },
+            cover_url: song.cover_url,
             can_seek: probe.seek,
             timeline,
         })
@@ -433,15 +475,35 @@ impl LocalControl for Target {
         let (song, clock) = events.loaded(resource).ok_or_else(changed)?;
         let timeline = clock.timeline;
         let track = song.track(Some(host)).ok_or_else(changed)?;
+        let expected = match &check {
+            Check::Local { target, .. } => target.liked,
+            Check::System(_) => None,
+        };
         let validate = |events: &mut Events| {
+            let competing = if let Check::Local {
+                manager,
+                target,
+                wait,
+            } = &check
+            {
+                let items = sessions::list(manager)?;
+                let choice = sessions::for_control(manager, &items, wait)?;
+                target.check(choice.allow_local, &track, clock.status())?;
+                Some(choice.system.is_some())
+            } else {
+                None
+            };
             // SMTC 校验和无障碍查询均可能跨过切歌。二者完成后再补读，核实资源和两个进程。
             self.reader.refresh_control(events)?;
             let (song, latest) = events.loaded(resource).ok_or_else(changed)?;
             if latest.loaded != clock.loaded
+                || competing.is_some_and(|other| !latest.eligible(now(), other, self.client.portable()))
                 || !self.client.matches(resource.pid, latest.loaded)
                 || latest.timeline.duration != timeline.duration
                 || latest.status() != clock.status()
                 || matches!(command, Command::Seek(seconds) if !song.can_seek(seconds))
+                // 托盘可能先于按钮确认用户在客户端的操作。
+                || command == Command::Like && song.liked(now(), expected) != expected
                 || song.track(Some(host)).as_ref() != Some(&track)
                 || self.client.host() != Some((host, pid))
             {
@@ -451,11 +513,11 @@ impl LocalControl for Target {
         };
         let Command::Seek(seconds) = command else {
             // 查询按钮身份与可用性排在系统校验后，防止投递给刚变成其他动作的控件。
-            let Check::Local(check) = check else {
+            let Check::Local { .. } = check else {
                 return Ok(false);
             };
-            check(&track, clock.status())?;
-            let Some(invoke) = controls.prepare_button(pid, command, timeline.rate > 0.) else {
+            let Some(invoke) = controls.prepare_button(pid, command, timeline.rate > 0., expected)
+            else {
                 return Ok(false);
             };
             validate(&mut events)?;
@@ -469,14 +531,11 @@ impl LocalControl for Target {
         let post = controls
             .prepare_seek(pid, ratio)
             .ok_or_else(|| Error::new(E_FAIL, "NetEase seek bar unavailable or covered"))?;
-        match check {
-            Check::Local(check) => check(&track, clock.status())?,
-            Check::System(system) => {
-                // 日志时钟仅用于补缺，原生时间轴恢复后必须重新选择跳转方式。
-                let (native, sample) = system.read_seek()?;
-                if sample.duration > 0. || !resource.matches(&native, &track) {
-                    return Err(changed());
-                }
+        if let Check::System(system) = &check {
+            // 日志时钟仅用于补缺，原生时间轴恢复后必须重新选择跳转方式。
+            let (native, sample) = system.read_local()?;
+            if sample.duration > 0. || !resource.matches(&native, &track) {
+                return Err(changed());
             }
         }
         validate(&mut events)?;
@@ -695,6 +754,7 @@ impl Events {
                 metadata,
                 cover_url,
                 trial: details["freeTrialInfo"].is_object(),
+                smtc: None,
                 clock: Some(Clock {
                     timeline: Timeline::new(0., f64::from(duration) / 1000., 1., at),
                     loaded: at,
@@ -706,75 +766,79 @@ impl Events {
             return Some(());
         }
         let song = self.song.as_mut().filter(|s| s.resource.pid == pid)?;
-        let clock = song.clock.as_mut()?;
-        if at < clock.anchor {
-            return None;
-        }
-        let mut position = clock.snapshot(at).position_at(at);
-        let mut rate = clock.timeline.rate;
-        let mut startup = Startup::Done;
-        // 首秒内的首次播放确认或启动缓冲都从零对齐，不能把加载时间算成已播放时间。
-        let fresh = at - clock.loaded <= 1. && clock.startup != Startup::Done;
-        match name {
-            "PlayerBuffering" | "PlayerBufferingEnd" => {
-                let start = name == "PlayerBuffering";
-                let play_id = |id: &str| positive(id.split_once('_')?.0);
-                if data.split('"').skip(1).step_by(2).find_map(play_id) != Some(song.resource.id)
-                    || start == clock.frozen(at).is_some()
-                {
-                    return None;
-                }
-                if fresh && start {
-                    position = 0.;
-                }
-                clock.buffering = start.then_some((at, position));
+        // 日志时钟只跟随客户端事件。系统校时使用副本，SMTC 消失后不能把 changing 当成本地暂停。
+        for clock in std::iter::once(song.clock.as_mut()?).chain(&mut song.smtc) {
+            if at < clock.anchor {
+                return None;
             }
-            "native播放state" => {
-                let (state, id) = data.split_once(",\"")?;
-                let (id, instance) = id.split_once('"')?.0.split_once('_')?;
-                if positive(id)? != song.resource.id {
-                    return None;
-                }
-                let instance = (!instance.is_empty()).then_some(instance);
-                rate = match state {
-                    "1" => {
-                        song.instance = instance.map(Arc::from);
-                        1.
+            let mut position = clock.snapshot(at).position_at(at);
+            let mut rate = clock.timeline.rate;
+            let mut startup = Startup::Done;
+            // 首秒内的首次播放确认或启动缓冲都从零对齐，不能把加载时间算成已播放时间。
+            let fresh = at - clock.loaded <= 1. && clock.startup != Startup::Done;
+            match name {
+                "PlayerBuffering" | "PlayerBufferingEnd" => {
+                    let start = name == "PlayerBuffering";
+                    let play_id = |id: &str| positive(id.split_once('_')?.0);
+                    if data.split('"').skip(1).step_by(2).find_map(play_id)
+                        != Some(song.resource.id)
+                        || start == clock.frozen(at).is_some()
+                    {
+                        return None;
                     }
-                    "2" => 0.,
-                    "4" => {
-                        // 同曲重开可能迟到旧实例的停止通知。只比较本次开播确认过的完整标记。
-                        if let (Some(active), Some(stopped)) = (song.instance.as_deref(), instance)
-                            && active != stopped
-                        {
-                            return None;
+                    if fresh && start {
+                        position = 0.;
+                    }
+                    clock.buffering = start.then_some((at, position));
+                }
+                "native播放state" => {
+                    let (state, id) = data.split_once(",\"")?;
+                    let (id, instance) = id.split_once('"')?.0.split_once('_')?;
+                    if positive(id)? != song.resource.id {
+                        return None;
+                    }
+                    let instance = (!instance.is_empty()).then_some(instance);
+                    rate = match state {
+                        "1" => {
+                            song.instance = instance.map(Arc::from);
+                            1.
                         }
-                        self.song = None;
-                        return Some(());
+                        "2" => 0.,
+                        "4" => {
+                            // 同曲重开可能迟到旧实例的停止通知。只比较本次开播确认过的完整标记。
+                            if let (Some(active), Some(stopped)) =
+                                (song.instance.as_deref(), instance)
+                                && active != stopped
+                            {
+                                return None;
+                            }
+                            self.song = None;
+                            return Some(());
+                        }
+                        _ => return None,
+                    };
+                    if fresh && clock.startup == Startup::Loaded {
+                        position = 0.;
                     }
-                    _ => return None,
-                };
-                if fresh && clock.startup == Startup::Loaded {
-                    position = 0.;
+                    if fresh && state == "1" {
+                        startup = Startup::Playing;
+                    }
                 }
-                if fresh && state == "1" {
-                    startup = Startup::Playing;
+                "setPlayingPosition" => {
+                    position = data.split(',').next()?.parse::<f64>().ok()?;
+                    if !(0.0..=clock.timeline.duration).contains(&position) {
+                        return None;
+                    }
+                    if let Some((_, frozen)) = &mut clock.buffering {
+                        *frozen = position;
+                    }
                 }
+                _ => return None,
             }
-            "setPlayingPosition" => {
-                position = data.split(',').next()?.parse::<f64>().ok()?;
-                if !(0.0..=clock.timeline.duration).contains(&position) {
-                    return None;
-                }
-                if let Some((_, frozen)) = &mut clock.buffering {
-                    *frozen = position;
-                }
-            }
-            _ => return None,
+            clock.startup = startup;
+            clock.anchor = at;
+            clock.timeline = Timeline::new(position, clock.timeline.duration, rate, at);
         }
-        clock.startup = startup;
-        clock.anchor = at;
-        clock.timeline = Timeline::new(position, clock.timeline.duration, rate, at);
         Some(())
     }
 }
@@ -857,6 +921,7 @@ struct Song {
     cover_url: Option<Arc<str>>,
     trial: bool,
     clock: Option<Clock>,
+    smtc: Option<Clock>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -876,6 +941,15 @@ struct Clock {
 }
 
 impl Clock {
+    fn eligible(self, at: f64, competing: bool, portable: bool) -> bool {
+        // 系统会话存在时，仅在播且未到曲尾的本地歌曲可以接管，旧按钮也按此复核。
+        let t = self.snapshot(at);
+        (!competing || self.timeline.rate > 0.)
+            && (!(competing || portable)
+                || self.timeline.rate == 0.
+                || t.position_at(at) < t.duration)
+    }
+
     fn status(self) -> &'static str {
         if self.timeline.rate == 0. {
             "paused"
@@ -972,6 +1046,7 @@ impl Song {
             }),
             trial: false,
             clock: None,
+            smtc: None,
         })
     }
 
@@ -979,7 +1054,7 @@ impl Song {
         if !self.resource.matches(track, self.track(host)?.as_ref()) {
             return None;
         }
-        self.clock.as_mut()
+        Some(self.smtc.get_or_insert(self.clock?))
     }
 }
 
@@ -1134,6 +1209,8 @@ mod tests {
         portable(&mut events, 2800, END);
         portable(&mut events, 3734, PAUSE);
         check_clock(&events, 4734, 2., 0., "paused");
+        let paused = events.loaded(current).unwrap().1;
+        assert!(!paused.eligible(4.734, true, false) && paused.eligible(4.734, false, false));
         portable(&mut events, 4734, PLAY);
         portable(&mut events, 5734, START);
         portable(&mut events, 5800, START);
@@ -1552,7 +1629,7 @@ mod tests {
         let dir = env::temp_dir().join(format!("island-media-{}", std::process::id()));
         // 宿主可能先于便携版首次启动；没有日志目录也必须保留后续订阅机会。
         let mut log = listen(dir.clone(), None);
-        assert!(log.signal().is_none() && log.poll_ms(false).is_some());
+        assert!(log.signal().is_none() && log.poll_ms(false) > 0);
         fs::create_dir(&dir)?;
         let path = dir.join("cloudmusic.elog");
         let mut file = File::create_new(&path)?;
@@ -1578,11 +1655,13 @@ mod tests {
                 .map(|s| s.timeline)
         };
         assert!(read(&mut log, 1., 4.).is_none());
+        assert!(log.loading());
         file.write_all(&bytes[split..])?;
         file.sync_all()?;
         assert_eq!(crate::runtime::wait_handles(&[handle], 1000).unwrap(), 0);
         assert!(log.rearm());
         assert_eq!(read(&mut log, 1., 4.).unwrap().position_at(4.), 2.);
+        assert!(!log.loading());
         assert_eq!(read(&mut log, 0., 5.).unwrap().position_at(6.), 3.);
         assert_eq!(read(&mut log, 0., 9.).unwrap().position_at(9.), 3.);
         file.write_all(&encode(&format!("{}\n", event(9000, START))))?;
@@ -1590,17 +1669,22 @@ mod tests {
         assert_eq!((frozen.rate, frozen.position_at(11.)), (0., 3.));
         let snapshot = log.matched(&track, 2., 10., true, false).unwrap();
         assert_eq!(snapshot.song_id, Some(75));
-        assert!(snapshot.seek.is_none() && log.poll_ms(false).is_some());
+        assert!(snapshot.local.is_none() && log.poll_ms(false) > 0);
         file.write_all(&encode(&format!("{}\n", event(11000, END))))?;
         let resumed = read(&mut log, 2., 12.).unwrap();
         assert_eq!((resumed.rate, resumed.position_at(12.)), (2., 5.));
+        // SMTC 暂停的只是补充进度。断开后本地接管，重连不能回退，曲尾交还给浏览器。
+        let local = log.song(13., true).unwrap().clock.unwrap();
+        assert_eq!(local.timeline.position_at(13.), 9.);
+        assert!(local.eligible(34., true, false) && !local.eligible(34.1, true, false));
+        assert_eq!(read(&mut log, 1., 14.).unwrap().position_at(14.), 10.);
         // 挂在托盘暂停数小时后，冷启动仍需找到最初的加载事件。
         file.write_all(&vec![0; 2 * 1024 * 1024])?;
         let mut cold = listen(dir.clone(), None);
         assert_eq!(read(&mut cold, 0., 12.).unwrap().duration, 30.04);
         // 有原生时间轴、没有系统封面时只借用已加载曲目的专辑图和歌词编号。
         let mut adapter = crate::players::Adapter {
-            sources: vec![(crate::players::profile(APP), Box::new(cold))],
+            log: Some(cold),
             ..Default::default()
         };
         let native = crate::timeline::Sample {
@@ -1610,11 +1694,13 @@ mod tests {
         };
         let Playback {
             timeline: t,
-            seek: local,
+            local,
+            like,
             cover_url: image,
             song_id,
         } = adapter.resolve(&track, LocalAccess::Seek, native, 0., false, false);
         assert_eq!(song_id, Some(75));
+        assert_eq!(like, Like::Unsupported);
         assert_eq!(
             image.as_deref(),
             Some("https://p3.music.126.net/test/1.jpg?param=192y192")
@@ -1636,10 +1722,20 @@ mod tests {
             false,
         );
         assert!(mismatch.cover_url.is_none() && mismatch.song_id.is_none());
-        assert!(mismatch.seek.is_none() && mismatch.timeline.duration == 0.);
-        other.app_id = "other.cloudmusic.exe".into();
+        assert!(mismatch.local.is_none() && mismatch.timeline.duration == 0.);
+        other.cover = Some(vec![1]);
         adapter.resolve(&other, LocalAccess::Seek, native, 0., false, false);
-        assert!(adapter.signals().next().is_none(), "切换应用释放旧订阅");
+        assert!(adapter.signal().is_none(), "系统信息完整后释放补充源");
+        assert!(
+            adapter
+                .reader()
+                .unwrap()
+                .events
+                .lock()
+                .unwrap()
+                .song
+                .is_some()
+        );
         drop(adapter);
         // 加载事件已滑出冷启动范围，但长驻监听与播控须继续使用同一个锚点。
         file.write_all(&[0x91])?; // 编码后的换行

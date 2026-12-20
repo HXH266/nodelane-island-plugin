@@ -2,7 +2,7 @@
 //! QQMusicTrackPreviewWindow.MatchesCaption（MIT，Copyright (c) 2026 AmorFate）。
 mod footer;
 
-use super::{Check, Identity, LocalControl, LocalTarget, Profile, STANDARD, WindowSeek, window};
+use super::{Check, Identity, Like, LocalControl, Profile, STANDARD, WindowControls, window};
 use crate::{
     lyrics,
     media::{self, Command, Track, changed},
@@ -31,7 +31,7 @@ pub(super) const PROFILE: Profile = Profile {
         tolerance: 0.35,
         max_age: 2.,
     },
-    window_seek: Some(bind),
+    window_controls: Some(bind),
     lyrics: Some(lyrics::Source::Qq),
     ..STANDARD
 };
@@ -95,7 +95,7 @@ fn player(pid: u32) -> Option<(HWND, String)> {
     None
 }
 
-fn bind(track: &Track, duration: f64) -> Option<WindowSeek> {
+fn bind(track: &Track, duration: f64, stop: Option<&Event>) -> Option<WindowControls> {
     let pid = window::owner(daemon()?);
     let (process, created, path) = window::process(pid, "QQMusic.exe", None)?;
     if track.app_id.contains(['\\', '/'])
@@ -103,21 +103,30 @@ fn bind(track: &Track, duration: f64) -> Option<WindowSeek> {
     {
         return None;
     }
-    let target = player(pid)
-        .filter(|(_, caption)| matches_caption(caption, track))
-        .map(|_| {
-            Arc::new(Target {
+    let mut controls = WindowControls {
+        pid: Some(pid),
+        duration,
+        like: Like::Unavailable,
+        ..Default::default()
+    };
+    if let Some((host, caption)) = player(pid)
+        && matches_caption(&caption, track)
+    {
+        // 探测只读，丢弃本轮 UIA 对象；切歌或窗口重建后不能把旧红心交给新曲目。
+        let liked = footer::Heart::find(host, pid, stop).map(|heart| heart.liked);
+        if window::alive(&process) && player(pid) == Some((host, caption)) {
+            if let Some(liked) = liked {
+                controls.like = Like::Toggle(Some(liked));
+            }
+            controls.target = Some(Arc::new(Target {
                 pid,
                 process,
                 created,
                 duration,
-            }) as LocalTarget
-        });
-    Some(WindowSeek {
-        pid: Some(pid),
-        duration,
-        target,
-    })
+            }));
+        }
+    }
+    Some(controls)
 }
 
 #[derive(Debug)]
@@ -157,10 +166,11 @@ impl LocalControl for Target {
     }
 
     fn control(&self, command: Command, check: Check<'_>) -> Result<bool> {
-        let (Command::Seek(seconds), Check::System(system)) = (command, check) else {
+        let Check::System(system) = check else {
             return Ok(false);
         };
-        if !(0.0..=self.duration).contains(&seconds) {
+        if matches!(command, Command::Seek(seconds) if self.duration <= 0. || !(0.0..=self.duration).contains(&seconds))
+        {
             return Ok(false);
         }
         let current = || {
@@ -178,24 +188,43 @@ impl LocalControl for Target {
             system.wait.callbacks,
             &song_changed,
             &notify,
+            true,
         )?;
-        let (track, initial) = system.read_seek()?;
+        let (track, initial) = system.read_local()?;
         if initial.duration != self.duration
             || !matches_caption(&window.1, &track)
             || current()? != window
         {
             return Err(changed());
         }
+        // 悬停与 UIA 复核均可能耗时，按下前同步复核会话、权限、时长和窗口。
+        let verify = || {
+            let (_, before) = system.read_local()?;
+            if before.duration != self.duration || current()? != window || song_changed.signaled() {
+                return Err(changed());
+            }
+            Ok(before)
+        };
+        let seconds = match command {
+            Command::Like => {
+                let Some(heart) = footer::Heart::find(window.0, self.pid, None) else {
+                    return Ok(false);
+                };
+                // 客户端里已改过喜欢状态时撤销旧手势，不能把喜欢变成取消。
+                if system.target.liked != Some(heart.liked) {
+                    return Err(changed());
+                }
+                return Ok(heart.toggle(|| verify().is_ok()).is_some());
+            }
+            Command::Seek(seconds) => seconds,
+            _ => return Ok(false),
+        };
         let Some((hit, click)) =
             footer::prepare(window.0, self.pid, self.duration, seconds / self.duration)
         else {
             return Ok(false);
         };
-        // 悬停与 UIA 复核均可能耗时，按下前同步复核会话、权限、时长和窗口。
-        let before = system.seek_sample(&track)?;
-        if before.duration != self.duration || current()? != window || song_changed.signaled() {
-            return Err(changed());
-        }
+        let before = verify()?;
         // 落在同一刻度时不点击，避免无位移却触发续播。长音频也按实际落点复核。
         if paused && (hit.landing - before.position).abs() <= (hit.step / 2.).max(0.5) {
             return Ok(true);
@@ -226,7 +255,7 @@ impl LocalControl for Target {
             }
         }
         // 保持暂停的版本也须确认位置，不能把窗口接收了鼠标消息当作跳转成功。
-        let (_, after) = system.read_seek()?;
+        let (_, after) = system.read_local()?;
         Ok(landed(before, after, hit.landing, sent, 0.))
     }
 }
@@ -246,70 +275,29 @@ mod tests {
             duration: 240.,
             updated: 1,
         };
-        let seek = Sample {
-            position: 5.3,
-            updated: 12_500_000,
-            ..before
-        };
         let sent = 10_000_000;
-        assert!(landed(before, seek, 4.3, sent, 1.));
-        for other in [
-            Sample {
-                position: 75.25,
-                ..seek
-            },
-            Sample {
-                position: 60.,
-                ..seek
-            },
-            Sample {
-                duration: 241.,
-                ..seek
-            },
-            Sample {
-                updated: 9_000_000,
-                ..seek
-            },
-            Sample {
-                updated: 19_000_000,
-                ..seek
-            },
-        ] {
-            assert!(!landed(before, other, 4.3, sent, 1.));
-        }
-        assert!(!landed(
-            before,
-            Sample {
-                position: 75.3,
-                ..seek
-            },
-            76.,
-            sent,
-            1.
-        ));
-        // 2 倍速自然播放 650 ms 即可推进 1.3 秒；暂停超时回读也不能拿原位置充当成功。
-        let natural = Sample {
-            position: 76.3,
-            updated: 16_500_000,
-            ..before
+        let after = |position, duration, ms: i64| Sample {
+            position,
+            duration,
+            updated: sent + ms * 10_000,
         };
-        assert!(!landed(before, natural, 76., sent, 2.));
-        assert!(!landed(before, before, 76., sent, 0.));
-        assert!(!landed(
-            before,
-            Sample {
-                updated: natural.updated,
-                ..before
-            },
-            76.,
-            sent,
-            0.
-        ));
-        assert!(landed(before, natural, 76., sent, 0.));
+        let jump = |sample| landed(before, sample, 4.3, sent, 1.);
+        assert!(jump(after(5.3, 240., 250)));
+        assert!(!jump(after(60., 240., 250)));
+        assert!(!jump(after(5.3, 241., 250)));
+        assert!(!jump(after(5.3, 240., -100)));
+        assert!(!jump(after(5.3, 240., 900)));
+        // 2 倍速自然播放 650 ms 即可推进 1.3 秒；暂停超时回读也不能拿原位置充当成功。
+        let forward = |sample, rate| landed(before, sample, 76., sent, rate);
+        assert!(!forward(after(75.3, 240., 250), 1.));
+        assert!(!forward(after(76.3, 240., 650), 2.));
+        assert!(!forward(before, 0.));
+        assert!(!forward(after(75., 240., 650), 0.));
+        assert!(forward(after(76.3, 240., 650), 0.));
     }
 
     #[test]
-    fn only_read_only_audio_borrows_a_window_without_replacing_the_native_clock() {
+    fn like_does_not_depend_on_seek_permission_or_replace_the_native_clock() {
         // 以本进程代替探测所得的已绑定进程；只验证事件路由，不访问桌面播放器。
         let pid = std::process::id();
         let exe = HSTRING::from(std::env::current_exe().unwrap().as_path());
@@ -331,18 +319,21 @@ mod tests {
             duration,
             updated: 0,
         };
-        for (video, status, native, borrow) in [
-            (false, "paused", false, true),
-            (false, "playing", false, true),
-            (false, "paused", true, false),
-            (false, "changing", false, false),
-            (true, "playing", false, false),
+        let heart = Like::Toggle(Some(false));
+        for (video, status, native, expected) in [
+            (false, "paused", false, heart),
+            (false, "playing", false, heart),
+            (false, "paused", true, heart),
+            (false, "changing", false, Like::Unavailable),
+            (true, "playing", false, Like::Unsupported),
         ] {
             let mut adapter = Adapter {
-                window: WindowSeek {
+                window: WindowControls {
                     pid: Some(pid),
                     duration,
                     target: Some(target.clone()),
+                    like: heart,
+                    next_probe: now() + 7.,
                 },
                 ..Default::default()
             };
@@ -350,11 +341,22 @@ mod tests {
             let playback = adapter.resolve(&song, access, sample, 0., false, false);
             assert_eq!(playback.timeline.position_at(now()), 19.);
             assert_eq!(playback.timeline.duration, duration);
-            assert_eq!(playback.seek.is_some(), borrow);
+            let borrow = expected == heart;
+            assert_eq!(access.allows(Command::Like), borrow);
+            assert_eq!(access.allows(Command::Seek(1.)), borrow && !native);
+            assert_eq!(playback.like, expected);
+            assert_eq!(playback.local.is_some(), borrow);
             assert_eq!(adapter.window_pid(), borrow.then_some(pid));
+            assert_eq!(adapter.poll_ms(false).is_some(), borrow);
+            // 窗口临时禁用，甚至守护进程尚未出现，暂停期间都不能停掉恢复探测。
+            adapter.window.target = None;
+            assert_eq!(adapter.poll_ms(false).is_some(), borrow);
+            adapter.window.pid = None;
+            assert_eq!(adapter.poll_ms(false).is_some(), borrow);
             assert!(playback.song_id.is_none() && playback.cover_url.is_none());
             let missing = adapter.resolve(&song, access, Sample::default(), 0., false, false);
-            assert!(missing.seek.is_none() && adapter.window_pid().is_none());
+            assert!(missing.local.is_none() && adapter.window_pid().is_none());
+            assert!(adapter.poll_ms(false).is_none());
         }
     }
 

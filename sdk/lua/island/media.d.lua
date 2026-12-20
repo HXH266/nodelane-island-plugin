@@ -4,7 +4,7 @@
 
 ---@class IslandMediaState
 ---@field session_id string # Opaque control target; may change with the track ID, local player or SMTC session. Do not persist.
----@field is_local_session boolean # True only for standalone local playback. SMTC stays false even with local seek support.
+---@field is_local_session boolean # True only for standalone local playback. SMTC stays false even with local controls.
 ---@field app_id string
 ---@field netease_id? string # Decimal NetEase track ID from the loaded resource or enhanced session.
 ---@field title string
@@ -23,8 +23,9 @@
 ---@field can_toggle boolean # SMTC or local play/pause toggle, independent of can_play and can_pause.
 ---@field can_next boolean
 ---@field can_previous boolean
----@field can_like boolean # The verified local player exposes a unique like button; not the current like state.
----@field liked? boolean # True if liked, false if unliked; nil for SMTC or when the local button does not report a state.
+---@field supports_like boolean # Show the heart for this session even if the control is temporarily unavailable.
+---@field can_like boolean # The player currently exposes a unique, actionable like button.
+---@field liked? boolean # True if liked, false if unliked; nil when unknown. Read back from the player.
 ---@field can_seek boolean # Native seek or a local target. QQ Music's fallback requires its visible, non-minimized player window.
 
 ---@class IslandMediaOutput
@@ -34,14 +35,14 @@
 ---@field bands? number[] # Seven relative levels in [0, 1], bass to treble, when loopback is active.
 
 ---@class IslandMedia
----@field current fun(): IslandMediaState?, string? # Current SMTC session or supported local playback. Nil without an error if neither is active.
----@field watch fun(event?: string): IslandSubscription?, string? # Posts event (default "island.media") when state changes.
+---@field current fun(): IslandMediaState?, string? # Prefers playing music from adapted players over other SMTC sessions. Nil without an error if no media is available.
+---@field watch fun(event?: string): IslandSubscription?, string? # Posts event (default "island.media") when state changes. Brief music transitions are coalesced before switching to another source.
 ---@field play fun(state: IslandMediaState): boolean, string?
 ---@field pause fun(state: IslandMediaState): boolean, string?
 ---@field toggle fun(state: IslandMediaState): boolean, string?
 ---@field next fun(state: IslandMediaState): boolean, string?
 ---@field previous fun(state: IslandMediaState): boolean, string?
----@field like fun(state: IslandMediaState): boolean, string? # Invoke the player's like toggle once.
+---@field like fun(state: IslandMediaState): boolean, string? # Send one toggle if can_like. Watch for the confirmed liked state.
 ---@field seek fun(state: IslandMediaState, seconds: number): boolean, string? # Request [0, duration]; watch for the actual position.
 ---@field output fun(analyze?: boolean): IslandMediaOutput?, string? # True samples loopback, false stops it, omitted reads volume and peak only.
 ---@field set_volume fun(id: string, level: number): IslandMediaOutput?, string? # Set [0, 1] only if id is still the default; positive values unmute.
