@@ -2,13 +2,22 @@
 ==IslandPlugin==
 @id          qq
 @name        QQ 消息
-@description 好友、群、频道、新邮件和运营活动提醒可单独开关，有待处理消息时点带红点的 QQ 图标查看
-@version     0.2.3
+@description 好友、群、频道、新邮件和运营活动提醒可单独开关，支持调节提醒时长，点带红点的 QQ 图标查看积压通知
+@version     0.2.4
 @author      NodeLane
 @api         1
 @min_host    0.4.2
 @icon        qq.store/icon.png
 ==/IslandPlugin==
+
+==Settings==
+message = { type = "toggle", label = "好友消息", default = true }
+group = { type = "toggle", label = "群消息", default = true, description = "包括群聊中的 @我 消息。" }
+guild = { type = "toggle", label = "频道消息", default = true, description = "包括频道私信、@我 消息和发言邀请。" }
+mail = { type = "toggle", label = "新邮件提醒", default = true }
+campaign = { type = "toggle", label = "运营活动提醒", default = true }
+alert_duration = { type = "slider", label = "提醒时长", default = 3, min = 1, max = 30, step = 1, unit = "秒", description = "调整后续横幅和强提醒的停留时间。轻提示固定显示 1.5 秒。" }
+==/Settings==
 
 ==Channels==
 inbox = { label = "积压通知", kind = "activity", resident = "on_demand" }
@@ -323,8 +332,19 @@ island.preview(function(request)
 end)
 
 local alerts = {}
+-- 同一 ID 只会在提醒或积压列表中出现，返回值表示列表是否需要刷新。
+local function withdraw(id)
+  local active = alerts[id]
+  if not active then return remove(id) ~= nil end
+  alerts[id] = nil
+  active.handle:dismiss()
+  return false
+end
+
 local function show(item)
   local id, channel = item.id, classify(item)
+  -- 同 ID 的更新可能改成已关闭的类型，旧提醒也要撤回。
+  if not island.settings[channel] then return withdraw(id) end
   local row = notification(item, channel)
   sequence = sequence + 1
   -- 系统通知不提供发送时间，在接收时记录，不能用横幅结束或翻页的时间。
@@ -335,8 +355,11 @@ local function show(item)
     table.insert(pending, 1, row)
     return true
   end
-  alerts[id] = island.alert {
+  local duration = island.settings.alert_duration
+  local handle = island.alert {
     id = id, channel = channel, view = message(row),
+    -- 长横幅显示期间，给后续消息留出排队时间。
+    duration = duration, ttl = math.max(10, duration * 2),
     on_click = row.activate,
     on_end = function(reason)
       alerts[id] = nil
@@ -350,18 +373,27 @@ local function show(item)
       end
     end,
   }
+  alerts[id] = { channel = channel, handle = handle }
   return previous ~= nil
 end
+
+island.on("settings", function(settings)
+  for id, active in pairs(alerts) do
+    if not settings[active.channel] then withdraw(id) end
+  end
+  local count = #pending
+  for i = count, 1, -1 do
+    if not settings[pending[i].channel] then table.remove(pending, i) end
+  end
+  if #pending ~= count then publish() end
+end)
 
 island.notifications.watch({
   source = "QQ", default_enabled = true, activation_keys = { "subcmd", "chatType" },
   activation_origins = { "ntqq-notification://ExternalCommand", "guild-notification://ExternalCommand" },
 }, function(batch)
   local changed = false
-  for _, id in ipairs(batch.removed) do
-    if alerts[id] then alerts[id]:dismiss(); alerts[id] = nil end
-    if remove(id) then changed = true end
-  end
+  for _, id in ipairs(batch.removed) do changed = withdraw(id) or changed end
   for _, item in ipairs(batch.added) do changed = show(item) or changed end
   for _, item in ipairs(batch.updated) do changed = show(item) or changed end
   if changed then publish() end

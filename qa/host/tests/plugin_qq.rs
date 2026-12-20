@@ -1,3 +1,6 @@
+#[allow(dead_code)]
+#[path = "common/activity.rs"]
+mod activity;
 #[path = "common/inbox.rs"]
 mod inbox;
 #[allow(dead_code)]
@@ -7,14 +10,15 @@ mod support;
 use inbox::{AVATAR, click, compact, expanded, step};
 use island_core::{
     activity::{
-        ActivityId, AlertEndReason::*, AlertSnapshot, ChannelPolicy, DEFAULT_ALERT_TTL,
-        HostCommand, Residency,
+        ActivityId, AlertEndReason::*, AlertSnapshot, BANNER_DURATION, ChannelPolicy,
+        DEFAULT_ALERT_TTL, HostCommand, Residency,
     },
     layout::{Layout, Paint},
     stage::StageEvent,
     view::{Color, ImageFit},
 };
-use std::fs;
+use island_script::PluginHost;
+use std::{fs, time::Duration};
 use support::{Fixture, next};
 
 const ICON: &[u8] = include_bytes!("../../../plugins/qq/assets/icon.png");
@@ -160,6 +164,11 @@ island.notifications.watch = function(filter, callback)
         {id="c", texts={"摄影交流", "看图"}, activation={chattype="4"}, activate=action("new", true)},
         {id="d", texts={"新邮件来自 阿远", "集合地点"}, activate=action("mail", true)},
       } }
+    elseif name == "reclassify" then
+      callback { added={{id="o", texts={"[有人@我] 小林", "集合", "车友群"}}}, removed={}, updated={
+        {id="c", texts={"小林", "看图", "摄影群"}},
+        {id="d", texts={"阿远", "集合地点"}},
+      } }
     elseif name == "verify_no_raise" then
       assert(foreground == browser_hwnd and raised == 0 and scheduled == nil and not attached)
       assert(allowed_any == 3)
@@ -176,7 +185,7 @@ island.notifications.watch = function(filter, callback)
       scheduled = nil
       second()
       assert(not qq_iconic and foreground == qq_hwnd and raised == 2 and not attached and scheduled == nil)
-    else
+    elseif name ~= "sync" then
       error("未知步骤：" .. tostring(name))
     end
     island.activity {id="receipt"}
@@ -194,9 +203,11 @@ fn labels(view: &Layout) -> Vec<&str> {
         .collect()
 }
 
-#[test]
-fn qq_notifications_follow_their_id_from_banner_to_inbox() {
-    let files = Fixture::new();
+fn activity_id() -> ActivityId {
+    ActivityId::new("qq", "inbox")
+}
+
+fn start(files: &Fixture) -> PluginHost {
     let dir = files.dir.join("plugins");
     fs::create_dir(dir.join("qq.store")).unwrap();
     fs::write(dir.join("qq.store/icon.png"), ICON).unwrap();
@@ -208,8 +219,14 @@ fn qq_notifications_follow_their_id_from_banner_to_inbox() {
         format!("{header}]]{AVATAR}{FIXTURE}{body}"),
     )
     .unwrap();
-    let mut host = files.start();
-    let inbox = ActivityId::new("qq", "inbox");
+    files.start()
+}
+
+#[test]
+fn qq_notifications_follow_their_id_from_banner_to_inbox() {
+    let files = Fixture::new();
+    let mut host = start(&files);
+    let inbox = activity_id();
     let channels = &host.plugins()[0].policy.channels;
     let on_demand = ChannelPolicy::Activity {
         resident: Residency::OnDemand,
@@ -223,7 +240,10 @@ fn qq_notifications_follow_their_id_from_banner_to_inbox() {
         };
         assert_eq!((&*a.id.id, &*a.channel), (id, channel));
         assert_eq!(channels[channel], ChannelPolicy::DEFAULT_ALERT);
-        assert_eq!((a.duration, a.ttl), (None, DEFAULT_ALERT_TTL));
+        assert_eq!(
+            (a.duration, a.ttl),
+            (Some(BANNER_DURATION), DEFAULT_ALERT_TTL)
+        );
         assert_eq!(a.clickable, matches!(id, "b" | "c" | "d"));
         let compact = compact(&a.views, None);
         let full = expanded(&a.views);
@@ -346,5 +366,76 @@ fn qq_notifications_follow_their_id_from_banner_to_inbox() {
     finish(&multi, Timeout);
     click(&host, &expanded(&activity("inbox").views), "clear");
     assert_eq!(next(&host), HostCommand::End(inbox));
+    assert_eq!(host.unload("qq"), island_script::UnloadResult::Exited);
+}
+
+#[test]
+fn qq_settings_filter_live_and_pending_notifications_without_reloading() {
+    let files = Fixture::new();
+    fs::write(
+        files.dir.join("config.toml"),
+        "[plugins.qq.settings]\nmessage=false\nguild=false\ncampaign=false\nalert_duration=1",
+    )
+    .unwrap();
+    let mut host = start(&files);
+    let batch = step(&host, "sync");
+    let [
+        HostCommand::Alert(group),
+        HostCommand::Alert(mail),
+        HostCommand::Alert(active),
+    ] = batch.as_slice()
+    else {
+        panic!("启动时应只收到两条群消息和一封邮件")
+    };
+    assert_eq!(
+        [&*group.id.id, &*mail.id.id, &*active.id.id],
+        ["b", "d", "f"]
+    );
+    assert_eq!(mail.duration, Some(Duration::from_secs(1)));
+    for alert in [group, mail] {
+        assert!(host.route(StageEvent::AlertEnded(
+            alert.id.clone(),
+            alert.revision,
+            Timeout
+        )));
+    }
+    let pending = step(&host, "sync");
+    assert_eq!(
+        labels(&expanded(&inbox::activity(&pending).views))[1],
+        "2 条待处理 · 1 条提到我"
+    );
+
+    // 关闭群消息同时撤回在途和积压的群消息，保留邮件；开启频道不补发。
+    activity::change(
+        &mut host,
+        toml::toml! { group = false guild = true alert_duration = 30 },
+    );
+    let changed = step(&host, "sync");
+    let [HostCommand::Dismiss(id), HostCommand::Upsert(inbox)] = changed.as_slice() else {
+        panic!("应撤回群提醒并刷新积压列表")
+    };
+    assert_eq!(id, &active.id);
+    let list = expanded(&inbox.views);
+    assert_eq!(labels(&list)[1], "1 条待处理");
+    inbox::button(&list, "open:d");
+
+    let revised = step(&host, "revise");
+    let [HostCommand::Alert(guild), HostCommand::Upsert(_)] = revised.as_slice() else {
+        panic!("应按新设置提醒频道消息，邮件只更新列表")
+    };
+    assert_eq!(&*guild.channel, "guild");
+    assert_eq!(guild.duration, Some(Duration::from_secs(30)));
+    assert_eq!(guild.ttl, Duration::from_secs(60));
+
+    // 在途和积压的同 ID 通知改为已关闭类型时，一并清掉旧内容。
+    assert_eq!(
+        step(&host, "reclassify"),
+        [
+            HostCommand::Dismiss(guild.id.clone()),
+            HostCommand::End(activity_id())
+        ]
+    );
+    activity::change(&mut host, toml::toml! { mail = false guild = false });
+    assert!(step(&host, "revise").is_empty());
     assert_eq!(host.unload("qq"), island_script::UnloadResult::Exited);
 }
