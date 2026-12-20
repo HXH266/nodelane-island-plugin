@@ -14,32 +14,34 @@ $root = (Get-Item "$PSScriptRoot\..").FullName
 $target = Join-Path $root 'target'
 $output = Join-Path $target 'packages'
 $stage = Join-Path $target ([guid]::NewGuid().ToString('N'))
-# 插件各自携带直接依赖的模块；其余模块供其他插件自行选用。
-$modules = [ordered]@{
-    battery = @('power')
-    bilibili = @('bilibili')
-    clock = @()
-    devices = @('devices')
-    ime = @('ime')
-    mail = @('mail', 'clipboard')
-    media = @('media', 'json')
-    network = @('network')
-    nodeseek = @('json', 'nodeseek')
-    notes = @()
-    privacy = @()
-    qq = @()
-    quota = @('json', 'quota')
-    resources = @('resources')
-    stocks = @('json')
-    timer = @()
-    translate = @('clipboard', 'json', 'selection', 'utf8')
-    weather = @('json', 'location')
-    wechat = @('wechat')
+$plugins = [ordered]@{}
+foreach ($folder in Get-ChildItem -LiteralPath "$root\plugins") {
+    $id = $folder.Name
+    if (!$folder.PSIsContainer -or $id.Length -gt 64 -or $id -cnotmatch '^[a-z0-9]+(-[a-z0-9]+)*$') {
+        throw "plugins 下只能放插件 ID 目录：$id"
+    }
+    if ($Only -and $id -cnotin $Only) { continue }
+    $src = $folder.FullName
+    $build = Get-Content -LiteralPath "$src\build.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+    # 禁止把字符串 "false" 当成真值，开发插件只能用 -Only 显式选中。
+    if ($build.release -isnot [bool] -or $build.modules -isnot [array]) {
+        throw "$id/build.json 需要布尔值 release 和数组 modules"
+    }
+    if (!$Only -and !$build.release) { continue }
+    $entry = Get-Content -LiteralPath "$src\init.lua" -Raw -Encoding UTF8
+    if ($entry -cnotmatch '(?m)^@id[ \t]+(\S+)' -or $Matches[1] -cne $id) {
+        throw "$id 目录名与入口 @id 不符"
+    }
+    foreach ($name in $build.modules) {
+        if ($name -isnot [string] -or $name -cnotmatch '^[a-z0-9_]+$' -or
+            !(Test-Path -LiteralPath "$root\libs\island-$name\Cargo.toml" -PathType Leaf)) {
+            throw "$id 的原生模块无效：$name"
+        }
+    }
+    $plugins[$id] = $build
 }
-
-if (!$Only) { $Only = $modules.Keys }
 foreach ($id in $Only) {
-    if ($id -cnotin $modules.Keys) { throw "未知插件：$id" }
+    if ($id -cnotin $plugins.Keys) { throw "未知插件：$id" }
 }
 $flags = $env:CARGO_ENCODED_RUSTFLAGS
 $link = $env:_LINK_
@@ -48,39 +50,36 @@ try {
     # 防止 DLL 泄露本机源码和调试文件路径。
     $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$env:USERPROFILE=/build", "--remap-path-prefix=$root=/plugins") -join [char]31
     $env:_LINK_ = "$link /PDBALTPATH:%_PDB%"
-    cargo build --workspace --release --locked --target-dir $target --target x86_64-pc-windows-msvc
-    if ($LASTEXITCODE) { throw '原生模块构建失败' }
+    $modules = $plugins.Values | ForEach-Object { $_.modules } | Sort-Object -Unique
+    if ($modules) {
+        $crates = foreach ($name in $modules) { '-p'; "island-$name" }
+        cargo build @crates --release --locked --target-dir $target --target x86_64-pc-windows-msvc
+        if ($LASTEXITCODE) { throw '原生模块构建失败' }
+    }
     [void][IO.Directory]::CreateDirectory($output)
-    foreach ($id in $Only) {
+    foreach ($id in $plugins.Keys) {
+        $src = "$root\plugins\$id"
         $dir = Join-Path $stage $id
-        # 源码和安装目录共用 @icon 相对路径，运行包只带所需素材，不带展示截图。
-        [void][IO.Directory]::CreateDirectory("$dir\$id.store")
-        if (Test-Path -LiteralPath "plugins\$id\init.lua" -PathType Leaf) {
-            # 目录插件只收集入口同级的 Lua 源文件，资源和原生模块仍按清单装配。
-            Copy-Item -Path "plugins\$id\*.lua" -Destination $dir
-        } else {
-            Copy-Item -LiteralPath "plugins\$id.lua" -Destination "$dir\init.lua"
+        [void][IO.Directory]::CreateDirectory($dir)
+        Get-ChildItem -LiteralPath $src -File -Filter '*.lua' | Copy-Item -Destination $dir
+        # 运行时仍按 <id>.store/ 寻址；商店资料由 CLI 从插件目录旁读取。
+        if (Test-Path -LiteralPath "$src\assets" -PathType Container) {
+            foreach ($asset in Get-ChildItem -LiteralPath "$src\assets" -Recurse -Force) {
+                if ($asset.Attributes -band [IO.FileAttributes]::ReparsePoint -or
+                    (!$asset.PSIsContainer -and $asset.Name -notmatch '^(NOTICE\.txt|.+\.(png|jpe?g))$')) {
+                    throw "不允许随包携带此资源：$($asset.FullName)"
+                }
+            }
+            Copy-Item -LiteralPath "$src\assets" -Destination "$dir\$id.store" -Recurse
         }
-        Copy-Item -LiteralPath "plugins\$id.store\icon.png" -Destination "$dir\$id.store"
-        if ($id -eq 'qq') {
-            Copy-Item -LiteralPath "plugins\qq.store\mail.png" -Destination "$dir\qq.store"
-        }
-        if ($id -eq 'mail') {
-            foreach ($logo in 'qq', 'netease', 'exmail', 'gmail', 'icloud') {
-                Copy-Item -LiteralPath "plugins\mail.store\$logo.png" -Destination "$dir\mail.store"
+        if ($plugins[$id].release) {
+            [void][IO.Directory]::CreateDirectory("$dir.store")
+            Copy-Item -LiteralPath "$src\assets\icon.png", "$src\store\screenshots.json" -Destination "$dir.store"
+            if (Test-Path -LiteralPath "$src\store\README.md" -PathType Leaf) {
+                Copy-Item -LiteralPath "$src\store\README.md" -Destination "$dir.store"
             }
         }
-        if ($id -eq 'media') {
-            Copy-Item -LiteralPath "plugins\media.store\coast.jpg", "plugins\media.store\NOTICE.txt" -Destination "$dir\media.store"
-        }
-        if ($id -eq 'quota') {
-            Copy-Item -LiteralPath "plugins\quota.store\logos" -Destination "$dir\quota.store" -Recurse
-        }
-        if ($id -in 'wechat', 'translate', 'devices') {
-            Copy-Item -LiteralPath "plugins\$id.store\NOTICE.txt" -Destination "$dir\$id.store"
-        }
-        Copy-Item -LiteralPath "plugins\$id.store" -Destination "$dir.store" -Recurse
-        foreach ($name in $modules[$id]) {
+        foreach ($name in $plugins[$id].modules) {
             [void][IO.Directory]::CreateDirectory("$dir\island")
             Copy-Item -LiteralPath "$target\x86_64-pc-windows-msvc\release\island_$name.dll" -Destination "$dir\island\$name.dll"
         }

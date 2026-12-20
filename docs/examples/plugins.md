@@ -1,6 +1,6 @@
 # 发行插件
 
-入口 `plugins/<id>.lua` 或 `plugins/<id>/init.lua` 在包内均为 `init.lua`。目录插件同时携带入口同级的 Lua 模块。下表列出其他随包文件，开发时按同样的结构[装配调试目录](../modules/index.md)。
+每个插件独占 `plugins/<id>/`，`init.lua` 是入口，`build.json` 声明发行状态和原生依赖。打包时复制入口同级的 Lua 模块，将 `assets/` 装配为运行目录下的 `<id>.store/`。`store/` 仅存商店展示资料。下表按安装后的路径列出其他随包文件，开发时按同样的结构[装配调试目录](../modules/index.md)。
 
 | 插件 ID | 随包文件 | 可参考的行为 |
 | --- | --- | --- |
@@ -8,6 +8,7 @@
 | `bilibili` | `island/bilibili.dll` | 宿主 0.4.4 起。扫码登录、分类提醒、消息详情和主站每日签到 |
 | `clock` | 无 | 宿主 0.4.7 起。常驻显示系统时间，内置多套预设与自定义占位符模板、矢量表盘与三种胶囊排版；展开首页查看可点击三周或整月阴阳双历与联网自动同步的国务院放假调休，次页查看节日与自定义纪念日精确倒计时，支持一键复制与整点报时 |
 | [`devices`](../modules/system.md) | `island/devices.dll` | 宿主 0.4.2 起。对同一设备消抖，只报告真实变化；「显示与设备」常驻显示蓝牙与 2.4G 无线鼠标、键盘、耳机等设备电量，支持每台设备的显示开关、自动/手动刷新、预警与告警阈值、颜色和电量提示 |
+| [`fluxdown`](fluxdown.md) | `fluxdown.store/NOTICE.txt` | 宿主 0.4.9 起。查看本机 FluxDown 下载任务、分段进度、速度和剩余时间，接收完成或失败提醒。启用本机管理 API 后可逐个暂停、继续 |
 | [`ime`](../modules/ime.md) | `island/ime.dll` | 宿主 0.4.2 起。实时显示当前前台窗口中英输入模式与大小写锁定状态，切换时轻提示，展开可快捷切换中英、大小写、全半角与中英标点并打开系统语言设置 |
 | [`mail`](../modules/mail.md) | `island/mail.dll`、`island/clipboard.dll`、`mail.store/` 下的服务商图标 | 宿主 0.4.7 起。合并多个 IMAP 收件箱并通过 SMTP 发信、回复和转发，岛上可直接写信、回复和转发，历史邮件不亮红点。默认只显示未读并同步已读，可在收件箱或详情删除通知（仅本机隐藏，不删服务器邮件），可开启「只显示验证码」或关闭「只显示未读」 |
 | [`media`](#正在播放) | `island/media.dll`、`island/json.dll`、`media.store/coast.jpg`（预览封面）、`media.store/NOTICE.txt` | 宿主 0.4.7 起。播控、网易云收起态歌词与封面配色、整页同步歌词和系统主音量 |
@@ -24,9 +25,9 @@
 | [`weather`](weather.md) | `island/json.dll`、`island/location.dll` | 电脑定位或按区县、乡镇搜索选城；默认和风天气（StoneLeaves 匿名接口），可切换小米天气（中国大陆）或 Open-Meteo，所选源获取失败时自动切换其他源，查看实况、逐时和未来六天预报，背景随昼夜和天气变化 |
 | [`wechat`](../modules/wechat.md) | `island/wechat.dll`、`wechat.store/NOTICE.txt` | 宿主 0.4.2 起。通过 UI Automation 读取微信 4.x 会话未读消息，支持按好友、群消息、群聊 `@我`、服务号和公众号单独开关提醒（服务号与公众号默认关闭，提示时长默认 15 秒，1–30 秒动态可调），支持会话头像、已读联动撤回和点击唤醒直达 |
 
-哔哩哔哩、系统时间、正在播放、NodeSeek、AI 额度、股票与期货、划词翻译和天气使用宿主 0.4.2 内置的 `island.http`。
+哔哩哔哩、系统时间、FluxDown、正在播放、NodeSeek、AI 额度、股票与期货、划词翻译和天气使用宿主 0.4.2 内置的 `island.http`。
 
-商店和安装后的 `@icon` 共用 `plugins/<id>.store/icon.png`。哔哩哔哩使用[客户端下载页](https://app.bilibili.com/)的[小电视图标](https://i0.hdslb.com/bfs/activity-plat/static/20220518/49ddaeaba3a23f61a6d2695de40d45f0/2nqyzFm9He.jpeg)，NodeSeek 使用[首页](https://www.nodeseek.com/)的[站点标识](https://www.nodeseek.com/static/image/favicon/android-chrome-512x512.png)，QQ 使用 Windows 客户端图标。邮箱使用白底信封，岛内另绘透明底信封。随手记使用自绘黄色折角便签，股票与期货使用自绘红绿蜡烛图，输入法指示使用自绘蓝橙双键帽，系统时间使用自绘深蓝表盘与日历角标。AI 额度以 ChatGPT Windows 客户端标志为参考，用 `gpt-image-2.6-sunburst` 生成。其余九枚由同一模型成组生成后分切、调色。
+商店和安装后的 `@icon` 共用 `plugins/<id>/assets/icon.png`。哔哩哔哩使用[客户端下载页](https://app.bilibili.com/)的[小电视图标](https://i0.hdslb.com/bfs/activity-plat/static/20220518/49ddaeaba3a23f61a6d2695de40d45f0/2nqyzFm9He.jpeg)，NodeSeek 使用[首页](https://www.nodeseek.com/)的[站点标识](https://www.nodeseek.com/static/image/favicon/android-chrome-512x512.png)，[FluxDown](https://github.com/zerx-lab/FluxDown/blob/v0.6.14/assets/logo/windows/app_icon.ico) 和 QQ 使用各自的 Windows 客户端图标。邮箱使用白底信封，岛内另绘透明底信封。随手记使用自绘黄色折角便签，股票与期货使用自绘红绿蜡烛图，输入法指示使用自绘蓝橙双键帽，系统时间使用自绘深蓝表盘与日历角标。AI 额度以 ChatGPT Windows 客户端标志为参考，用 `gpt-image-2.6-sunburst` 生成。其余九枚由同一模型成组生成后分切、调色。
 
 各插件为每个 Channel 提供预览，以下内容分别展示。桌面同时最多有一个展开体。
 

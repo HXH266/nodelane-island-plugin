@@ -1,23 +1,27 @@
 # FluxDown
 
-[目录插件源码](../../sdk/examples/fluxdown/)适用于 Windows x64 和 Island 0.4.9 起的宿主，按 FluxDown 0.6.14 的本机数据结构和[管理 API](https://github.com/zerx-lab/FluxDown/blob/v0.6.14/website-v2/public/openapi.json)开发。客户端更新后，数据库字段或接口可能变化。
+`plugins/fluxdown/` 适用于 Windows x64 和 Island 0.4.9 起的宿主，按 FluxDown 0.6.14 的本机数据结构和[管理 API](https://github.com/zerx-lab/FluxDown/blob/v0.6.14/website-v2/public/openapi.json)开发。客户端更新后，数据库字段或接口可能变化。
 
-## 运行
+## 安装
+
+在 Island 插件商店搜索「FluxDown」，或[本地导入](../guide/publish.md#本地导入) `packages/fluxdown-1.0.2.island`。图标取自 FluxDown 0.6.14 的 Windows 客户端，随包提供，无需手动提取。
+
+## 源码调试与打包
 
 从插件仓库根目录用 PowerShell 执行。按[开发指南](../guide/index.md)设置 `$island` 和 `$cli`。
 
 ```powershell
-$dir = & .\sdk\examples\fluxdown\stage.ps1
-& $island --dev-plugins .\target\examples
+$dir = '.\target\dev\fluxdown'
+New-Item -ItemType Directory -Force "$dir\fluxdown.store" | Out-Null
+Copy-Item .\plugins\fluxdown\*.lua $dir
+Copy-Item .\plugins\fluxdown\assets\* "$dir\fluxdown.store"
+& $island --dev-plugins .\target\dev
 ```
 
-脚本把 Lua 文件复制到 `target/examples/fluxdown/`，从本机安装的 FluxDown 的 `app_icon.ico` 原样提取 256 像素 PNG。找不到时用 `-IconFile` 指定该文件的路径。图标仅在本机装配。
-
-正式版宿主请跳过 `--dev-plugins`，在生成 `$dir` 后[打包并导入](../guide/publish.md)。
+正式版宿主请跳过 `--dev-plugins`。单独构建并验签时使用 Island 0.4.9 或更新版本的 CLI，安装包输出到 `target/packages/`：
 
 ```powershell
-& $cli pack $dir --output .\target\fluxdown-1.0.2.island
-& $cli verify .\target\fluxdown-1.0.2.island
+.\scripts\pack.ps1 -Only fluxdown -Cli $cli
 ```
 
 ## 查看和控制下载
@@ -34,7 +38,7 @@ $dir = & .\sdk\examples\fluxdown\stage.ps1
 
 ```powershell
 $dll = Join-Path (Split-Path $island) 'lua51.dll'
-python -B -m qa.examples.fluxdown.test_plugin $dll ..\island\sdk\lua
+python -B -m plugins.fluxdown.tests.test_plugin $dll ..\island\sdk\lua
 ```
 
 测试在临时目录构造任务库，用模拟管理 API 检查加载、预览、分段重排、未知大小、同名任务、翻页、过期操作、提醒去重和卸载取消。可在「渠道与诊断」查看下载进度预览，预览中的按钮不操作任务。

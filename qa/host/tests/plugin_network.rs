@@ -45,7 +45,7 @@ fn plugin(module: &str) -> Fixture {
     fs::create_dir(f.dir.join("plugins/island")).unwrap();
     fs::write(
         f.dir.join("plugins/network.lua"),
-        include_bytes!("../../../plugins/network.lua"),
+        include_bytes!("../../../plugins/network/init.lua"),
     )
     .unwrap();
     fs::write(

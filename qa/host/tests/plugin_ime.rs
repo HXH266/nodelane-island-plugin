@@ -21,7 +21,7 @@ use island_script::{PluginEvent, PluginHost, SettingsUpdate, UnloadResult, disco
 use std::fs;
 use support::{Fixture, next};
 
-const SOURCE: &[u8] = include_bytes!("../../../plugins/ime.lua");
+const SOURCE: &[u8] = include_bytes!("../../../plugins/ime/init.lua");
 
 const MOCK_MODULE: &str = r#"
 local s = {

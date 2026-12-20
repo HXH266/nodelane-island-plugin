@@ -28,7 +28,7 @@ fn plugin() -> support::Fixture {
     fs::create_dir_all(entry.join("island")).unwrap();
     fs::write(
         entry.join("init.lua"),
-        include_bytes!("../../../plugins/resources.lua"),
+        include_bytes!("../../../plugins/resources/init.lua"),
     )
     .unwrap();
     files

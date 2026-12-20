@@ -1,2 +1,7 @@
 plugins/**/*.lua text eol=crlf
+plugins/**/NOTICE.txt text eol=crlf
+plugins/*/store/README.md text eol=lf
+# 保留已签名版本使用的换行符，确保全新检出后也能逐字节核对。
+plugins/clock/*.lua text eol=lf
+plugins/translate/assets/NOTICE.txt text eol=lf
 *.island binary

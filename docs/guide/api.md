@@ -1,6 +1,6 @@
 # 选择 API
 
-入口是单个 `.lua` 文件，或插件目录下的 `init.lua`。首个块注释写 Header，必填 `@id`、`@name`、`@version` 和 `@api 1`。
+宿主支持单个 `.lua` 文件或插件目录下的 `init.lua`。本仓库的实际插件统一使用 `plugins/<id>/init.lua`，教学示例可用单文件。首个块注释写 Header，必填 `@id`、`@name`、`@version` 和 `@api 1`。
 
 ## 谁提供接口
 

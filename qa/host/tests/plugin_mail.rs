@@ -53,14 +53,17 @@ fn files(config: &str, fixture: &str) -> Fixture {
         )
         .unwrap();
     }
-    let (head, body) = include_str!("../../../plugins/mail.lua")
+    let (head, body) = include_str!("../../../plugins/mail/init.lua")
         .split_once("]]")
         .unwrap();
     fs::write(dir.join("init.lua"), format!("{head}]]\n{fixture}\n{body}")).unwrap();
     fs::create_dir(dir.join("mail.store")).unwrap();
     for name in ICONS {
-        let path = format!("mail.store/{name}.png");
-        fs::copy(format!("../../plugins/{path}"), dir.join(path)).unwrap();
+        fs::copy(
+            format!("../../plugins/mail/assets/{name}.png"),
+            dir.join(format!("mail.store/{name}.png")),
+        )
+        .unwrap();
     }
     fs::write(f.dir.join("config.toml"), config).unwrap();
     f
@@ -88,7 +91,7 @@ fn has_code(view: &Layout) -> bool {
 }
 
 fn logo_hash(name: &str) -> u64 {
-    let bytes = fs::read(format!("../../plugins/mail.store/{name}.png")).unwrap();
+    let bytes = fs::read(format!("../../plugins/mail/assets/{name}.png")).unwrap();
     island_script::decode_image(&bytes, None)
         .unwrap()
         .source_hash
@@ -178,7 +181,7 @@ fn blank_install_previews_and_custom_account_store_only_a_slot() {
     let f = Fixture::new();
     let dir = f.dir.join("plugins/mail");
     fs::create_dir(&dir).unwrap();
-    let bytes = fs::read("../../plugins/packages/mail-0.1.14.island").unwrap();
+    let bytes = fs::read("../../packages/mail-0.1.14.island").unwrap();
     let verified = package::verify_package(&bytes).unwrap();
     package::extract(&bytes, &verified, &dir).unwrap();
     let source = fs::read_to_string(dir.join("init.lua")).unwrap();
@@ -189,10 +192,9 @@ fn blank_install_previews_and_custom_account_store_only_a_slot() {
     )
     .unwrap();
     for name in ICONS {
-        let path = format!("mail.store/{name}.png");
         assert_eq!(
-            fs::read(dir.join(&path)).unwrap(),
-            fs::read(format!("../../plugins/{path}")).unwrap()
+            fs::read(dir.join(format!("mail.store/{name}.png"))).unwrap(),
+            fs::read(format!("../../plugins/mail/assets/{name}.png")).unwrap()
         );
     }
     let (mut host, rx) = f.start_with_drafts();

@@ -15,20 +15,23 @@ Copy-Item .\sdk\examples\pomodoro.lua .\target\examples\
 | `my-status.lua` | 修改「显示文字」，核对桌面和预览。两者复用同一个 View 构建函数 |
 | `pomodoro.lua` | 暂停、继续、完成提醒和偏好预览 |
 | `tasks.lua` | 点「模拟」推进下载、构建和导出。测试批量进度、取消、失败重试和迟到回执 |
-| [FluxDown](fluxdown.md) | 以本机分段位置绘制下载进度，按任务暂停、继续，提醒下载完成或失败 |
 | `power_ffi.lua` | 通过 LuaJIT FFI 调用 `GetSystemPowerStatus`，区分无电池、未知和有效读数 |
 
 `tasks.lua` 按同源同批合并 Activity。下载按总完成量计算，已完成的项目仍计入分母；总量未知或单位混合时显示项数和阶段。进度达到 100% 仍等校验成功。取消不报成功，重试撤回旧提醒。
 
+## FluxDown
+
+`plugins/fluxdown/` 按本机分段位置绘制下载进度，支持按任务暂停、继续及完成或失败提醒。见[安装、配置和离线验证](fluxdown.md)。
+
 ## 随手记
 
-宿主 0.4.7 起可在插件商店搜索「随手记」，也可[导入](../guide/publish.md#本地导入) `plugins/packages/notes-0.2.2.island`。用 Debug 或 `dev-tools` 宿主联调 `ui.text_editor` 时，复制入口和图标：
+宿主 0.4.7 起可在插件商店搜索「随手记」，也可[导入](../guide/publish.md#本地导入) `packages/notes-0.2.2.island`。用 Debug 或 `dev-tools` 宿主联调 `ui.text_editor` 时，复制入口和图标：
 
 ```powershell
 $dir = '.\target\dev\notes'
 New-Item -ItemType Directory -Force "$dir\notes.store" | Out-Null
-Copy-Item .\plugins\notes.lua "$dir\init.lua"
-Copy-Item .\plugins\notes.store\icon.png "$dir\notes.store"
+Copy-Item .\plugins\notes\*.lua $dir
+Copy-Item .\plugins\notes\assets\icon.png "$dir\notes.store"
 & $island --dev-plugins .\target\dev
 ```
 

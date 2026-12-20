@@ -44,8 +44,11 @@ fn plugin_files() -> Fixture {
     }
     fs::create_dir(dir.join("media.store")).unwrap();
     for asset in ["icon.png", "coast.jpg"] {
-        let path = format!("media.store/{asset}");
-        fs::copy(format!("../../plugins/{path}"), dir.join(path)).unwrap();
+        fs::copy(
+            format!("../../plugins/media/assets/{asset}"),
+            dir.join("media.store").join(asset),
+        )
+        .unwrap();
     }
     files
 }

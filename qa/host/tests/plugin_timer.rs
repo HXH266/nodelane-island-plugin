@@ -24,7 +24,7 @@ use support::Fixture;
 
 const WAIT: Duration = Duration::from_secs(8);
 const WIDTH: f32 = 1920.;
-const TIMER_SOURCE: &str = include_str!("../../../plugins/timer.lua");
+const TIMER_SOURCE: &str = include_str!("../../../plugins/timer/init.lua");
 
 fn open(settings: &str) -> (Fixture, PluginHost) {
     let files = Fixture::new();

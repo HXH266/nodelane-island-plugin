@@ -29,12 +29,12 @@ fn open(settings: &str) -> (Fixture, PluginHost) {
     f.install_modules(&DLL, &LIBS);
     fs::write(
         f.dir.join("plugins/island/selection.lua"),
-        include_bytes!("fixtures/translate.lua"),
+        include_bytes!("../../../plugins/translate/tests/translate.lua"),
     )
     .unwrap();
     fs::write(
         f.dir.join("plugins/translate.lua"),
-        include_bytes!("../../../plugins/translate.lua"),
+        include_bytes!("../../../plugins/translate/init.lua"),
     )
     .unwrap();
     fs::write(

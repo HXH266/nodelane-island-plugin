@@ -17,8 +17,8 @@ use island_core::{
 use std::fs;
 use support::{Fixture, next};
 
-const ICON: &[u8] = include_bytes!("../../../plugins/qq.store/icon.png");
-const MAIL: &[u8] = include_bytes!("../../../plugins/qq.store/mail.png");
+const ICON: &[u8] = include_bytes!("../../../plugins/qq/assets/icon.png");
+const MAIL: &[u8] = include_bytes!("../../../plugins/qq/assets/mail.png");
 
 // 在入口代码前替换系统通知；头像解码、布局和点击路由仍经过宿主。
 const FIXTURE: &str = r#"
@@ -201,7 +201,7 @@ fn qq_notifications_follow_their_id_from_banner_to_inbox() {
     fs::create_dir(dir.join("qq.store")).unwrap();
     fs::write(dir.join("qq.store/icon.png"), ICON).unwrap();
     fs::write(dir.join("qq.store/mail.png"), MAIL).unwrap();
-    let script = include_str!("../../../plugins/qq.lua");
+    let script = include_str!("../../../plugins/qq/init.lua");
     let (header, body) = script.split_once("]]").unwrap();
     fs::write(
         dir.join("qq.lua"),

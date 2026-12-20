@@ -29,7 +29,7 @@ if ($LASTEXITCODE) { throw '编译失败' }
 $entry = '.\target\dev\media'
 New-Item -ItemType Directory -Force "$entry\island", "$entry\media.store" | Out-Null
 Copy-Item .\plugins\media\*.lua $entry
-Copy-Item .\plugins\media.store\icon.png, .\plugins\media.store\coast.jpg, .\plugins\media.store\NOTICE.txt "$entry\media.store"
+Copy-Item .\plugins\media\assets\* "$entry\media.store" -Recurse
 Copy-Item .\target\release\island_media.dll "$entry\island\media.dll"
 Copy-Item .\target\release\island_json.dll "$entry\island\json.dll"
 & $island --dev-plugins .\target\dev

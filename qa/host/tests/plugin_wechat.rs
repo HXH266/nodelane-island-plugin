@@ -25,7 +25,7 @@ use island_script::{PluginHost, SettingsUpdate, UnloadResult};
 use std::{fs, time::Duration};
 use support::{Fixture, next};
 
-const ICON: &[u8] = include_bytes!("../../../plugins/wechat.store/icon.png");
+const ICON: &[u8] = include_bytes!("../../../plugins/wechat/assets/icon.png");
 const SCRIPT: &str = include_str!("../../../plugins/wechat/init.lua");
 
 const MOCK_MODULE: &str = r#"

@@ -56,7 +56,7 @@ fn install(native: bool) -> Fixture {
     }
     fs::write(
         f.dir.join("plugins/nodeseek.lua"),
-        include_bytes!("../../../plugins/nodeseek.lua"),
+        include_bytes!("../../../plugins/nodeseek/init.lua"),
     )
     .unwrap();
     f
@@ -64,7 +64,11 @@ fn install(native: bool) -> Fixture {
 
 fn files(settings: &str) -> Fixture {
     let f = install(false);
-    let mock = [AVATAR, include_str!("fixtures/nodeseek.lua")].concat();
+    let mock = [
+        AVATAR,
+        include_str!("../../../plugins/nodeseek/tests/nodeseek.lua"),
+    ]
+    .concat();
     fs::write(f.dir.join("plugins/island/nodeseek.lua"), mock).unwrap();
     fs::write(
         f.dir.join("config.toml"),

@@ -25,7 +25,7 @@ fn fixture() -> Fixture {
     let f = Fixture::new();
     fs::write(
         f.dir.join("plugins/battery.lua"),
-        include_bytes!("../../../plugins/battery.lua"),
+        include_bytes!("../../../plugins/battery/init.lua"),
     )
     .unwrap();
     f

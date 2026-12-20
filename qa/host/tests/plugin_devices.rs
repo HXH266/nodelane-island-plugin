@@ -39,7 +39,7 @@ fn workspace() -> PathBuf {
 fn installation() -> Fixture {
     let files = Fixture::new();
     fs::copy(
-        workspace().join("plugins/devices.lua"),
+        workspace().join("plugins/devices/init.lua"),
         files.dir.join("plugins/devices.lua"),
     )
     .unwrap();

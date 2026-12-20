@@ -188,7 +188,7 @@ mod registry {
     }
 }
 
-const PLUGIN: &str = include_str!("../../../plugins/privacy.lua");
+const PLUGIN: &str = include_str!("../../../plugins/privacy/init.lua");
 const STORE: &str =
     r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore";
 const LIMIT: Duration = Duration::from_millis(750);

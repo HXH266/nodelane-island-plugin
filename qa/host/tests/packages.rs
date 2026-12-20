@@ -10,10 +10,10 @@ use island_core::{
 };
 use island_script::{PluginRouter, RuntimePaths, Supervisor, discover, managed, package};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     os::windows::io::AsRawHandle,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use windows::Win32::{
@@ -52,6 +52,25 @@ fn sdk_examples_have_distinct_publishable_headers() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+// 比较相对路径，既检查嵌套素材，也能发现误装进运行包的商店资料和测试文件。
+fn files(root: &Path) -> io::Result<BTreeSet<PathBuf>> {
+    let mut result = BTreeSet::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = PathBuf::from(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            result.extend(
+                files(&entry.path())?
+                    .into_iter()
+                    .map(|file| name.join(file)),
+            );
+        } else {
+            result.insert(name);
+        }
+    }
+    Ok(result)
+}
+
 #[test]
 fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::error::Error>> {
     let tmp = temp::TempDir::in_temp("Island packages")?;
@@ -65,43 +84,50 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
         shadow_root: tmp.dir.join("shadow"),
     };
     let root = paths.packages_dir();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
-    // 签名包与发行源码一一对应；不能让手写的 ID 清单漏掉新插件或多留一个旧版本。
-    let mut ids = BTreeSet::new();
-    for entry in fs::read_dir(&source)? {
-        let path = entry?.path();
-        if path.join("init.lua").is_file()
-            || path.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
-        {
-            let id = path.file_stem().unwrap().to_str().unwrap();
-            assert!(ids.insert(id.to_owned()), "同名文件和目录插件：{id}");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let source = repo.join("plugins");
+    // 用宿主解析全部入口，未发行的插件也须满足目录名、ID 和版本约定。
+    let found = discover(&repo)?;
+    assert!(found.rejected.is_empty(), "{:?}", found.rejected);
+    assert_eq!(found.plugins.len(), fs::read_dir(&source)?.count());
+    // 仅发行插件需要签名包，依赖与装配脚本共用各自的构建清单。
+    let mut missing = BTreeMap::new();
+    for spec in found.plugins {
+        package::validate_id(&spec.id)?;
+        package::version(&spec.version)?;
+        let path = source.join(&spec.id);
+        assert!(spec.source.ends_with(Path::new(&spec.id).join("init.lua")));
+        let build: serde_json::Value = serde_json::from_slice(&fs::read(path.join("build.json"))?)?;
+        let modules: Vec<String> = serde_json::from_value(build["modules"].clone())?;
+        if build["release"].as_bool().expect("release 必须是布尔值") {
+            missing.insert(spec.id, modules);
         }
     }
+    let ids: BTreeSet<_> = missing.keys().cloned().collect();
     assert!(!ids.is_empty());
-    let mut missing = ids.clone();
     // 正式插件可以默认接收通知。按签名身份显式关闭，预览联测不读本机消息。
     let mut config = String::from("[notification_sources]\n");
-    for file in fs::read_dir(source.join("packages"))? {
+    for file in fs::read_dir(repo.join("packages"))? {
         let file = file?;
         let bytes = package::read_file(&file.path())?;
         let verified = package::verify_package(&bytes)?;
         let r = &verified.release;
         let fingerprint = package::sha256(verified.key.as_bytes());
         config.push_str(&format!("\"{}@Island-key-{fingerprint}\" = []\n", r.id));
-        assert!(missing.remove(&r.id), "重复或无源码的包：{}", r.id);
+        let modules = missing
+            .remove(&r.id)
+            .unwrap_or_else(|| panic!("重复或未配置发行的包：{}", r.id));
         assert_eq!(
             file.file_name().to_str().unwrap(),
             format!("{}-{}.island", r.id, r.version)
         );
         assert_eq!(package::incompatibility(r.api, r.min_host.as_deref()), None);
         // 用本地原图核对线上取回并签入包的字节，防止误用其他插件或旧版本的截图。
-        let store = source.join(format!("{}.store", r.id));
+        let dir = source.join(&r.id);
+        let assets = dir.join("assets");
         assert_eq!(
             r.store.icon.as_ref().unwrap().sha256,
-            package::sha256(&fs::read(store.join("icon.png"))?)
+            package::sha256(&fs::read(assets.join("icon.png"))?)
         );
         let [shot] = r.store.screenshots.as_slice() else {
             panic!("{} 缺少展开截图或数量不符", r.id);
@@ -115,7 +141,7 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
         );
         assert_eq!(
             shot.sha256,
-            package::sha256(&fs::read(store.join("expanded.png"))?)
+            package::sha256(&fs::read(dir.join("store/expanded.png"))?)
         );
         let release = managed::Release {
             id: r.id.clone(),
@@ -132,59 +158,33 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
             |dest| {
                 fs::create_dir(dest)?;
                 package::extract(&bytes, &verified, dest).map_err(io::Error::other)?;
-                let icon = dest.join(r.icon.as_ref().unwrap());
-                assert_eq!(fs::read(icon)?, fs::read(store.join("icon.png"))?);
-                if r.id == "media" {
-                    for dll in ["media.dll", "json.dll"] {
-                        assert!(dest.join("island").join(dll).is_file(), "媒体包缺少 {dll}");
+                let mut expected = BTreeSet::new();
+                for entry in fs::read_dir(&dir)? {
+                    let path = entry?.path();
+                    if path.extension().is_some_and(|ext| ext == "lua") {
+                        let name = path.file_name().unwrap();
+                        assert_eq!(fs::read(dest.join(name))?, fs::read(&path)?, "{path:?}");
+                        expected.insert(PathBuf::from(name));
                     }
                 }
-                if r.id == "devices" {
-                    assert!(
-                        dest.join("island/devices.dll").is_file(),
-                        "设备包缺少 devices.dll"
-                    );
-                }
-                if r.id == "wechat" {
-                    assert!(
-                        dest.join("island/wechat.dll").is_file(),
-                        "微信包缺少 wechat.dll"
-                    );
-                }
-                if r.id == "ime" {
-                    assert!(
-                        dest.join("island/ime.dll").is_file(),
-                        "输入法包缺少 ime.dll"
-                    );
-                }
-                let dir = source.join(&r.id);
-                if dir.join("init.lua").is_file() {
-                    // 同时检查清单与内容，防止目录包漏模块或残留已删除的脚本。
-                    let scripts = |root: &Path| -> io::Result<_> {
-                        let mut names = BTreeSet::new();
-                        for file in fs::read_dir(root)? {
-                            let file = file?;
-                            if file
-                                .path()
-                                .extension()
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
-                            {
-                                names.insert(file.file_name());
-                            }
-                        }
-                        Ok(names)
-                    };
-                    let names = scripts(&dir)?;
-                    assert_eq!(scripts(dest)?, names);
-                    for name in names {
-                        assert_eq!(fs::read(dest.join(&name))?, fs::read(dir.join(name))?);
-                    }
-                } else {
+                let runtime = PathBuf::from(format!("{}.store", r.id));
+                assert_eq!(
+                    Path::new(r.icon.as_ref().unwrap()),
+                    runtime.join("icon.png")
+                );
+                for asset in files(&assets)? {
+                    let name = runtime.join(&asset);
                     assert_eq!(
-                        fs::read(dest.join("init.lua"))?,
-                        fs::read(dir.with_extension("lua"))?
+                        fs::read(dest.join(&name))?,
+                        fs::read(assets.join(asset))?,
+                        "{name:?}"
                     );
+                    expected.insert(name);
                 }
+                for name in &modules {
+                    assert!(expected.insert(PathBuf::from(format!("island/{name}.dll"))));
+                }
+                assert_eq!(files(dest)?, expected, "安装内容不符：{}", r.id);
                 Ok(())
             }
         )?);

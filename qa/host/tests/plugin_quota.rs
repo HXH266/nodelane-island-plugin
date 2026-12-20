@@ -383,13 +383,13 @@ fn fixture(settings: &str) -> (MutexGuard<'static, ()>, Fixture) {
     .unwrap();
     let root = f.dir.join("plugins");
     fs::create_dir_all(root.join("quota.store/logos")).unwrap();
-    for entry in fs::read_dir("../../plugins/quota.store/logos").unwrap() {
+    for entry in fs::read_dir("../../plugins/quota/assets/logos").unwrap() {
         let entry = entry.unwrap();
         let path = root.join("quota.store/logos").join(entry.file_name());
         fs::copy(entry.path(), path).unwrap();
     }
     fs::copy(
-        "../../plugins/quota.store/icon.png",
+        "../../plugins/quota/assets/icon.png",
         root.join("quota.store/icon.png"),
     )
     .unwrap();

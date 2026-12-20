@@ -152,7 +152,7 @@ fn setup(settings_toml: &str) -> Option<Fixture> {
     let dir = f.dir.join("plugins/clock");
     fs::create_dir_all(dir.join("clock.store")).unwrap();
     fs::copy(
-        "../../plugins/clock.store/icon.png",
+        "../../plugins/clock/assets/icon.png",
         dir.join("clock.store/icon.png"),
     )
     .unwrap();

@@ -27,7 +27,7 @@ use island_script::{PluginHost, UnloadResult};
 use std::{env, fs, path::PathBuf, time::Duration};
 use support::Fixture;
 
-const SOURCE: &str = include_str!("../../../plugins/notes.lua");
+const SOURCE: &str = include_str!("../../../plugins/notes/init.lua");
 
 fn activity_id() -> ActivityId {
     ActivityId::new("notes", "notes")
@@ -42,7 +42,7 @@ fn setup() -> Option<Fixture> {
     fs::write(plugins.join("notes.lua"), SOURCE).unwrap();
     fs::create_dir(plugins.join("notes.store")).unwrap();
     fs::copy(
-        "../../plugins/notes.store/icon.png",
+        "../../plugins/notes/assets/icon.png",
         plugins.join("notes.store/icon.png"),
     )
     .unwrap();
