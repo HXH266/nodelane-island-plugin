@@ -51,7 +51,9 @@ if ($LASTEXITCODE) { throw '联测失败' }
 
 ## 4. 提交审核
 
-仅提交**联测通过的原包**（≤ 64 MiB），勿提交源码目录。也可在[网页](https://island-dev.nodelane.net/publish)上传，二选一。
+通过[网页](https://island-dev.nodelane.net/publish)或 CLI 提交**联测通过的原包**，二选一。可同时附源码 ZIP（合计 ≤ 64 MiB），仅投稿人和审核员可登录下载，只有原包上架。
+
+附源码时，用 `& $cli submit $pkg --source-zip .\target\source.zip` **替换**下方首行（CLI `0.4.9-portal.2` 起）。ZIP 放在插件目录外，含对应源码、依赖清单和构建说明，不含私钥或令牌。
 
 ```powershell
 & $cli submit $pkg
