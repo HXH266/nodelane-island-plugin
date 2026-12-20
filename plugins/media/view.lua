@@ -20,23 +20,24 @@ local function colors(accent)
     return color.primary, tint .. "BF"
 end
 
-local function compact_label(s)
+local function compact_label(s, live)
     if not s.compact_lyrics then return ui.text(s.caption, { key = "title", color = color.primary }) end
     local row = s.lyrics and s.lyrics[s.line]
     -- 沿用标题的迁移 Key；给封面和间距留出空间，短句按内容收窄。
-    return ui.text(row and row.text or s.caption, {
+    return ui.text(row and row.text or live or s.caption, {
         key = "title", style = "title", color = s.images.accent or color.primary, transition = "none",
-        frame = { min_w = 34, max_w = 102, h = 20 }, scroll = s.scroll or nil,
+        frame = { min_w = 34, max_w = 102, h = 20 }, scroll = s.scroll or (live and { mode = "bounce" } or nil),
     })
 end
 
-local function lyrics_page(s, xl, online, accent)
+local function lyrics_page(s, xl, live, accent)
     local page = { key = "lyrics", frame = { w = "fill" }, align = "center" }
     local lines = s.lyrics
     if not lines or #lines == 0 then
-        local message = not online and "已关闭联网歌词"
-            or (not lines and s.can_lookup and "正在匹配歌词…" or "暂无同步歌词")
-        page[1] = ui.text(message, { style = "subtitle", color = color.secondary,
+        local message = live or (not lines and s.can_lookup and "正在匹配歌词…")
+            or (not s.online_lyrics and "已关闭联网歌词" or "暂无同步歌词")
+        page[1] = ui.text(message, { style = live and "title" or "subtitle", color = live and accent or color.secondary,
+            scroll = live and { mode = "bounce" } or nil,
             padding = { bottom = xl and 80 or 20 } })
         return ui.vstack(page)
     end
@@ -131,13 +132,18 @@ local function controls_page(s, xl, timeline, accent, tint, actions)
             accent = clear, frame = frame })
     end
     local heart, speaker
-    if s.supports_like then
+    if s.player or s.supports_like then
         -- 只按客户端回读点亮红心，命令送达不代表喜欢成功。
         local icon = ui.symbol(s.liked and "HeartFill" or "Heart", {
             size = 22, color = s.liked and color.destructive or color.primary,
         })
-        local name = s.liked and "取消喜欢" or (s.like_known and "喜欢" or "切换喜欢")
-        heart = button(":like", name, icon, "like")
+        if s.player then
+            heart = ui.button(icon, actions.open_player, { key = s.track_id .. ":open",
+                accessible_name = s.player.action, accent = clear, frame = frame })
+        else
+            local name = s.liked and "取消喜欢" or (s.like_known and "喜欢" or "切换喜欢")
+            heart = button(":like", name, icon, "like")
+        end
     end
     if xl and s.output and timeline then
         local icon = ui.symbol(s.output.volume == 0 and "Mute" or "Volume", {
@@ -169,9 +175,11 @@ return function(s, cfg, actions)
         })
     end
     local timeline = cfg.show_progress and s.duration > 0
-    local expandable = timeline or s.output or s.can_lookup
+    -- 没有整首时间轴时直接跟随播放器切句，不能把实时句写入可复用的查词结果。
+    local live = (not s.lyrics or #s.lyrics == 0) and s.lyric_line
+    local expandable = timeline or s.output or s.can_lookup or live
     local xl = s.details and expandable
-    local lyrics, center = lyrics_page(s, xl, cfg.online_lyrics, accent)
+    local lyrics, center = lyrics_page(s, xl, live, accent)
     local leading = s.images.expanded or p.badge("Music", accent, "cover_icon")
     local trailing = waveform(34, 16)
     if s.show_lyrics then
@@ -183,7 +191,7 @@ return function(s, cfg, actions)
         center = ui.vstack { spacing = p.gap.title, align = "start",
             ui.text(s.caption, { key = "title", style = xl and "kpi" or "title",
                 scroll = { mode = "bounce", delay_ms = 800, end_delay_ms = 800 } }),
-            ui.text(s.control_failed and "播控失败，请在播放器中重试" or artist,
+            ui.text(s.open_failed and "无法打开播放器" or s.control_failed and "播控失败，请在播放器中重试" or artist,
                 { key = "sub", style = xl and "title" or "subtitle", color = color.tertiary }),
         }
         if expandable then
@@ -196,7 +204,7 @@ return function(s, cfg, actions)
     local icon = s.images.compact or ui.symbol("Music", { key = "cover_icon", color = accent })
     return {
         compact = {
-            leading = ui.hstack { spacing = s.compact_lyrics and 6 or p.gap.inline, icon, compact_label(s) },
+            leading = ui.hstack { spacing = s.compact_lyrics and 6 or p.gap.inline, icon, compact_label(s, live) },
             trailing = waveform(26, 22),
             vertical = ui.vstack { spacing = 4, cover, waveform(22, 16) },
         },

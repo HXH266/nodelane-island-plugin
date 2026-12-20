@@ -27,14 +27,21 @@ use support::{Fixture, Gate};
 use windows::{Win32::System::LibraryLoader::GetModuleHandleW, core::HSTRING};
 
 const DEFAULT_ACCENT: Color = Color::rgb(0xFFAD89);
+const MODULES: [&str; 3] = ["media", "json", "apps"];
 
-fn plugin_files() -> Fixture {
+fn plugin_files(modules: &[&str]) -> Fixture {
     let files = Fixture::new();
     let dir = files.dir.join("plugins/media");
     fs::create_dir_all(dir.join("island")).unwrap();
     static DLLS: OnceLock<PathBuf> = OnceLock::new();
-    let dlls = DLLS.get_or_init(|| cdylib::build(&["json"], false));
-    fs::copy(dlls.join("island_json.dll"), dir.join("island/json.dll")).unwrap();
+    let dlls = DLLS.get_or_init(|| cdylib::build(&MODULES, false));
+    for name in modules {
+        fs::copy(
+            dlls.join(format!("island_{name}.dll")),
+            dir.join(format!("island/{name}.dll")),
+        )
+        .unwrap();
+    }
     for file in fs::read_dir("../../plugins/media").unwrap() {
         let file = file.unwrap();
         if file.path().extension().is_some_and(|ext| ext == "lua") {
@@ -53,12 +60,49 @@ fn plugin_files() -> Fixture {
 }
 
 #[test]
+#[ignore = "只读验证 QQ 音乐当前曲目，屏蔽系统缩略图后从 QQ 曲库补图"]
+fn live_qq_cover_without_a_system_thumbnail() {
+    let files = plugin_files(&MODULES);
+    let dir = files.dir.join("plugins/media");
+    let entry = dir.join("init.lua");
+    let script = fs::read_to_string(&entry).unwrap().replace(
+        "local s, err = media.current()",
+        r#"local s, err = media.current()
+        assert(s and s.app_id == "Tencent.QQMusic" and not s.is_video)
+        s.cover = nil"#,
+    );
+    fs::write(entry, script).unwrap();
+    let mut host = files.start();
+    let first = upsert(host.recv_timeout(Duration::from_secs(10)).unwrap());
+    primitive(&compact(&first, None), "cover_icon");
+    let start = Instant::now();
+    assert!(host.send(
+        "media",
+        PluginEvent::Presentation("playback".into(), Some(Presentation::Compact))
+    ));
+    loop {
+        let remaining = Duration::from_secs(12)
+            .checked_sub(start.elapsed())
+            .unwrap();
+        let snapshot = upsert(host.recv_timeout(remaining).unwrap());
+        if compact(&snapshot, None)
+            .primitives
+            .iter()
+            .any(|p| matches!(p.paint, Paint::Image(..)))
+        {
+            assert_cover(&expanded(&snapshot), true);
+            eprintln!("QQ Music: cover and background in {:?}", start.elapsed());
+            break;
+        }
+    }
+    assert_eq!(host.unload("media"), UnloadResult::Exited);
+}
+
+#[test]
 fn original_plugin_loads_and_releases_the_distributed_dlls() {
-    let files = plugin_files();
+    let files = plugin_files(&MODULES);
     // 入口返回后再发布就绪标记，无媒体会话时也能校验真实模块的加载和卸载。
     let entry = files.dir.join("plugins/media");
-    let dll = cdylib::build(&["media"], false).join("island_media.dll");
-    fs::copy(dll, entry.join("island/media.dll")).unwrap();
     let init = entry.join("init.lua");
     let mut script = fs::read_to_string(&init).unwrap();
     script.push_str("\nisland.activity { id = 'fixture-ready', channel = 'playback' }\n");
@@ -85,12 +129,12 @@ fn original_plugin_loads_and_releases_the_distributed_dlls() {
         }
         check_output(command);
     }
-    for name in ["media", "json"] {
+    for name in MODULES {
         assert!(loaded(name), "未加载随包的 {name}.dll");
     }
     host.drain().into_iter().for_each(check_output);
     assert_eq!(host.unload("media"), UnloadResult::Exited);
-    for name in ["media", "json"] {
+    for name in MODULES {
         assert!(!loaded(name), "卸载后仍持有 {name}.dll");
     }
     for command in host.drain() {
@@ -214,9 +258,14 @@ island.on("fixture.cover", function(kind)
     if kind == "late" then return late({ status = 200, body = png }) end
     local done = assert(pending)
     pending = nil
-    done({ status = 200, body = kind == "png" and png or "bad image" })
+    done({ status = 200, body = kind == "png" and png or kind })
 end)
 local scenario, position, watched = "INITIAL_SESSION", 64, nil
+-- 记录点击实际传给 Windows 的目标，自动化测试不唤醒桌面播放器。
+package.loaded["island.apps"] = { activate = function(id, exe)
+    record("activate " .. id .. " " .. exe)
+    return scenario ~= "soda:denied" and "window"
+end }
 local hold_like
 island.on("fixture.hold_like", function(handle) hold_like = ffi.cast("void *", tonumber(handle)) end)
 -- 便携版授权在插件自己的 VM 内模拟，不修改测试进程或依赖本机安装。
@@ -255,7 +304,8 @@ function media.set_volume(id, value)
     volume = value
     return media.output()
 end
-function media.lyrics(s, event)
+function media.lyrics(s, event, online)
+    if s and s.supports_local_lyrics then record("soda online " .. tostring(online)) end
     record(s and ("lookup " .. event .. " " .. s.title) or "cancel lookup")
     if s and s.netease_id and not VIRTUAL_CLOCK then
         post(event, "[01:00]这是一句需要水平滚动才能显示完整的歌词\n[01:30]结尾")
@@ -278,20 +328,23 @@ function media.current()
     local unnamed = scenario == "untitled" or scenario == "album_only"
     local other = scenario == "before-event" or scenario == "other-player"
     local art = scenario:match("^art:(%d+)$") or scenario == "portable" and "42"
+    local cloud = scenario:match("^local:(.+)$")
     local id = scenario:match("^netease:(%d+)$") or scenario == "portable" and "42"
-        or (scenario == "liked" or scenario == "smtc-netease") and "123"
+        or (cloud or scenario == "liked" or scenario == "smtc-netease") and "123"
         or scenario == "id-only" and "43" or nil
     local standalone = id ~= nil and scenario ~= "smtc-netease"
     local qq = scenario:match("^qq:(.+)$")
-    local kind = qq or scenario
-    -- QQ 的红心来自系统会话，既没有网易云编号，也不接管其他播控。
+    local soda = scenario:match("^soda:(.+)$")
+    local live = soda and soda:match("^live:(.+)$")
+    local kind = qq or soda or cloud or scenario
+    -- QQ 系统会话仍可回读红心，汽水没有喜欢能力。
     local supports_like = standalone or qq ~= nil and kind ~= "video"
     local can_like = supports_like and kind ~= "no-like" and kind ~= "readonly"
     local liked
-    if can_like and (qq or kind == "liked" or kind == "netease:123") then
+    if can_like and (qq or id == "123") then
         liked = kind == "liked" or kind == "liked-resumed"
     end
-    local cover = (qq or scenario == "png") and png or (scenario == "corrupt" and "bad PNG" or nil)
+    local cover = (qq and not qq:match("^missing") or scenario == "png") and png or (scenario == "corrupt" and "bad PNG" or nil)
     if scenario:match("^large:") then
         local file = assert(io.open(island.native("cover.bmp"), "rb"))
         cover = file:read("*a")
@@ -299,10 +352,12 @@ function media.current()
     end
     return {
         title = art and "海岸线（巡演现场特别纪念版）" or unnamed and "" or (scenario == "pending" and "新歌")
-            or kind:match("^track:(.+)$") or scenario:match("^large:(.+)$") or "夜航",
+            or kind:match("^missing:(.+)$") or kind:match("^track:(.+)$") or scenario:match("^large:(.+)$") or "夜航",
         artist = unnamed and "" or scenario == "id-only" and "  " or "林声", album = scenario == "untitled" and "" or "潮汐",
-        app_id = qq and "QQMusic.exe" or (id or scenario == "buffering") and "cloudmusic.exe"
+        app_id = soda and "汽水音乐" or qq and ((qq == "no-like" or qq == "liked") and [[C:\Music\QQMusic.EXE]] or "Tencent.QQMusic")
+            or (id or scenario == "buffering") and "cloudmusic.exe"
             or (other and "player.b" or "player.a"), playing = playing,
+        supports_local_lyrics = soda ~= nil and kind ~= "video", lyric_line = live,
         netease_id = id, is_local_session = standalone, supports_like = supports_like,
         can_like = can_like, liked = liked,
         playback_rate = playing and scenario ~= "buffering" and (scenario == "double" and 2 or 1) or 0,
@@ -313,12 +368,12 @@ function media.current()
         cover = id and not art and png or cover,
         cover_url = art and ("https://covers.example/" .. art .. ".jpg"),
         position = position, duration = tonumber(scenario:match("^duration:(%d+)$"))
-            or ((scenario == "live" or scenario == "pending") and 0 or (scenario == "last" and 125.5 or 125)),
+            or ((live or scenario == "live" or scenario == "pending") and 0 or (scenario == "last" and 125.5 or 125)),
         can_play = scenario ~= "toggle-paused", can_pause = scenario ~= "no_toggle" and scenario ~= "toggle-only",
         can_toggle = scenario ~= "no_toggle" and scenario ~= "paused",
         can_previous = scenario ~= "no_previous", can_next = scenario ~= "no_next",
-        can_seek = scenario == "seekable" or scenario == "seek-denied" or scenario == "seek-paused"
-            or scenario == "track:新歌" or scenario == "qq:seekable",
+        can_seek = kind == "seekable" or scenario == "seek-denied" or scenario == "seek-paused"
+            or scenario == "track:新歌",
     }
 end
 for _, name in ipairs({"previous", "toggle", "next", "play", "pause", "seek", "like"}) do
@@ -334,7 +389,7 @@ for _, name in ipairs({"previous", "toggle", "next", "play", "pause", "seek", "l
             assert(ffi.C.WaitForSingleObject(hold_like, 5000) == 0)
             hold_like = nil
         end
-        if scenario == "declined" or scenario == "seek-denied" or scenario == "qq:like-denied" then
+        if scenario == "declined" or scenario == "seek-denied" or scenario == "local:like-denied" then
             return false, "command declined"
         end
         if name == "seek" then
@@ -367,7 +422,7 @@ impl Playback {
     }
 
     fn with_session(initial: &str, clock: Clock, config: &str) -> Self {
-        let files = plugin_files();
+        let files = plugin_files(&["json"]);
         fs::write(files.dir.join("config.toml"), config).unwrap();
         let module = files.dir.join("plugins/media/island");
         let ack = Gate::new();
@@ -713,6 +768,93 @@ fn album_images_follow_the_current_source_and_ignore_late_replies() {
     assert_eq!(p.trace().matches("cancel cover").count(), 2);
 }
 
+const QQ_CATALOG: &str = r#"{"code":0,"data":{"song":{"list":[
+    {"songname":"夜航","singer":[{"name":"林声"}],"albumname":"现场","interval":125,"albummid":"00000000000001"},
+    {"songname":"夜航","singer":[{"name":"其他"}],"albumname":"潮汐","interval":125,"albummid":"00000000000002"},
+    {"songname":"夜航","singer":[{"name":"林声"}],"albumname":"潮汐","interval":165,"albummid":"00000000000003"},
+    {"songname":"夜航","singer":[{"name":"林声"}],"albumname":"潮汐","interval":125,"albummid":"../invalid.jpg"},
+    {"songname":"夜航","singer":[{"name":"林声"}],"albumname":"潮汐","interval":124,"albummid":"001FakeAlbumId"}
+]}}}"#;
+
+#[test]
+fn qq_keeps_art_across_empty_updates_and_matches_only_the_current_song() {
+    let p = Playback::with_session("qq:missing", Clock::Virtual, "");
+    p.advance(1000);
+    assert!(!p.trace().contains("fetch "), "隐藏时不查询");
+    p.present(Some(Presentation::Compact));
+    p.advance(200);
+    p.session("qq:seekable");
+    assert_cover(&expanded(&p.snapshot()), true);
+    // 同曲刷新一度没有缩略图；不清空图片，也不重新联网。
+    p.session("qq:missing");
+    p.advance(1000);
+    assert_cover(&expanded(&p.snapshot()), true);
+    assert!(!p.trace().contains("fetch "));
+
+    p.session("qq:missing:旧曲");
+    p.advance(300);
+    p.session("qq:missing:夜航");
+    primitive(&compact(&p.snapshot(), None), "cover_icon");
+    p.advance(600);
+    assert_eq!(p.trace().matches("fetch ").count(), 1);
+    assert!(
+        p.trace()
+            .contains("w=%E6%9E%97%E5%A3%B0%20%E5%A4%9C%E8%88%AA&p=1&n=10")
+    );
+    p.send("fixture.cover", Some(QQ_CATALOG));
+    p.sync();
+    assert!(
+        p.trace().contains(
+            "fetch https://y.gtimg.cn/music/photo_new/T002R300x300M000001FakeAlbumId.jpg"
+        )
+    );
+    p.send("fixture.cover", Some("png"));
+    p.sync();
+    assert_cover(&expanded(&p.snapshot()), true);
+    p.session("qq:missing");
+    p.advance(1000);
+    assert_cover(&expanded(&p.snapshot()), true);
+    assert_eq!(p.trace().matches("fetch ").count(), 2);
+
+    // 同歌手、同专辑的下一首不能沿用旧封面或接受上一首的匹配结果。
+    p.session("qq:missing:新歌");
+    p.advance(600);
+    p.send("fixture.cover", Some(QQ_CATALOG));
+    p.sync();
+    p.session("qq:missing:新歌");
+    p.advance(1000);
+    primitive(&compact(&p.snapshot(), None), "cover_icon");
+    assert_eq!(p.trace().matches("fetch ").count(), 3);
+}
+
+#[test]
+fn qq_discards_pending_art_on_system_cover_track_or_permission_changes() {
+    let mut p = Playback::with_session("qq:missing", Clock::Virtual, "");
+    p.present(Some(Presentation::Compact));
+    p.advance(600);
+    p.send("fixture.cover", Some(QQ_CATALOG));
+    p.sync();
+    p.session("qq:seekable");
+    assert_cover(&expanded(&p.snapshot()), true);
+    p.send("fixture.cover", Some("late"));
+    p.sync();
+    assert!(p.host.try_recv().is_none());
+    p.session("qq:missing:下一首");
+    p.advance(600);
+    p.session("qq:missing");
+    p.advance(600);
+    let mut settings = p.host.plugins()[0].settings.clone();
+    settings.insert("online_lyrics".into(), false.into());
+    p.apply(settings);
+    p.send("fixture.cover", Some("late"));
+    p.sync();
+    p.advance(1000);
+    primitive(&compact(&p.snapshot(), None), "cover_icon");
+    let trace = p.trace();
+    assert_eq!(trace.matches("cancel cover").count(), 3);
+    assert_eq!(trace.matches("fetch ").count(), 4);
+}
+
 #[test]
 fn portable_cover_requires_both_opt_ins_and_cancels_in_flight_downloads() {
     let mut p = Playback::with_session("portable", Clock::Virtual, "");
@@ -852,6 +994,61 @@ fn compact_lyrics_follow_netease_timing_and_keep_controls_on_the_right_track() {
 }
 
 #[test]
+fn soda_uses_live_lines_without_a_clock_and_keeps_cached_lyrics_offline() {
+    let mut p = Playback::with_session(
+        "soda:live:第一句",
+        Clock::Virtual,
+        "[plugins.media.settings]\ncompact_lyrics=true\nonline_lyrics=false\n",
+    );
+    p.present(Some(Presentation::Compact));
+    let first = p.snapshot();
+    assert!(has_text(&compact(&first, None), "第一句"));
+    p.session("soda:live:第二句");
+    p.advance(300);
+    let second = p.snapshot();
+    assert!(has_text(&compact(&second, None), "第二句"));
+    assert!(has_text(&expanded(&second), "第二句"));
+    p.click(&expanded(&first), "1:pause");
+    assert!(p.trace().contains("control pause") && !p.trace().contains("lookup "));
+
+    p.session("soda:seekable");
+    p.advance(300);
+    assert!(p.trace().contains("soda online false"));
+    p.send(
+        "island.media.lyrics.1",
+        Some("[01:00.125]主歌\n[01:33.750]副歌"),
+    );
+    p.sync();
+    let cached = p.snapshot();
+    assert!(has_text(&compact(&cached, None), "主歌"));
+    p.present(Some(Presentation::Expanded));
+    p.slide(&expanded(&cached), "1:seek", 0.75);
+    let jumped = p.snapshot();
+    assert!(has_text(&compact(&jumped, None), "副歌"));
+    assert!(has_text(&expanded(&jumped), "主歌"));
+    assert_eq!(p.trace().matches("lookup island").count(), 1);
+
+    // 关闭联网后重新从本地匹配，丢弃已排队的跨权限回执。
+    let mut settings = p.host.plugins()[0].settings.clone();
+    settings.insert("online_lyrics".into(), true.into());
+    p.apply(settings.clone());
+    p.advance(300);
+    assert!(p.trace().contains("soda online true"));
+    settings.insert("online_lyrics".into(), false.into());
+    p.apply(settings);
+    p.advance(300);
+    p.send("island.media.lyrics.2", Some("[00:00]旧词"));
+    p.send("island.media.lyrics.3", Some(""));
+    p.sync();
+    let empty = p.snapshot();
+    assert!(has_text(&compact(&empty, None), "夜航"));
+    assert!(has_text(&expanded(&empty), "已关闭联网歌词"));
+    p.session("soda:video");
+    p.advance(300);
+    assert_eq!(p.trace().matches("lookup island").count(), 3);
+}
+
+#[test]
 fn qq_smtc_uses_system_art_and_shared_lyrics_as_seek_support_changes() {
     // 同名同封面切到 QQ 音乐，浅合并不能沿用网易云编号、喜欢状态或手势。
     let mut p = Playback::with_session("liked", Clock::Virtual, "");
@@ -890,9 +1087,9 @@ fn qq_smtc_uses_system_art_and_shared_lyrics_as_seek_support_changes() {
     p.present(Some(Presentation::Expanded));
     let controls = expanded(&p.snapshot());
     assert_cover(&controls, true);
-    assert_heart(&controls, "2:like", "喜欢", true);
+    assert_heart(&controls, "2:open", "打开 QQ 音乐", true);
     p.click(&local, "1:like");
-    assert!(!p.trace().contains("control like"));
+    assert!(!p.trace().contains("control like") && !p.trace().contains("activate "));
     p.slide(&controls, "2:seek", 0.75);
     let jumped = expanded(&p.snapshot());
     assert!(p.trace().contains("seek 93.75"));
@@ -903,6 +1100,7 @@ fn qq_smtc_uses_system_art_and_shared_lyrics_as_seek_support_changes() {
     p.session("qq:readonly");
     p.advance(300);
     let readonly = expanded(&p.snapshot());
+    assert_heart(&readonly, "3:open", "打开 QQ 音乐", true);
     assert!(has_text(&readonly, "尾声"));
     assert!(matches!(
         primitive(&readonly, "bar").paint,
@@ -928,9 +1126,52 @@ fn qq_smtc_uses_system_art_and_shared_lyrics_as_seek_support_changes() {
 }
 
 #[test]
+fn qq_and_soda_hearts_open_only_the_displayed_player() {
+    let p = Playback::with_session("qq:no-like", Clock::Virtual, "");
+    let qq = expanded(&p.snapshot());
+    assert_heart(&qq, "1:open", "打开 QQ 音乐", true);
+    p.click(&qq, "1:open");
+    assert!(p.host.try_recv().is_none());
+
+    // 能回读已喜欢时仍应打开应用，不能发送取消喜欢。
+    p.session("qq:liked");
+    let liked = expanded(&p.snapshot());
+    assert!(
+        matches!(&button_icon(&liked, "1:open").paint, Paint::Symbol(s)
+        if Some(s.id) == SymbolId::parse("HeartFill"))
+    );
+    p.click(&liked, "1:open");
+    assert_eq!(
+        p.trace()
+            .matches("activate Tencent.QQMusic QQMusic")
+            .count(),
+        2
+    );
+
+    p.session("soda:denied");
+    let soda = expanded(&p.snapshot());
+    assert_heart(&soda, "2:open", "打开汽水音乐", true);
+    p.click(&liked, "1:open");
+    p.click(&soda, "2:open");
+    assert!(has_text(&expanded(&p.snapshot()), "无法打开播放器"));
+    p.session("soda:seekable");
+    let retry = expanded(&p.snapshot());
+    p.click(&retry, "2:open");
+    p.session("absent");
+    p.click(&retry, "2:open");
+    let trace = p.trace();
+    assert_eq!(
+        trace.matches("activate com.soda.music SodaMusic").count(),
+        2
+    );
+    assert_eq!(trace.matches("activate ").count(), 4);
+    assert!(!trace.contains("control like"));
+}
+
+#[test]
 fn heart_follows_the_player_without_animating_other_buttons_or_repeating_clicks() {
     let release = Gate::new();
-    let p = Playback::with_session("qq:no-like", Clock::Virtual, "");
+    let p = Playback::with_session("local:no-like", Clock::Virtual, "");
     p.present(Some(Presentation::Expanded));
     let dim = expanded(&p.snapshot());
     assert_heart(&dim, "1:like", "切换喜欢", false);
@@ -938,7 +1179,7 @@ fn heart_follows_the_player_without_animating_other_buttons_or_repeating_clicks(
         matches!(&button_icon(&dim, "1:like").paint, Paint::Symbol(s)
         if s.color == Some(Color::ICON_DISABLED))
     );
-    p.session("qq:unliked");
+    p.session("local:unliked");
     let ready = expanded(&p.snapshot());
     assert_heart(&ready, "1:like", "喜欢", true);
     assert_eq!(
@@ -978,11 +1219,11 @@ fn heart_follows_the_player_without_animating_other_buttons_or_repeating_clicks(
     // 命令成功而状态未回读时仍为空心；同曲回读只改变爱心。
     let sent = expanded(&p.snapshot());
     assert_heart(&sent, "1:like:1", "喜欢", false);
-    p.session("qq:unliked");
+    p.session("local:unliked");
     let waiting = expanded(&p.snapshot());
     p.click(&waiting, "1:like:1");
     assert_eq!(p.trace().matches("control like").count(), 1);
-    p.session("qq:liked");
+    p.session("local:liked");
     let red = expanded(&p.snapshot());
     assert_eq!(button_icon(&red, "1:like:1").rect, heart.rect);
     assert_heart(&red, "1:like:1", "取消喜欢", true);
@@ -993,16 +1234,16 @@ fn heart_follows_the_player_without_animating_other_buttons_or_repeating_clicks(
     p.click(&red, "1:like:1");
     assert_eq!(p.trace().matches("control like").count(), 2);
     // 客户端过渡期丢失按钮又暂时返回旧状态，都不能把取消喜欢误报为已完成。
-    p.session("qq:no-like");
+    p.session("local:no-like");
     let hidden = expanded(&p.snapshot());
     assert_heart(&hidden, "1:like:2", "取消喜欢", false);
-    p.session("qq:liked");
+    p.session("local:liked");
     p.advance(1100);
     let unchanged = expanded(&p.snapshot());
     assert_heart(&unchanged, "1:like:2", "取消喜欢", false);
     p.click(&unchanged, "1:like:2");
     assert_eq!(p.trace().matches("control like").count(), 2);
-    p.session("qq:unliked");
+    p.session("local:unliked");
     let cleared = expanded(&p.snapshot());
     assert_heart(&cleared, "1:like:2", "喜欢", true);
     for view in [&busy, &sent, &waiting, &red, &hidden, &unchanged, &cleared] {
@@ -1013,10 +1254,10 @@ fn heart_follows_the_player_without_animating_other_buttons_or_repeating_clicks(
     }
 
     // 用户已在播放器里点亮红心，队列中的旧「喜欢」不能反过来取消喜欢。
-    p.session("qq:liked");
+    p.session("local:liked");
     p.click(&cleared, "1:like:2");
     assert_eq!(p.trace().matches("control like").count(), 2);
-    p.session("qq:like-denied");
+    p.session("local:like-denied");
     p.click(&expanded(&p.snapshot()), "1:like:4");
     let denied = expanded(&p.snapshot());
     assert!(has_text(&denied, "播控失败，请在播放器中重试"));
@@ -1026,29 +1267,30 @@ fn heart_follows_the_player_without_animating_other_buttons_or_repeating_clicks(
 #[test]
 fn unsupported_sessions_never_reuse_a_heart_or_its_action() {
     // 同曲 SMTC 也能带网易云编号，但不能借此控制本地客户端。
-    for (from, to) in [
-        ("liked", "smtc-netease"),
-        ("qq:liked", "qq:video"),
-        ("qq:liked", "plain"),
+    for (from, to, key) in [
+        ("liked", "smtc-netease", "1:like"),
+        ("qq:liked", "qq:video", "1:open"),
+        ("qq:liked", "plain", "1:open"),
+        ("soda:seekable", "soda:video", "1:open"),
     ] {
         let p = Playback::with_session(from, Clock::Virtual, "");
         let old = expanded(&p.snapshot());
         p.session(to);
         let current = expanded(&p.snapshot());
         assert!(!current.primitives.iter().any(|b| matches!(&b.id,
-            NodeId::Stable(Identity::Key(k)) if k.0.contains(":like"))));
-        p.click(&old, "1:like");
-        assert!(!p.trace().contains("control like"));
+            NodeId::Stable(Identity::Key(k)) if k.0.contains(":like") || k.0.ends_with(":open"))));
+        p.click(&old, key);
+        assert!(!p.trace().contains("control like") && !p.trace().contains("activate "));
     }
 }
 
 #[test]
 fn a_brief_session_gap_cannot_unlock_a_pending_like_toggle() {
-    let p = Playback::with_session("qq:liked", Clock::Virtual, "");
+    let p = Playback::with_session("local:liked", Clock::Virtual, "");
     p.click(&expanded(&p.snapshot()), "1:like");
     p.session("absent");
     p.advance(400);
-    p.session("qq:liked-resumed");
+    p.session("local:liked-resumed");
     let restored = expanded(&p.snapshot());
     assert_heart(&restored, "2:like:1", "取消喜欢", false);
     p.click(&restored, "2:like:1");

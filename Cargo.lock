@@ -303,6 +303,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "island-apps"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "windows",
+]
+
+[[package]]
 name = "island-bilibili"
 version = "0.1.0"
 dependencies = [

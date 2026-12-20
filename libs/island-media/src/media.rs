@@ -52,6 +52,8 @@ pub(crate) struct Track {
     pub title: String,
     pub artist: String,
     pub album: String,
+    // 逐句变化只触发快照通知，不属于切歌判定或播控凭据。
+    pub lyric_line: Option<String>,
     pub kind: Option<MediaPlaybackType>,
     pub cover: Option<Vec<u8>>,
 }
@@ -598,6 +600,7 @@ pub(super) mod tests {
                 title: "曲名".into(),
                 artist: "artist".into(),
                 album: "album".into(),
+                lyric_line: None,
                 kind: None,
                 cover: Some(vec![0xff, 0, 0x81]),
             }),

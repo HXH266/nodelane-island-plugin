@@ -1,6 +1,7 @@
 //! 适配入口：普通播放器只登记 SMTC 标识和校时参数；独有数据源放到同名子模块。
 mod netease;
 mod qqmusic;
+mod soda;
 mod window;
 
 pub(crate) use netease::Reader;
@@ -15,6 +16,7 @@ use crate::{
 };
 
 type BindWindow = fn(&Track, f64, Option<&Event>) -> Option<WindowControls>;
+pub(crate) type CachedLyrics = fn(&Target, f64, &Wait) -> Option<String>;
 
 struct Bridge {
     song_id: fn(&MediaProperties) -> Option<u64>,
@@ -28,6 +30,7 @@ struct Profile {
     local_log: bool,
     window_controls: Option<BindWindow>,
     lyrics: Option<lyrics::Source>,
+    cached_lyrics: Option<CachedLyrics>,
     bridge: Option<Bridge>,
 }
 
@@ -41,17 +44,14 @@ const STANDARD: Profile = Profile {
     local_log: false,
     window_controls: None,
     lyrics: None,
+    cached_lyrics: None,
     bridge: None,
 };
 
 static PLAYERS: &[Profile] = &[
     netease::PROFILE,
     qqmusic::PROFILE,
-    Profile {
-        ids: &["汽水音乐", "sodamusic", "qishui", "qishuimusic"],
-        normalize: Some(soda_metadata),
-        ..STANDARD
-    },
+    soda::PROFILE,
     Profile {
         ids: &[
             "spotify",
@@ -106,6 +106,10 @@ pub fn preferred_lyrics(app: &str) -> Option<lyrics::Source> {
     profile(app).lyrics
 }
 
+pub fn cached_lyrics(app: &str) -> Option<CachedLyrics> {
+    profile(app).cached_lyrics
+}
+
 pub fn same_song(current: &Track, other: &Track) -> bool {
     current.app_id == other.app_id
         && current.kind != Some(MediaPlaybackType::Video)
@@ -135,17 +139,6 @@ pub fn normalize(track: &mut Track, properties: &MediaProperties) {
     }
     if let Some(normalize) = profile.normalize {
         normalize(track);
-    }
-}
-
-fn soda_metadata(track: &mut Track) {
-    // 系统歌词模式用标题显示当前歌词，Artist 才是稳定的「歌名 - 歌手」。
-    if let Some((title, artist)) = track.artist.rsplit_once(" - ")
-        && !title.trim().is_empty()
-        && !artist.trim().is_empty()
-    {
-        track.title = title.trim().to_owned();
-        track.artist = artist.trim().to_owned();
     }
 }
 
@@ -440,6 +433,9 @@ mod tests {
         };
         profile(&song.app_id).normalize.unwrap()(&mut song);
         assert_eq!((&*song.title, &*song.artist), ("临海", "岛屿乐队"));
+        assert_eq!(song.lyric_line.as_deref(), Some("歌词第一句"));
+        assert!(cached_lyrics(r"C:\Music\SodaMusic.EXE").is_some());
+        assert!(cached_lyrics("other.sodamusic.exe").is_none());
         assert!(!has_local_log("other.cloudmusic.exe"));
         assert!(has_local_log(r"C:\NetEase\CloudMusic.EXE"));
         song.app_id = "cloudmusic.exe".into();

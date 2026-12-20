@@ -435,6 +435,12 @@ pub(crate) extern "C-unwind" fn lyrics(lua: Lua) -> c_int {
         Ok(name) => name,
         Err(e) => return lua.error(e),
     };
+    let online = match lua.kind(3) {
+        NONE | NIL => true,
+        // SAFETY: 只有显式布尔值可以更改联网权限。
+        BOOLEAN => unsafe { lua_toboolean(lua, 3) != 0 },
+        _ => return lua.error(c"expected boolean online lyrics flag"),
+    };
     let Some(target) = lua.target() else {
         return lua.error(c"expected media state from current()");
     };
@@ -449,8 +455,10 @@ pub(crate) extern "C-unwind" fn lyrics(lua: Lua) -> c_int {
         }
         let _busy = host.busy();
         m.lyrics.take();
-        m.lyrics =
-            Some(Lookup::start(host, event, target, duration).map_err(|_| "lyrics worker failed")?);
+        m.lyrics = Some(
+            Lookup::start(host, event, target, duration, online)
+                .map_err(|_| "lyrics worker failed")?,
+        );
         Ok(())
     });
     match result {

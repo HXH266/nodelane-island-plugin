@@ -3,7 +3,7 @@
 @id          media
 @name        正在播放
 @description 系统媒体播控、音量与同步歌词
-@version     0.8.1
+@version     0.9.2
 @author      NodeLane
 @api         1
 @min_host    0.4.7
@@ -24,11 +24,12 @@ default = true
 [online_lyrics]
 type = "toggle"
 label = "联网匹配歌词"
+description = "开启后，QQ 音乐缺少系统封面时，也会用歌名和歌手在 QQ 音乐匹配专辑图。"
 default = true
 
 [compact_lyrics]
 type = "toggle"
-label = "收起时联网显示歌词"
+label = "收起时显示歌词"
 default = false
 
 [cover_theme]
@@ -46,6 +47,7 @@ resident = "always"
 ==/Channels==
 ]]
 local media = require "island.media"
+local apps = require "island.apps"
 local cover = require "cover"
 local lyrics = require "lyrics"
 local timing = require "timing"
@@ -55,6 +57,14 @@ local activity_id = "playback"
 local act, presentation, accent, gap, last_read_error
 local boundary, seek_timer, like_timer, tick, period
 local track_id, details, prefer_lyrics = 0, true, false
+
+-- SMTC 可能报中文名或可执行文件路径。仅用固定的 Windows 注册标识唤醒客户端。
+local qq = { id = "Tencent.QQMusic", exe = "QQMusic", action = "打开 QQ 音乐" }
+local soda = { id = "com.soda.music", exe = "SodaMusic", action = "打开汽水音乐" }
+local players = {
+    ["tencent.qqmusic"] = qq, qqmusic = qq, ["qq音乐"] = qq,
+    ["com.soda.music"] = soda, sodamusic = soda, ["汽水音乐"] = soda, qishui = soda, qishuimusic = soda,
+}
 
 local function valid_time(seconds)
     -- 换算成毫秒后仍须能区分相邻整数；异常时间按未知处理。
@@ -71,9 +81,12 @@ local function prepare(s)
     local id = s.netease_id
     s.netease_id = type(id) == "string" and #id <= 20 and id:match("^[1-9]%d*$") or false
     s.is_local_session = s.is_local_session == true
-    -- 展示、可操作和状态回读彼此独立；未知状态不能沿用上一首的红心。
+    -- 打开客户端与切换喜欢是两种操作。QQ 可回读红心，但不依赖客户端按钮是否可用。
+    local name = ((s.app_id or ""):match("[^/\\]+$") or ""):lower():gsub("%.exe$", "")
+    s.player = not s.is_video and players[name] or false
+    s.open_failed = false
     s.supports_like = s.supports_like == true
-    s.can_like = s.supports_like and s.can_like == true
+    s.can_like = not s.player and s.supports_like and s.can_like == true
     s.like_known = s.supports_like and type(s.liked) == "boolean"
     s.liked = s.like_known and s.liked
     s.themed = cfg.cover_theme and not s.is_video
@@ -81,9 +94,12 @@ local function prepare(s)
     if s.cover_url and os.getenv("ISLAND_CLOUDMUSIC_DIR") and not (cfg.online_lyrics and s.themed) then
         s.cover_url = nil
     end
-    s.can_lookup = cfg.online_lyrics and not s.is_video and s.duration > 0
+    -- 本地缓存不需要联网；系统直接提供的当前句也不依赖时间轴。浅合并时清掉旧句。
+    s.online_lyrics = cfg.online_lyrics
+    s.lyric_line = not s.is_video and s.lyric_line and timing.single_line(s.lyric_line) or false
+    s.can_lookup = (s.online_lyrics or s.supports_local_lyrics == true) and not s.is_video and s.duration > 0
         and (s.netease_id ~= false or (s.title ~= "" and s.artist ~= ""))
-    s.compact_lyrics = cfg.compact_lyrics and s.can_lookup
+    s.compact_lyrics = cfg.compact_lyrics and (s.can_lookup or s.lyric_line ~= false)
     s.caption = timing.single_line(s.title ~= "" and s.title or "正在播放")
 end
 
@@ -252,6 +268,14 @@ local actions = {
     play = control("play"), pause = control("pause"), toggle = control("toggle"),
 }
 
+function actions.open_player()
+    if gap or not act then return end
+    local player = act.state.player
+    if not player then return end
+    local failed = not apps.activate(player.id, player.exe)
+    if failed ~= act.state.open_failed then act:set { open_failed = failed } end
+end
+
 local function view(s)
     return render(s, cfg, actions)
 end
@@ -415,7 +439,7 @@ island.on("presentation", function(id, mode)
     if not act then return end
     local s = act.state
     if not mode then cover.stop() end
-    if wants_lyrics(s) or (mode and s.cover_url and not s.images.compact) then
+    if wants_lyrics(s) or (mode and (s.cover_url or s.qq_cover) and not s.images.compact) then
         refresh()
     else
         stop_boundary()

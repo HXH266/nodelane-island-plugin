@@ -32,13 +32,19 @@ pub(crate) struct Lookup {
 }
 
 impl Lookup {
-    pub fn start(host: Host, name: CString, target: Target, duration: f64) -> Result<Self> {
+    pub fn start(
+        host: Host,
+        name: CString,
+        target: Target,
+        duration: f64,
+        online: bool,
+    ) -> Result<Self> {
         let stop = Event::new(true)?;
         let cancel = stop.clone();
         let thread = thread::Builder::new()
             .name("island.media.lyrics".into())
             .spawn(move || {
-                let result = lookup(&target, duration, &cancel);
+                let result = lookup(&target, duration, online, &cancel);
                 if !cancel.signaled() {
                     host.post_lyrics(&name, result.as_deref().unwrap_or_default());
                 }
@@ -81,9 +87,19 @@ fn sources(track: &Target) -> [Source; 4] {
     sources
 }
 
-fn lookup(track: &Target, duration: f64, stop: &Event) -> Result<String> {
+fn lookup(track: &Target, duration: f64, online: bool, stop: &Event) -> Result<String> {
     let _apartment = Apartment::init(COINIT_MULTITHREADED)?;
     let callbacks = Callbacks::new()?;
+    // 本地命中不外发曲目信息。禁止联网时，即使缓存缺失或损坏也在此结束。
+    if let Some(read) = players::cached_lyrics(&track.app_id)
+        && let Some(lrc) = read(track, duration, &Wait::new(&callbacks, Some(stop)))
+        && synced(&lrc)
+    {
+        return Ok(lrc);
+    }
+    if !online {
+        return Ok(String::new());
+    }
     // 每个源的搜索和取词共用一次超时预算；命中即停，切歌或卸载时可中断等待。
     for source in sources(track) {
         let wait = Wait::new(&callbacks, Some(stop));

@@ -159,7 +159,7 @@ extern "C-unwind" fn current(lua: Lua) -> c_int {
 }
 
 fn push_state(lua: Lua, state: &State, id: u64) {
-    lua.table(23);
+    lua.table(25);
     lua.bytes(id.to_string().as_bytes());
     lua.set(c"session_id");
     for (key, value) in [
@@ -176,6 +176,12 @@ fn push_state(lua: Lua, state: &State, id: u64) {
     if let Some(song) = state.netease_id.filter(|&id| id > 0) {
         lua.bytes(song.to_string().as_bytes());
         lua.set(c"netease_id");
+    }
+    if !state.is_video
+        && let Some(line) = &state.track.lyric_line
+    {
+        lua.bytes(line.as_bytes());
+        lua.set(c"lyric_line");
     }
     if let Some(liked) = state.like.liked() {
         lua.boolean(liked);
@@ -197,6 +203,10 @@ fn push_state(lua: Lua, state: &State, id: u64) {
     for (name, value) in [
         (c"playing", state.status == "playing"),
         (c"is_video", state.is_video),
+        (
+            c"supports_local_lyrics",
+            !state.is_video && players::cached_lyrics(&state.track.app_id).is_some(),
+        ),
         // SMTC 借用本地控件时仍是系统会话。
         (
             c"is_local_session",

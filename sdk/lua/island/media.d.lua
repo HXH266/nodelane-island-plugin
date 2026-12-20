@@ -13,6 +13,8 @@
 ---@field status IslandMediaStatus
 ---@field playing boolean
 ---@field is_video boolean # True when the player identifies the media as video.
+---@field supports_local_lyrics boolean # The player has a local lyrics adapter. A cache hit is not guaranteed.
+---@field lyric_line? string # Current line supplied by the player, independent of track identity and duration.
 ---@field cover? string # Encoded image bytes for ui.image { bytes = ... }.
 ---@field cover_url? string # Optional HTTPS thumbnail URL for this track when cover bytes are absent.
 ---@field position number # Elapsed playback position in nonnegative seconds.
@@ -48,12 +50,14 @@
 ---@field set_volume fun(id: string, level: number): IslandMediaOutput?, string? # Set [0, 1] only if id is still the default; positive values unmute.
 local media = {}
 
----Post full UTF-8 LRC or "" to event asynchronously. QQ Music sessions try their own catalog first.
+---Post full UTF-8 LRC or "" to event asynchronously. Soda Music checks its local cache first.
+---QQ Music sessions try their own online catalog first.
 ---Replaces the previous lookup; pass nil to cancel.
 ---@overload fun(state: nil): boolean
 ---@param state IslandMediaState
 ---@param event string
+---@param online? boolean # Allow online matching after a local miss (default true). Pass false for local only.
 ---@return boolean? ok, string? err
-function media.lyrics(state, event) end
+function media.lyrics(state, event, online) end
 
 return media

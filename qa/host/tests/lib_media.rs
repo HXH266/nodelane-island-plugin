@@ -280,6 +280,8 @@ fn check_current(lua: &Lua) -> mlua::Result<bool> {
             assert(s.playing == (s.status == "playing"), "playing")
             assert(s.playback_rate >= 0 and s.playback_rate <= 16 and (s.playing or s.playback_rate == 0))
             assert(s.netease_id == nil or s.netease_id:match("^[1-9]%d*$"))
+            assert(type(s.supports_local_lyrics) == "boolean")
+            assert(not s.lyric_line or (not s.is_video and type(s.lyric_line) == "string" and #s.lyric_line > 0))
             assert(s.cover == nil or (type(s.cover) == "string" and #s.cover > 0), "cover")
             assert(s.cover_url == nil or (not s.cover and s.cover_url:match("^https://")), "cover_url")
             for _, key in ipairs({"position", "duration"}) do
@@ -551,6 +553,7 @@ fn invalid_media_arguments_are_rejected_before_dispatch() -> Result {
         rejects(media.output, "true")
         rejects(media.lyrics, s)
         rejects(media.lyrics, s, "bad\0name")
+        rejects(media.lyrics, s, "lyrics", "false")
         rejects(media.lyrics, {}, "lyrics")
         local result, err = media.lyrics(s, "lyrics")
         assert(result == nil and err == "expected positive duration")
@@ -739,6 +742,44 @@ fn live_music_session_keeps_time_between_events() -> Result {
 #[ignore = "手动验证网易云跳转：先暂停一首歌，按 ClearDesk 的四个位置跳转并尝试恢复原位置"]
 fn live_netease_seek_round_trip() -> Result {
     live_seek_round_trip("cloudmusic.exe", 1.)
+}
+
+#[test]
+#[ignore = "只读验证汽水音乐 4.0 当前曲目的本地歌词，不联网或发送播控"]
+fn live_soda_lyrics_reach_lua_offline() -> Result {
+    let files = test_files()?;
+    let vm = HostedVm::new(&files)?;
+    vm.lua.load("sub = assert(media.watch())").exec()?;
+    vm.first_post("island.media");
+    let start = Instant::now();
+    vm.lua
+        .load(
+            r#"
+        local s = assert(media.current())
+        assert(s.supports_local_lyrics and not s.is_video and not s.is_local_session)
+        assert(s.title ~= "" and s.artist ~= "" and s.duration > 0)
+        assert(media.lyrics(s, "soda.offline", false))
+    "#,
+        )
+        .exec()?;
+    loop {
+        let event = vm
+            .posts
+            .recv_timeout(Duration::from_secs(4).saturating_sub(start.elapsed()))?;
+        if event.name == "soda.offline" {
+            assert!(!event.null_payload && event.len > 0);
+            eprintln!(
+                "Soda Music: {} LRC bytes in {:?}",
+                event.len,
+                start.elapsed()
+            );
+            break;
+        }
+    }
+    vm.lua
+        .load("assert(media.lyrics(nil)); sub:cancel()")
+        .exec()?;
+    Ok(())
 }
 
 #[test]

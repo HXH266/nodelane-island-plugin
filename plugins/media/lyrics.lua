@@ -55,13 +55,14 @@ local function request(state, publish)
         job.listener = island.on(event, function(text)
             if pending == job then finish(timing.parse(text or "")) end
         end)
-        local ok, err = media.lyrics(job.state, event)
+        local ok, err = media.lyrics(job.state, event, job.state.online_lyrics)
         if not ok then
             island.log.warn(err)
             return finish({})
         end
-        -- 四个来源各最多 3 秒；队列拥塞丢失回执时也要退出匹配状态。
-        job.timer = island.after(15000, function() finish({}) end)
+        -- 本地缓存和四个在线来源各最多 3 秒；队列拥塞丢失回执时也要退出匹配状态。
+        local timeout = job.state.supports_local_lyrics and job.state.online_lyrics and 18000 or 15000
+        job.timer = island.after(timeout, function() finish({}) end)
     end
 
     local function received(reply)
@@ -83,7 +84,7 @@ local function request(state, publish)
         if pending ~= job then return end
         duration = job.state.duration
         local id = job.state.netease_id
-        if not id then return multisource() end
+        if not id or not job.state.online_lyrics then return multisource() end
         job.cancel = http.request_async({
             url = "https://music.163.com/api/song/lyric?id=" .. id .. "&lv=-1&kv=-1&tv=-1&yv=-1&ytv=-1&yrv=-1",
             headers = { Referer = "https://music.163.com/" },
@@ -96,7 +97,9 @@ end
 
 function M.update(s, previous, visible, publish)
     -- 时长可能分多次修正，始终与实际查询时的时长比较。空表也是已完成的结果。
-    if not previous or not s.can_lookup or (duration and math.abs(duration - s.duration) > 4) then
+    -- 联网权限变化时撤销旧请求，重新按当前权限查词，不能复用离线未命中。
+    if not previous or not s.can_lookup or previous.online_lyrics ~= s.online_lyrics
+        or (duration and math.abs(duration - s.duration) > 4) then
         M.stop()
         duration = nil
     elseif previous.lyrics then

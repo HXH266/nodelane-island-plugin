@@ -12,6 +12,7 @@
 | [文本、复制与进程](tools.md) | `island.utf8`、`island.clipboard`、`island.process` |
 | [文本选区](selection.md) | `island.selection` |
 | [输入法与大小写](ime.md) | `island.ime` |
+| [应用图标、焦点与唤醒](apps.md) | `island.apps` |
 | [微信 4.x 会话未读与直达](wechat.md) | `island.wechat` |
 | [播放、音量与歌词](media.md) | `island.media` |
 | [Windows 单次定位](system.md#单次定位) | `island.location` |
@@ -24,7 +25,7 @@
 先[准备开发宿主](../guide/index.md)。切换开发目录前从托盘退出当前实例。以下命令在插件仓库根目录装配[正在播放](../examples/plugins.md#正在播放)的 Lua 模块、资源和 DLL：
 
 ```powershell
-cargo build --release --locked -p island-media -p island-json
+cargo build --release --locked -p island-media -p island-json -p island-apps
 if ($LASTEXITCODE) { throw '编译失败' }
 $entry = '.\target\dev\media'
 New-Item -ItemType Directory -Force "$entry\island", "$entry\media.store" | Out-Null
@@ -32,6 +33,7 @@ Copy-Item .\plugins\media\*.lua $entry
 Copy-Item .\plugins\media\assets\* "$entry\media.store" -Recurse
 Copy-Item .\target\release\island_media.dll "$entry\island\media.dll"
 Copy-Item .\target\release\island_json.dll "$entry\island\json.dll"
+Copy-Item .\target\release\island_apps.dll "$entry\island\apps.dll"
 & $island --dev-plugins .\target\dev
 ```
 
