@@ -549,7 +549,7 @@ fn keyword_posts_reuse_sender_avatars_and_only_the_opened_post_is_read() {
     assert!(host.route(StageEvent::AlertEnded(
         a.id.clone(),
         a.revision,
-        AlertEndReason::Activated
+        AlertEndReason::Activated(1)
     )));
     let list = inbox(&step(&host, "opened post:103"));
     assert!(has(&list, "1 条未读"));
@@ -607,7 +607,7 @@ fn private_messages_respect_recipient_and_recover_after_failure() {
     assert!(host.route(StageEvent::AlertEnded(
         message.id.clone(),
         message.revision,
-        AlertEndReason::Activated
+        AlertEndReason::Activated(1)
     )));
     assert!(has(&inbox(&step(&host, "opened message:3")), "2 条未读"));
     step(&host, "webviews 0");

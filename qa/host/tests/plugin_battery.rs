@@ -235,6 +235,7 @@ impl Battery {
     fn click_dismiss(&self, alert: &AlertSnapshot, expanded: &Layout) {
         let button = dismiss_button(expanded);
         assert!(self.host.route(StageEvent::Click {
+            serial: 1,
             owner: Owner::Alert(alert.id.clone()),
             node: button.id.clone(),
             path: button.path.clone(),

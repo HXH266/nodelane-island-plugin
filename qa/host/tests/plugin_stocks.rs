@@ -455,7 +455,7 @@ fn threshold_edges_grouping_quiet_day_and_recovery() {
     assert!(host.route(StageEvent::AlertEnded(
         a.id,
         a.revision,
-        AlertEndReason::Activated
+        AlertEndReason::Activated(1)
     )));
     let v = view_after(&host, "tick");
     assert!(has(&v, "SZ000001") && has(&v, "总览"));
@@ -479,6 +479,7 @@ fn threshold_edges_grouping_quiet_day_and_recovery() {
     assert!(has(&v, "跌至 9.8") && has(&v, "跌幅达 2%"));
     let b = button(&v, "今日静音");
     assert!(host.route(StageEvent::Click {
+        serial: 1,
         owner: Owner::Alert(a.id),
         node: b.id.clone(),
         path: b.path.clone(),
@@ -1397,7 +1398,7 @@ watchlist = [
     assert!(host.route(StageEvent::AlertEnded(
         a.id,
         a.revision,
-        AlertEndReason::Activated
+        AlertEndReason::Activated(1)
     )));
     let _ = next(&host);
     present(&host, Some(Presentation::Expanded));

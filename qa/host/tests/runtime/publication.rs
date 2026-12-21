@@ -82,6 +82,7 @@ fn button(owner: Owner, views: &ActivityViews, index: usize) -> StageEvent {
     let layout = layout::expanded(views, views.expanded.size, 1280., &Monospace);
     let b = layout.buttons().nth(index).expect("button in Expanded");
     StageEvent::Click {
+        serial: 1,
         owner,
         node: b.id.clone(),
         path: b.path.clone(),

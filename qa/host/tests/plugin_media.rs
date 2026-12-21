@@ -488,6 +488,7 @@ impl Playback {
         let button = primitive(layout, key);
         assert!(matches!(button.paint, Paint::Button(_)), "{key}");
         assert!(self.host.route(StageEvent::Click {
+            serial: 1,
             owner: Owner::Activity(playback_id()),
             node: button.id.clone(),
             path: button.path.clone(),
@@ -499,6 +500,7 @@ impl Playback {
         let bar = primitive(layout, key);
         assert!(matches!(bar.paint, Paint::Slider(_)));
         assert!(self.host.route(StageEvent::SliderCommit {
+            serial: 1,
             owner: Owner::Activity(playback_id()),
             node: bar.id.clone(),
             path: bar.path.clone(),

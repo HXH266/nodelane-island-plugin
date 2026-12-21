@@ -8,7 +8,7 @@ mod preview;
 mod support;
 
 use island_core::{
-    activity::{ActivitySnapshot, ExpandedSize, HostCommand},
+    activity::{ExpandedSize, HostCommand, TransientSnapshot},
     arbiter::Owner,
     layout::{self, Identity, Layout, Monospace, NodeId, Paint, Slot},
     prefs::{PluginIcon, SettingType},
@@ -68,7 +68,7 @@ fn step(host: &PluginHost, input: &str) -> Vec<HostCommand> {
     }
 }
 
-fn select(host: &PluginHost) -> Box<ActivitySnapshot> {
+fn select(host: &PluginHost) -> Box<TransientSnapshot> {
     let [command]: [_; 1] = step(host, "select A").try_into().unwrap();
     let HostCommand::Transient(s) = command else {
         panic!("未显示划词入口")
@@ -76,30 +76,30 @@ fn select(host: &PluginHost) -> Box<ActivitySnapshot> {
     s
 }
 
-fn expand(host: &PluginHost) -> Box<ActivitySnapshot> {
+fn expand(host: &PluginHost) -> Box<TransientSnapshot> {
     let s = select(host);
     assert!(host.route(StageEvent::TransientExpanded(s.id.clone())));
     s
 }
 
-fn request(host: &PluginHost) -> Box<ActivitySnapshot> {
+fn request(host: &PluginHost) -> Box<TransientSnapshot> {
     let s = expand(host);
     assert!(step(host, "read").is_empty());
     s
 }
 
-fn layout(s: &ActivitySnapshot) -> Layout {
+fn layout(s: &TransientSnapshot) -> Layout {
     layout::expanded(&s.views, s.views.expanded.size, 1920., &Monospace)
 }
 
-fn updated(command: HostCommand) -> Box<ActivitySnapshot> {
+fn updated(command: HostCommand) -> Box<TransientSnapshot> {
     let HostCommand::UpdateTransient(s) = command else {
         panic!("未更新临时岛")
     };
     s
 }
 
-fn check(s: &ActivitySnapshot, expected: &str) {
+fn check(s: &TransientSnapshot, expected: &str) {
     let view = layout(s);
     let mut text = view.primitives.iter().filter_map(|p| match &p.paint {
         Paint::Text(t) => Some(&t.text.content),
@@ -110,7 +110,7 @@ fn check(s: &ActivitySnapshot, expected: &str) {
     assert!(text.any(|s| s.contains(expected)), "未找到 {expected}");
 }
 
-fn reply(host: &PluginHost, input: &str) -> Box<ActivitySnapshot> {
+fn reply(host: &PluginHost, input: &str) -> Box<TransientSnapshot> {
     let [command]: [_; 1] = step(host, input).try_into().unwrap();
     updated(command)
 }
@@ -375,13 +375,14 @@ fn errors_do_not_retry_forward_or_disclose_raw_responses() {
     assert!(!trace(&f).contains("secret"));
 }
 
-fn press(host: &PluginHost, s: &ActivitySnapshot, key: &str) {
+fn press(host: &PluginHost, s: &TransientSnapshot, key: &str) {
     let view = layout(s);
     let button = view
         .buttons()
         .find(|p| p.id == NodeId::Stable(Identity::Key(key.into())))
         .unwrap();
     assert!(host.route(StageEvent::Click {
+        serial: 1,
         owner: Owner::Activity(s.id.clone()),
         node: button.id.clone(),
         path: button.path.clone(),
@@ -389,7 +390,7 @@ fn press(host: &PluginHost, s: &ActivitySnapshot, key: &str) {
     }));
 }
 
-fn click(host: &PluginHost, s: &ActivitySnapshot, key: &str) -> Box<ActivitySnapshot> {
+fn click(host: &PluginHost, s: &TransientSnapshot, key: &str) -> Box<TransientSnapshot> {
     press(host, s, key);
     updated(next(host))
 }
@@ -419,7 +420,7 @@ fn retry_waits_for_the_same_selection_and_never_republishes_or_sends_after_revoc
     assert_eq!(trace(&f), "read\nrequest\nrequest\nread\nstop\n");
 }
 
-fn body(s: &ActivitySnapshot) -> &str {
+fn body(s: &TransientSnapshot) -> &str {
     let ViewKind::ScrollText { content, .. } = &s.views.expanded.bottom.as_ref().unwrap().kind
     else {
         panic!("正文不可滚动")

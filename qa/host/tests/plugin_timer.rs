@@ -116,6 +116,7 @@ fn click(host: &PluginHost, owner: Owner, layout: &Layout, key: &str) {
         "{key} must be clickable"
     );
     assert!(host.route(StageEvent::Click {
+        serial: 1,
         owner,
         node: button.id.clone(),
         path: button.path.clone(),

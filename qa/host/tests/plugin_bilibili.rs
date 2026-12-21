@@ -309,7 +309,7 @@ fn activate(host: &PluginHost, alert: &AlertSnapshot) {
     assert!(host.route(StageEvent::AlertEnded(
         alert.id.clone(),
         alert.revision,
-        AlertEndReason::Activated
+        AlertEndReason::Activated(1)
     )));
 }
 
@@ -1108,6 +1108,7 @@ fn recent_inbox_keeps_delayed_and_long_messages_separate_from_the_baseline() {
     );
     let recent = full.buttons().find(|p| p.page == Some(1)).unwrap();
     assert!(host.route(StageEvent::Click {
+        serial: 1,
         owner: Owner::Activity(activity.id.clone()),
         node: recent.id.clone(),
         path: recent.path.clone(),

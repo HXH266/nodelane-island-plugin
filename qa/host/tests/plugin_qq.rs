@@ -455,7 +455,7 @@ fn qq_notifications_follow_their_id_from_banner_to_inbox() {
     assert_eq!(text[1], "2 条待处理 · 1 条提到我");
     assert_eq!(&text[3..6], ["摄影交流", "看图", "10:42"]);
     assert_eq!(&text[6..], ["阿远 · 车友群", "@我", "[图片]", "10:41"]);
-    finish(updated, Activated);
+    finish(updated, Activated(1));
     activity("mail");
     // 原动作失败后仍可重试，不能弹出额外提醒或移除该行；邮件与失败点击均不置顶 QQ 聊天窗。
     for _ in 0..2 {

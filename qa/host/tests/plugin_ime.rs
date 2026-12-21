@@ -127,6 +127,7 @@ fn assert_button_enabled(layout: &Layout, name: &str, expected: bool) {
 fn click(host: &PluginHost, layout: &Layout, name: &str) {
     let btn = button(layout, name);
     assert!(host.route(StageEvent::Click {
+        serial: 1,
         owner: Owner::Activity(id("status")),
         node: btn.id.clone(),
         path: btn.path.clone(),

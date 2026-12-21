@@ -42,6 +42,7 @@ fn click(host: &PluginHost, id: &str, layout: &Layout, key: &str) {
     let node = NodeId::Stable(Identity::Key(key.into()));
     let button = layout.buttons().find(|p| p.id == node).expect(key);
     assert!(host.route(StageEvent::Click {
+        serial: 1,
         owner: Owner::Activity(ActivityId::new("tasks", id)),
         node,
         path: button.path.clone(),

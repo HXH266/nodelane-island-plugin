@@ -119,6 +119,7 @@ fn hold(host: &PluginHost, view: &Layout, label: &str) -> Box<ActivitySnapshot> 
         unreachable!()
     };
     assert!(host.route(StageEvent::ButtonHold {
+        serial: 1,
         owner: Owner::Activity(activity_id()),
         node: target.id.clone(),
         path: target.path.clone(),
@@ -135,6 +136,7 @@ fn choose_kind(host: &PluginHost, view: &Layout, label: &str) -> Box<ActivitySna
         .find(|p| matches!(&p.paint, Paint::Choice(c) if &*c.label == label))
         .unwrap();
     assert!(host.route(StageEvent::Click {
+        serial: 1,
         owner: Owner::Activity(activity_id()),
         node: option.id.clone(),
         path: option.path.clone(),

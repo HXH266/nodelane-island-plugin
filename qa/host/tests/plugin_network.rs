@@ -145,6 +145,7 @@ fn refresh(host: &PluginHost, view: &Layout) {
             && matches!(&p.paint, Paint::Symbol(s) if Some(s.id) == SymbolId::parse("Refresh"))
     }));
     assert!(host.route(StageEvent::Click {
+        serial: 1,
         owner: Owner::Activity(ActivityId::new("network", "speed")),
         node: button.id.clone(),
         path: button.path.clone(),
