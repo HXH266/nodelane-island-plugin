@@ -3,10 +3,10 @@
 @id          weather
 @name        天气
 @description 电脑定位或手动选城（可到区县乡镇），使用小米天气、和风天气或 Open-Meteo 查看实况、逐时和未来 6 天预报，主源失败时自动切换
-@version     0.3.2
+@version     0.3.3
 @author      NodeLane
 @api         1
-@min_host    0.4.2
+@min_host    0.4.10
 @icon        weather.store/icon.png
 ==/IslandPlugin==
 
@@ -124,9 +124,9 @@ local skies = {
 }
 
 -- 只保留当前天色，切换预报和详情时复用同一组画布与渐变。
-local sky_kind, sky_day, background
+local sky_kind, sky_day, background, body_background
 local function backdrop(kind, day)
-    if sky_kind == kind and sky_day == day then return background end
+    if sky_kind == kind and sky_day == day then return background, body_background end
     local clear, snow, rain = kind == "clear", kind == "snow", kind == "rain" or kind == "storm"
     local palette = skies[kind] or skies.overcast
     local zenith, horizon = palette[day and 1 or 3], palette[day and 2 or 4]
@@ -207,8 +207,76 @@ local function backdrop(kind, day)
         g:rect(0, 0, 480, 260, { color = g:linear_gradient(0, 0, 480, 0,
             {{0, "#0007176B"}, {0.30, "#00071740"}, {0.46, "#00071724"}, {0.66, "#00071740"}, {1, "#00071766"}}) })
     end, { key = "shade" })
-    sky_kind, sky_day, background = kind, day, ui.zstack { sky, clouds, air, shade }
-    return background
+    -- 收起胶囊只有 34 DIP 高且通常更宽：按胶囊比例单独绘制短幅天空，避免展开体画布把云层横向拉长。
+    local body_sky = ui.canvas(640, 34, function(g)
+        g:rect(0, 0, 640, 34, { color = g:linear_gradient(0, 0, 0, 34,
+            {{0, zenith}, {0.65, horizon}, {1, "#142641"}}) })
+        if not day and (clear or kind == "cloud") then
+            for i = 1, 32 do disc(g, random(640), random(32), i % 4 == 0 and 0.8 or 0.5, "#D9F2FFBB") end
+        end
+        if clear or kind == "cloud" then
+            local glow = g:radial_gradient(330, 4, 120,
+                {{0, day and "#FFF6BD" or "#BAD0FF99"}, {0.08, day and "#FFF2B2EF" or "#BAD0FF85"},
+                    {0.20, day and "#FFE19A99" or "#BAD0FF60"}, {0.5, day and "#FFE19A33" or "#BAD0FF28"}, {1, "#00000000"}})
+            g:rect(0, 0, 640, 34, { color = glow })
+            if not day then moon(g, 330, 9, 6) end
+        elseif kind == "storm" then
+            g:rect(0, 0, 640, 34, { color = g:radial_gradient(360, 12, 90,
+                {{0, "#DBB8FF72"}, {1, "#DBB8FF00"}}) })
+            g:fill({{392, 0}, {376, 17}, {385, 15}, {371, 34}, {395, 12}, {385, 14}, {400, 0}},
+                { color = "#E5D6FF55" })
+        end
+        g:fill({{0, 27}, {82, 22}, {170, 26}, {260, 21}, {356, 27}, {470, 22}, {560, 25}, {640, 21},
+            {640, 34}, {0, 34}}, { color = "#0A213646" })
+        g:fill({{0, 30}, {110, 26}, {230, 30}, {360, 25}, {500, 29}, {640, 25},
+            {640, 34}, {0, 34}}, { color = "#081B324D" })
+    end, { key = "capsule-sky" })
+    local body_clouds = ui.canvas(640, 34, function(g)
+        local tint = clear and "#F4FBFF30" or rain and "#09183199" or "#E7F1FF61"
+        for i = 1, clear and 9 or 14 do
+            local x, y, r = 30 + random(580), 4 + random(24), 8 + random(7)
+            for j = -1, 1 do
+                local cx, cy, radius = x + j * 7, y + math.abs(j) * 3, r - math.abs(j) * 3
+                haze(g, cx, cy, radius, tint)
+                if cx < radius then haze(g, cx + 640, cy, radius, tint) end
+                if cx + radius > 640 then haze(g, cx - 640, cy, radius, tint) end
+            end
+        end
+    end, { key = "capsule-clouds", scroll = { axis = "x", period_ms = rain and 16000 or 36000 } })
+    local body_air = ui.canvas(640, 34, function(g)
+        if snow or rain then
+            for i = 1, 72 do
+                local x, y = 6 + random(628), random(34)
+                if snow then
+                    disc(g, x, y, 0.6 + random(10) / 10, i % 3 == 0 and "#F5FBFFB8" or "#D9F2FF70")
+                else
+                    local length = 5 + random(5)
+                    local stroke = { width = 0.8 + i % 2 * 0.4, color = i % 3 == 0 and "#A3D9FF87" or "#A3D9FF52" }
+                    g:line(x, y, x - 2, y + length, stroke)
+                    if y + length > 34 then g:line(x, y - 34, x - 2, y + length - 34, stroke) end
+                end
+            end
+        else
+            for i = 1, 10 do
+                local x, y, r = 30 + random(580), 4 + random(26), 7 + random(7)
+                haze(g, x, y, r, "#C9E6FF33")
+            end
+            if kind == "fog" then
+                for i = 1, 14 do g:rect(random(560), random(28), 80 + random(60), 1.5 + random(2),
+                    { corner = 1.5, color = "#E1F5F832" }) end
+            end
+        end
+    end, { key = "capsule-air", scroll = { axis = (snow or rain) and "y" or "x",
+        period_ms = snow and 7300 or rain and 1400 or clear and 55000 or 24000 } })
+    -- 保持白色读数与悬停浅底可辨，只做轻微的横向压暗。
+    local veil = ui.canvas(640, 34, function(g)
+        g:rect(0, 0, 640, 34, { color = g:linear_gradient(0, 0, 640, 0,
+            {{0, "#00071352"}, {0.28, "#0007132B"}, {0.55, "#0007131F"}, {0.8, "#0007132B"}, {1, "#00071352"}}) })
+    end, { key = "capsule-veil" })
+    sky_kind, sky_day = kind, day
+    background = ui.zstack { sky, clouds, air, shade }
+    body_background = ui.zstack { body_sky, body_clouds, body_air, veil }
+    return background, body_background
 end
 
 local function number(x, low, high)
@@ -719,14 +787,17 @@ local function view(s)
             { key = "temperature", style = style, transition = "numeric", shrink = false })
     end
     local small = sky(p.size.cover)
+    -- 同一片天空同时铺在收起胶囊主体和展开体上，两层由宿主分别续接。
+    local sky_bg, body_bg = backdrop(d and d.kind or "unknown", d and d.day or false)
     return {
+        background = body_bg,
         compact = {
             -- 横排只占一个槽，拖出单独固定时胶囊才能按内容收拢。
             leading = ui.hstack { frame = { w = "fit" }, spacing = gap.inline, small, temperature("metric"), warning },
             vertical = ui.vstack { spacing = 4, small, warning or d and temperature("caption") or ui.spinner() },
         }, minimal = small,
         expanded = { size = "xl", leading = sky(56), bottom = pages(s),
-            background = backdrop(d and d.kind or "unknown", d and d.day or false),
+            background = sky_bg,
             center = ui.vstack { spacing = gap.title, align = "start",
                 ui.hstack { spacing = gap.columns,
                     ui.text(title, { key = "title", style = "title" }),

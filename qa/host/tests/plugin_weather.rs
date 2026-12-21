@@ -590,9 +590,28 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
         assert!(step(&host, "count 1").is_none());
     }
     let small = compact(&data, None);
-    let sky = &small.primitives[0];
+    // 收起胶囊主体也铺满同一片天空：四层背景在下，天气图标与读数在上。
+    let background: Vec<_> = small
+        .primitives
+        .iter()
+        .filter(|p| p.path.slot == Slot::CapsuleBackground)
+        .collect();
+    assert_eq!(background.len(), 4);
+    for layer in &background {
+        assert!(matches!(layer.paint, Paint::Canvas(_)));
+        assert_eq!(
+            layer.rect,
+            Rect::new(0., 0., small.size.width, small.size.height)
+        );
+    }
+    assert!(data.views.background.is_some());
+    let sky = small
+        .primitives
+        .iter()
+        .find(|p| p.path.slot == Slot::CompactLeading && matches!(p.paint, Paint::Canvas(_)))
+        .unwrap();
     let temp = text_rect(&small, "18°").unwrap();
-    assert!(matches!(sky.paint, Paint::Canvas(_)) && data.views.minimal.is_some());
+    assert!(data.views.minimal.is_some());
     // 拖出单独固定时，图标和温度之间只留行内间距，两端各留宿主的 12 DIP 边距。
     assert_eq!(temp.x - sky.rect.right(), 6.);
     assert_eq!(small.size.width, sky.rect.width + 6. + temp.width + 24.);
@@ -620,8 +639,9 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
         assert!(refresh.y >= body.rect.bottom() && switch.y >= body.rect.bottom());
         assert!(refresh.right() <= switch.x);
     }
-    assert_eq!(movement(&small), None);
+    // 收起后雨幕仍在胶囊主体上滚动，周期与展开体一致。
     let rain = movement(&full).unwrap();
+    assert_eq!(movement(&small), Some(rain));
     assert!(rain.vertical);
     let y = |value| text_rect(&full, value).unwrap().center().1;
     for (name, value) in [
