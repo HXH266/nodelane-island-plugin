@@ -22,6 +22,7 @@ if ($LASTEXITCODE) { throw '查询失败' }
 - **首发**：选未占用的 ID（1–64 字符，`^[a-z0-9]+(-[a-z0-9]+)*$`，排除 `host`、`island-cli`、Windows 保留名）。正式发行时设 `build.json` 的 `release` 为 `true`。
 - **更新**：沿用原账号、ID 和最新上架版签名。更新、退回重提都须升版。
 - **核对**：`plugins/<id>/init.lua` 的 `@id`、`@version` 对应 `$id`、`$version`（三段非负整数）。
+- **分类**：`@tags` 必须至少包含一个商店分类标签，清单见 `island` 仓库的 `docs/design/plugin-publishing.md`。
 
 ## 2. 打包前托管截图
 
