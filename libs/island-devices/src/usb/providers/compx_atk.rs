@@ -8,7 +8,7 @@
 //! - VGN Beiying N75 V2 / V108 / V87 V2 / V98 Pro V3: `0x13` receiver, `0x09` wired feature
 //! - ATK BitMouse 64-byte report `0x08` (`0xFF05:0x0001`) for `373B:1216` and all 69 ATK Hub BitMouse PIDs
 //! - ATK X1 NearLink 64-byte report `0x05`/`0x04` (`373B:108C` on `0xFFB3:0x0001`, `373B:108B` on `0xFFB2:0x0001`)
-//! - ATK N9 V2 Ultra headset report `0x55` (`373B:12D6` on `0xFF90:0x0001`, including constant-only output descriptor)
+//! - ATK N9 V2 大师版（Ultimate，`373B:1261/1262`）和 Ultra（`373B:12D6`）耳机：`0xFF90:0x0001` 报告 `0x55`
 //! - Evision `0x04`/`0x1A` keyboards on `0xFF1C:0x0092`: ATK Z87 Pro / ATK Keyboards (`0x373B`),
 //!   ATK V75X & VGN V98 Pro V2 (`320F:5088` / `320F:5055`), VGN N75 PRO / S99 & VXE V87 (`320F:5088`)
 //! - VGN Neon75 feature report `0x00` (`3151:5038` on `0xFFFF:0x0002`)
@@ -28,8 +28,8 @@ use crate::{
         UsbReading, UsbReceiver,
         activity::ActivityTracker,
         catalog::{
-            VGN_V98_PRO_V2, is_vgn_v98_pro_v2, vgn_beiying_product, vgn_beiying_receiver,
-            x98_receiver_name,
+            VGN_V98_PRO_V2, atk_n9_v2_receiver, is_vgn_v98_pro_v2, vgn_beiying_product,
+            vgn_beiying_receiver, x98_receiver_name,
         },
         io::{
             Collection, HidHandle, any_keyboard_key_pressed, compx_checksum, strip_zero_report_id,
@@ -540,6 +540,9 @@ pub(crate) fn query(
         return None;
     }
     let (vid, pid) = (receiver.vid, receiver.pid);
+    if let Some((_, name)) = atk_n9_v2_receiver(vid, pid) {
+        return query_atk_n9_v2(receiver, batch, name);
+    }
     if let Some((dongle, name)) = vgn_beiying_receiver(vid, pid) {
         return query_vgn_beiying(receiver, batch, name, pid != dongle);
     }
@@ -556,7 +559,6 @@ pub(crate) fn query(
                 query_atk_nano_m(r, b)
             });
         }
-        (ATK_VID, 0x12D6) => return query_atk_n9_v2_ultra(receiver, batch),
         (ATK_VID, 0x108C | 0x108B) => {
             return with_mouse_sleep_gate(receiver, activity, batch, "atk_nearlink", |r, a, b| {
                 query_atk_nearlink(r, a, b)
@@ -1646,10 +1648,10 @@ fn query_atk_nearlink(
 }
 
 // =============================================================================
-// 5. ATK N9 V2 Ultra Headset (`AtkN9V2UltraProvider` — `373B:12D6`)
+// 5. ATK N9 V2 耳机（Bolutek）
 // =============================================================================
 
-fn atk_n9_v2_ultra_request() -> [u8; 64] {
+fn atk_n9_v2_request() -> [u8; 64] {
     let mut frame = [0u8; 64];
     frame[0] = 0x55;
     frame[1] = 0x65;
@@ -1657,8 +1659,10 @@ fn atk_n9_v2_ultra_request() -> [u8; 64] {
     frame
 }
 
-fn parse_atk_n9_v2_ultra(reply: &[u8], expected_len: usize) -> Option<(u8, Option<bool>)> {
+fn parse_atk_n9_v2(reply: &[u8], expected_len: usize) -> Option<(u8, Option<bool>)> {
+    // 02 放电、03 充电、04 已满；1A 表示离线，不能采用帧里的占位电量。
     if reply.len() != expected_len
+        || !(22..=64).contains(&reply.len())
         || !reply.starts_with(&[0x55, 0x65])
         || reply[2] > 100
         || !matches!(reply[3], 2..=4)
@@ -1668,19 +1672,18 @@ fn parse_atk_n9_v2_ultra(reply: &[u8], expected_len: usize) -> Option<(u8, Optio
     Some((reply[2], Some(reply[3] == 3)))
 }
 
-fn is_atk_n9_v2_ultra_collection(col: &Collection) -> bool {
-    (col.vid, col.pid) == (ATK_VID, 0x12D6)
-        && (col.usage_page, col.usage) == (0xFF90, 0x0001)
-        && (22..=64).contains(&col.input_len)
-        && col.output_len == 64
-        && col.supports_input(0x55)
-        && (col.supports_output(0x55) || col.has_constant_only_output())
-}
-
-fn query_atk_n9_v2_ultra(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let col = unique_collection(&receiver.collections, is_atk_n9_v2_ultra_collection)?;
+fn query_atk_n9_v2(receiver: &UsbReceiver, batch: &Batch, name: &str) -> Option<Vec<UsbReading>> {
+    // 只查 FF90 电量接口，避开 FF82 升级接口。部分固件将 64 字节输出全标为 Constant。
+    let col = unique_collection(&receiver.collections, |c| {
+        (c.vid, c.pid) == (receiver.vid, receiver.pid)
+            && (c.usage_page, c.usage) == (0xFF90, 0x0001)
+            && (22..=64).contains(&c.input_len)
+            && c.output_len == 64
+            && c.supports_input(0x55)
+            && (c.supports_output(0x55) || c.has_constant_only_output())
+    })?;
     let mut handle = col.open_read_write()?;
-    let req = atk_n9_v2_ultra_request();
+    let req = atk_n9_v2_request();
     let expected_len = col.input_len;
     let (level, charging) = read_interrupt_battery(
         &mut handle,
@@ -1690,10 +1693,10 @@ fn query_atk_n9_v2_ultra(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<Us
         4,
         8,
         Duration::from_millis(300),
-        |r| parse_atk_n9_v2_ultra(r, expected_len),
+        |r| parse_atk_n9_v2(r, expected_len),
     )?;
     Some(vec![UsbReading::named(
-        "ATK N9 V2 Ultra",
+        name,
         Kind::Headphones,
         level,
         charging,
@@ -2769,7 +2772,7 @@ mod tests {
     }
 
     #[test]
-    fn atk_bitmouse_nearlink_and_headset_frames() {
+    fn atk_bitmouse_and_nearlink_frames() {
         let req = bit_mouse_request(0x07, 1);
         assert_eq!(
             (req[0], req[1], req[2], req[3], req[5], req[6], req[7]),
@@ -2801,24 +2804,26 @@ mod tests {
         );
         let nl_asleep = hex_padded("05 02 01 FF 00 00 00 00 58 01", 64);
         assert_eq!(parse_atk_nearlink_power(&nl_asleep, 0x05), None);
+    }
 
-        // ATK N9 V2 Ultra (`373B:12D6`): `test_atk_headset_checks_input_length_and_rejects_disconnected`
-        assert_eq!(atk_n9_v2_ultra_request()[..3], [0x55, 0x65, 0x01]);
+    #[test]
+    fn atk_n9_v2_checks_length_charge_state_and_offline_reports() {
+        assert_eq!(atk_n9_v2_request(), hex_padded("55 65 01", 64).as_slice());
+        assert_eq!(parse_atk_n9_v2(&hex_padded("55 65 64 1A", 22), 22), None);
+        assert_eq!(parse_atk_n9_v2(&hex_padded("55 65 4A 03", 64), 22), None);
+        assert_eq!(parse_atk_n9_v2(&hex_padded("55 65 4A 03", 21), 21), None);
+        assert_eq!(parse_atk_n9_v2(&hex_padded("55 65 65 02", 64), 64), None);
         assert_eq!(
-            parse_atk_n9_v2_ultra(&hex_padded("55 65 64 1A", 22), 22),
-            None
-        );
-        assert_eq!(
-            parse_atk_n9_v2_ultra(&hex_padded("55 65 4A 03", 64), 22),
-            None
-        );
-        assert_eq!(
-            parse_atk_n9_v2_ultra(&hex_padded("55 65 49 03", 22), 22),
+            parse_atk_n9_v2(&hex_padded("55 65 49 03", 22), 22),
             Some((73, Some(true)))
         );
         assert_eq!(
-            parse_atk_n9_v2_ultra(&hex_padded("55 65 64 02", 64), 64),
+            parse_atk_n9_v2(&hex_padded("55 65 64 02", 64), 64),
             Some((100, Some(false)))
+        );
+        assert_eq!(
+            parse_atk_n9_v2(&hex_padded("55 65 63 04", 64), 64),
+            Some((99, Some(false)))
         );
     }
 

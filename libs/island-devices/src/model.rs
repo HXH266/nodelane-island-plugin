@@ -64,6 +64,8 @@ impl Kind {
             "入耳",
         ]) || has_word("wf")
             || has_word("wh")
+            || words.windows(2).any(|w| w == ["atk", "n9v2"])
+            || words.windows(3).any(|w| w == ["atk", "n9", "v2"])
         {
             Self::Headphones
         } else if has(&[
@@ -563,6 +565,9 @@ mod tests {
             (Source::Paired, "Pixel", "Phone.SmartPhone", "phone"),
             (Source::Paired, "Xiaomi 15 Ultra", "", "phone"),
             (Source::Paired, "Xiaomi Buds 5", "", "headphones"),
+            (Source::Paired, "ATK N9V2 ULTIMATE", "", "headphones"),
+            (Source::Paired, "ATK N9 V2 大师版", "", "headphones"),
+            (Source::Paired, "ATK N9V20", "", "bluetooth"),
             (Source::Paired, "Xiaomi Wireless Mouse", "", "mouse"),
             (Source::Paired, "Office", "Video.Webcam", "camera"),
             (Source::Paired, "Input", "Audio.Microphone", "microphone"),

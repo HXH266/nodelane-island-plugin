@@ -34,6 +34,15 @@ pub(super) fn is_vgn_v98_pro_v2(pid: u16, product_lower: &str) -> bool {
     matches!(model, "vgn v98pro v2" | "vgn v98 pro v2")
 }
 
+// ATK HUB 将大师版直连和接收器映射到同一款 Ultimate；初代 N9 使用不同协议。
+pub(super) fn atk_n9_v2_receiver(vid: u16, pid: u16) -> Option<(u16, &'static str)> {
+    match (vid, pid) {
+        (0x373B, 0x1261 | 0x1262) => Some((0x1262, lookup_static_name(vid, 0x1262)?)),
+        (0x373B, 0x12D6) => Some((pid, "ATK N9 V2 Ultra")),
+        _ => None,
+    }
+}
+
 // V HUB 北影方案：同型号直连与接收器共用显示名，只有接收器进入热插拔目录。
 pub(super) fn vgn_beiying_receiver(vid: u16, pid: u16) -> Option<(u16, &'static str)> {
     let dongle = match (vid, pid) {
@@ -305,6 +314,23 @@ mod tests {
         for pid in [0x100E, 0x0575, 0x10C5] {
             assert!(lookup_static_name(0x3537, pid).is_none());
         }
+    }
+
+    #[test]
+    fn atk_n9_v2_only_announces_the_dongle_and_distinguishes_editions() {
+        let identify = |pid| identify_receiver(0x373B, pid, || None, || false, || None);
+        let name = "ATK N9 V2 Ultimate";
+        assert_eq!(identify(0x1262), Some((name.into(), Kind::Headphones)));
+        assert_eq!(identify(0x1261), None);
+        for pid in [0x1261, 0x1262] {
+            assert_eq!(atk_n9_v2_receiver(0x373B, pid), Some((0x1262, name)));
+        }
+        assert_eq!(
+            atk_n9_v2_receiver(0x373B, 0x12D6),
+            Some((0x12D6, "ATK N9 V2 Ultra"))
+        );
+        assert_eq!(atk_n9_v2_receiver(0x373B, 0x1204), None);
+        assert_eq!(atk_n9_v2_receiver(0x260D, 0x1261), None);
     }
 
     #[test]

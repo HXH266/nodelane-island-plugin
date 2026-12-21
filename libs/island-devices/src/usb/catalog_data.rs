@@ -394,6 +394,7 @@ pub(super) const CATALOG: &[(u16, u16, &str)] = &[
     (0x373B, 0x1204, "ATK N9 Ultra 初代 2.4G 耳机接收器"),
     (0x373B, 0x1216, "ATK/VXE NearLink 鼠标接收器"),
     (0x373B, 0x124F, "ATK L0 8K 2.4G 鼠标接收器"),
+    (0x373B, 0x1262, "ATK N9 V2 Ultimate"),
     (0x373B, 0x1278, "ATK 8K 2.4G 接收器"),
     (0x373B, 0x12D6, "ATK N9 V2 Ultra 无线耳机接收器"),
     (0x373B, 0x12E9, "ATK A9 Mini+ 2.4G 接收器"),
