@@ -20,6 +20,12 @@ label = "天气数据源"
 default = "stoeaves"
 style = "dropdown"
 options = [{ value = "stoeaves", label = "StoneLeaves · 和风天气" }, { value = "xiaomi", label = "小米天气" }, { value = "open_meteo", label = "Open-Meteo" }]
+
+[capsule_background]
+type = "toggle"
+label = "收起胶囊跟随天气显示背景"
+description = "默认关闭，收起胶囊保持宿主默认黑色；开启后在胶囊上显示随天气变化的深色背景，已保证白色读数清晰可读。"
+default = false
 ==/Settings==
 
 ==Channels==
@@ -29,6 +35,7 @@ forecast = { kind = "activity", label = "天气与降水", resident = "always" }
 local ui, p = island.ui, require "island.presentation"
 local color, gap = p.color, p.gap
 local sky_blue, gold, ice = "#85D9FF", "#FFD479", "#D9F2FF"
+local show_capsule_background = island.settings.capsule_background == true
 local act, refresh, activate
 local cache = {}
 local conditions = {
@@ -123,6 +130,141 @@ local skies = {
     snow = { "#36668B", "#ABD4E6", "#182D4E", "#55749E" },
 }
 
+-- 收起胶囊的深色天气背景（可选，默认关闭）。全部画笔颜色相对亮度不超过 0.16，
+-- 经透明叠加与渐变后最亮也只有 0.16：白字对比度 >= 1.05 / (0.16 + 0.05) = 5.0:1，高于 WCAG AA 的 4.5:1。
+local CAPSULE_MAX_LUMINANCE = 0.16
+local capsule_skies = {
+    clear = { day = { "#0A2A4D", "#123E68" }, night = { "#050D24", "#0E1938" } },
+    cloud = { day = { "#12293F", "#1D3B55" }, night = { "#081223", "#131F36" } },
+    overcast = { day = { "#1A2738", "#243447" }, night = { "#0B111C", "#161F2D" } },
+    fog = { day = { "#1D2C33", "#2A3B42" }, night = { "#0C1418", "#162126" } },
+    rain = { day = { "#0A2236", "#113450" }, night = { "#06101F", "#0D1E33" } },
+    storm = { day = { "#13122B", "#241F3D" }, night = { "#07061A", "#151129" } },
+    snow = { day = { "#142A40", "#1E3D58" }, night = { "#0A1729", "#12263D" } },
+}
+local capsule_ink = {
+    end_base = "#06101F",
+    horizon_a = "#05101E",
+    horizon_b = "#030A14",
+    veil = "#00050C",
+    star = "#4C6887",
+    moon = "#4C6887",
+    cloud = "#2B4560",
+    cloud_rain = "#1F3450",
+    haze = "#243C55",
+    glow_day = "#6B5732",
+    glow_night = "#39456E",
+    storm_glow = "#4A3F78",
+    lightning = "#6F659E",
+    snow_a = "#486E88",
+    snow_b = "#3D5D75",
+    rain_a = "#3F6E8C",
+    rain_b = "#2F536B",
+    fog = "#3D5C6B",
+}
+
+local function relative_luminance(hex)
+    local r, g, b = hex:match("^#(%x%x)(%x%x)(%x%x)$")
+    local function channel(value)
+        local v = tonumber(value, 16) / 255
+        return v <= 0.03928 and v / 12.92 or ((v + 0.055) / 1.055) ^ 2.4
+    end
+    return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+end
+
+-- 加载时核对全部深色背景与装饰色，避免以后调色时无意引入过亮颜色。
+for kind, by_day in pairs(capsule_skies) do
+    for phase, colors in pairs(by_day) do
+        for _, hex in ipairs(colors) do
+            assert(relative_luminance(hex) <= CAPSULE_MAX_LUMINANCE,
+                "capsule sky too bright: " .. kind .. " " .. phase .. " " .. hex)
+        end
+    end
+end
+for name, hex in pairs(capsule_ink) do
+    assert(relative_luminance(hex) <= CAPSULE_MAX_LUMINANCE, "capsule ink too bright: " .. name)
+end
+
+local function capsule_backdrop(kind, day)
+    local colors = (capsule_skies[kind] or capsule_skies.overcast)[day and "day" or "night"]
+    local ink = capsule_ink
+    local zenith, horizon = colors[1], colors[2]
+    local clear, snow, rain = kind == "clear", kind == "snow", kind == "rain" or kind == "storm"
+    local seed = 7919
+    local function random(n)
+        seed = seed * 48271 % 2147483647
+        return seed % n
+    end
+    local function haze(g, x, y, r, tint)
+        g:rect(x - r, y - r, r * 2, r * 2, { color = g:radial_gradient(x, y, r, {{0, tint}, {1, ink.end_base .. "00"}}) })
+    end
+    local sky = ui.canvas(640, 34, function(g)
+        g:rect(0, 0, 640, 34, { color = g:linear_gradient(0, 0, 0, 34,
+            {{0, zenith}, {0.7, horizon}, {1, ink.end_base}}) })
+        if not day and (clear or kind == "cloud") then
+            for i = 1, 28 do disc(g, random(640), random(32), i % 4 == 0 and 0.8 or 0.5, ink.star) end
+        end
+        if clear or kind == "cloud" then
+            local glow = g:radial_gradient(330, 4, 120,
+                {{0, day and ink.glow_day or ink.glow_night},
+                    {0.45, day and ink.glow_day .. "99" or ink.glow_night .. "99"}, {1, ink.end_base .. "00"}})
+            g:rect(0, 0, 640, 34, { color = glow })
+            if not day then disc(g, 330, 9, 6, ink.moon) end
+        elseif kind == "storm" then
+            g:rect(0, 0, 640, 34, { color = g:radial_gradient(360, 12, 90,
+                {{0, ink.storm_glow}, {1, ink.end_base .. "00"}}) })
+            g:fill({{392, 0}, {376, 17}, {385, 15}, {371, 34}, {395, 12}, {385, 14}, {400, 0}},
+                { color = ink.lightning })
+        end
+        g:fill({{0, 27}, {82, 22}, {170, 26}, {260, 21}, {356, 27}, {470, 22}, {560, 25}, {640, 21},
+            {640, 34}, {0, 34}}, { color = ink.horizon_a })
+        g:fill({{0, 30}, {110, 26}, {230, 30}, {360, 25}, {500, 29}, {640, 25},
+            {640, 34}, {0, 34}}, { color = ink.horizon_b })
+    end, { key = "capsule-sky" })
+    local clouds = ui.canvas(640, 34, function(g)
+        local tint = clear and ink.cloud or rain and ink.cloud_rain or ink.haze
+        for i = 1, clear and 9 or 14 do
+            local x, y, r = 30 + random(580), 4 + random(24), 8 + random(7)
+            for j = -1, 1 do
+                local cx, cy, radius = x + j * 7, y + math.abs(j) * 3, r - math.abs(j) * 3
+                haze(g, cx, cy, radius, tint)
+                if cx < radius then haze(g, cx + 640, cy, radius, tint) end
+                if cx + radius > 640 then haze(g, cx - 640, cy, radius, tint) end
+            end
+        end
+    end, { key = "capsule-clouds", scroll = { axis = "x", period_ms = rain and 16000 or 36000 } })
+    local air = ui.canvas(640, 34, function(g)
+        if snow or rain then
+            for i = 1, 72 do
+                local x, y = 6 + random(628), random(34)
+                if snow then
+                    disc(g, x, y, 0.6 + random(10) / 10, i % 3 == 0 and ink.snow_a or ink.snow_b)
+                else
+                    local length = 5 + random(5)
+                    local stroke = { width = 0.8 + i % 2 * 0.4, color = i % 3 == 0 and ink.rain_a or ink.rain_b }
+                    g:line(x, y, x - 2, y + length, stroke)
+                    if y + length > 34 then g:line(x, y - 34, x - 2, y + length - 34, stroke) end
+                end
+            end
+        else
+            for i = 1, 10 do
+                local x, y, r = 30 + random(580), 4 + random(26), 7 + random(7)
+                haze(g, x, y, r, ink.haze)
+            end
+            if kind == "fog" then
+                for i = 1, 14 do g:rect(random(560), random(28), 80 + random(60), 1.5 + random(2),
+                    { corner = 1.5, color = ink.fog }) end
+            end
+        end
+    end, { key = "capsule-air", scroll = { axis = (snow or rain) and "y" or "x",
+        period_ms = snow and 7300 or rain and 1400 or clear and 55000 or 24000 } })
+    local veil = ui.canvas(640, 34, function(g)
+        g:rect(0, 0, 640, 34, { color = g:linear_gradient(0, 0, 640, 0,
+            {{0, ink.veil .. "73"}, {0.5, ink.veil .. "38"}, {1, ink.veil .. "73"}}) })
+    end, { key = "capsule-veil" })
+    return ui.zstack { sky, clouds, air, veil }
+end
+
 -- 只保留当前天色，切换预报和详情时复用同一组画布与渐变。
 local sky_kind, sky_day, background, body_background
 local function backdrop(kind, day)
@@ -207,75 +349,9 @@ local function backdrop(kind, day)
         g:rect(0, 0, 480, 260, { color = g:linear_gradient(0, 0, 480, 0,
             {{0, "#0007176B"}, {0.30, "#00071740"}, {0.46, "#00071724"}, {0.66, "#00071740"}, {1, "#00071766"}}) })
     end, { key = "shade" })
-    -- 收起胶囊只有 34 DIP 高且通常更宽：按胶囊比例单独绘制短幅天空，避免展开体画布把云层横向拉长。
-    local body_sky = ui.canvas(640, 34, function(g)
-        g:rect(0, 0, 640, 34, { color = g:linear_gradient(0, 0, 0, 34,
-            {{0, zenith}, {0.65, horizon}, {1, "#142641"}}) })
-        if not day and (clear or kind == "cloud") then
-            for i = 1, 32 do disc(g, random(640), random(32), i % 4 == 0 and 0.8 or 0.5, "#D9F2FFBB") end
-        end
-        if clear or kind == "cloud" then
-            local glow = g:radial_gradient(330, 4, 120,
-                {{0, day and "#FFF6BD" or "#BAD0FF99"}, {0.08, day and "#FFF2B2EF" or "#BAD0FF85"},
-                    {0.20, day and "#FFE19A99" or "#BAD0FF60"}, {0.5, day and "#FFE19A33" or "#BAD0FF28"}, {1, "#00000000"}})
-            g:rect(0, 0, 640, 34, { color = glow })
-            if not day then moon(g, 330, 9, 6) end
-        elseif kind == "storm" then
-            g:rect(0, 0, 640, 34, { color = g:radial_gradient(360, 12, 90,
-                {{0, "#DBB8FF72"}, {1, "#DBB8FF00"}}) })
-            g:fill({{392, 0}, {376, 17}, {385, 15}, {371, 34}, {395, 12}, {385, 14}, {400, 0}},
-                { color = "#E5D6FF55" })
-        end
-        g:fill({{0, 27}, {82, 22}, {170, 26}, {260, 21}, {356, 27}, {470, 22}, {560, 25}, {640, 21},
-            {640, 34}, {0, 34}}, { color = "#0A213646" })
-        g:fill({{0, 30}, {110, 26}, {230, 30}, {360, 25}, {500, 29}, {640, 25},
-            {640, 34}, {0, 34}}, { color = "#081B324D" })
-    end, { key = "capsule-sky" })
-    local body_clouds = ui.canvas(640, 34, function(g)
-        local tint = clear and "#F4FBFF30" or rain and "#09183199" or "#E7F1FF61"
-        for i = 1, clear and 9 or 14 do
-            local x, y, r = 30 + random(580), 4 + random(24), 8 + random(7)
-            for j = -1, 1 do
-                local cx, cy, radius = x + j * 7, y + math.abs(j) * 3, r - math.abs(j) * 3
-                haze(g, cx, cy, radius, tint)
-                if cx < radius then haze(g, cx + 640, cy, radius, tint) end
-                if cx + radius > 640 then haze(g, cx - 640, cy, radius, tint) end
-            end
-        end
-    end, { key = "capsule-clouds", scroll = { axis = "x", period_ms = rain and 16000 or 36000 } })
-    local body_air = ui.canvas(640, 34, function(g)
-        if snow or rain then
-            for i = 1, 72 do
-                local x, y = 6 + random(628), random(34)
-                if snow then
-                    disc(g, x, y, 0.6 + random(10) / 10, i % 3 == 0 and "#F5FBFFB8" or "#D9F2FF70")
-                else
-                    local length = 5 + random(5)
-                    local stroke = { width = 0.8 + i % 2 * 0.4, color = i % 3 == 0 and "#A3D9FF87" or "#A3D9FF52" }
-                    g:line(x, y, x - 2, y + length, stroke)
-                    if y + length > 34 then g:line(x, y - 34, x - 2, y + length - 34, stroke) end
-                end
-            end
-        else
-            for i = 1, 10 do
-                local x, y, r = 30 + random(580), 4 + random(26), 7 + random(7)
-                haze(g, x, y, r, "#C9E6FF33")
-            end
-            if kind == "fog" then
-                for i = 1, 14 do g:rect(random(560), random(28), 80 + random(60), 1.5 + random(2),
-                    { corner = 1.5, color = "#E1F5F832" }) end
-            end
-        end
-    end, { key = "capsule-air", scroll = { axis = (snow or rain) and "y" or "x",
-        period_ms = snow and 7300 or rain and 1400 or clear and 55000 or 24000 } })
-    -- 保持白色读数与悬停浅底可辨，只做轻微的横向压暗。
-    local veil = ui.canvas(640, 34, function(g)
-        g:rect(0, 0, 640, 34, { color = g:linear_gradient(0, 0, 640, 0,
-            {{0, "#00071352"}, {0.28, "#0007132B"}, {0.55, "#0007131F"}, {0.8, "#0007132B"}, {1, "#00071352"}}) })
-    end, { key = "capsule-veil" })
     sky_kind, sky_day = kind, day
     background = ui.zstack { sky, clouds, air, shade }
-    body_background = ui.zstack { body_sky, body_clouds, body_air, veil }
+    body_background = show_capsule_background and capsule_backdrop(kind, day) or nil
     return background, body_background
 end
 
@@ -787,10 +863,10 @@ local function view(s)
             { key = "temperature", style = style, transition = "numeric", shrink = false })
     end
     local small = sky(p.size.cover)
-    -- 同一片天空同时铺在收起胶囊主体和展开体上，两层由宿主分别续接。
+    -- 展开体始终铺满全幅天空；收起胶囊背景默认关闭，开启后使用经过对比度校验的深色版本。
     local sky_bg, body_bg = backdrop(d and d.kind or "unknown", d and d.day or false)
     return {
-        background = body_bg,
+        background = show_capsule_background and body_bg or nil,
         compact = {
             -- 横排只占一个槽，拖出单独固定时胶囊才能按内容收拢。
             leading = ui.hstack { frame = { w = "fit" }, spacing = gap.inline, small, temperature("metric"), warning },
@@ -1339,6 +1415,9 @@ local function mount(ctx)
                     actions = { prefs.action { label = fix and "取消定位" or located and "重新定位" or "使用电脑定位",
                         icon = fix and "Dismiss" or "Location", on_click = fix and "cancel" or "locate" } },
                     description = "拖动排序，启动时显示第一项。电脑定位时将大致坐标发给 BigDataCloud 查询城市名，不随设备移动而更新。" },
+                prefs.section { title = "收起胶囊背景", description = "默认不更换胶囊背景，保持宿主默认的纯黑外观。开启后在收起胶囊上显示随天气变化的深色天空，所有颜色都经过校验，白色读数对比度不低于 4.5:1。", children = {
+                    prefs.setting { key = "capsule_background" },
+                } },
                 prefs.section { title = "数据来源", description = "天气查询先向所选数据源发送当前城市的中心坐标或大致位置；所选源获取失败时按顺序自动改试其他可用源。天气值已取整或换算。搜索只把输入的地名发给 Photon。", children = {
                     prefs.setting { key = "provider" },
                     prefs.link { label = "天气数据 · StoneLeaves · 和风天气", url = providers.stoeaves.url },
