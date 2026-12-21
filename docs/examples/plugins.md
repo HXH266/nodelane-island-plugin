@@ -19,6 +19,7 @@
 | `resources` | `island/resources.dll` | 宿主 0.4.2 起。CPU、GPU、内存和磁盘可独立开关，选中的圆环越少，Compact 越窄 |
 | `privacy` | 无 | 用 FFI 聚合传感器来源。隐藏应用名的设置也适用于预览 |
 | [`qq`](qq.md) | `qq_probe.lua`、`qq.store/mail.png` | 好友、群、频道、新邮件和运营活动五类提醒可单独开关，默认全开。提醒时长默认 3 秒，可调为 1–30 秒；点带红点的企鹅查看积压消息，在设置中诊断和修复 Windows 通知通道 |
+| [`quick-shortcuts`](../modules/shortcuts.md) | `island/shortcuts.dll` | 宿主 0.4.4 起。在「快捷打开」设置中添加网址、文件、文件夹、快捷方式或程序，展开后按分组翻页，点击图标打开。可自定义图标和每行列数 |
 | [`quota`](quota.md) | `island/json.dll`、`island/quota.dll`、`quota.store/logos/` | 宿主 0.4.7 起。显示 Codex、Claude Code、Antigravity、TRAE CN、DeepSeek Harness 和 WorkBuddy 等订阅与余额。支持自定义剩余额度阈值与颜色、Magpie 缓存、套餐直连和按账号控制同步 |
 | [`stocks`](stocks.md) | `island/json.dll` | 宿主 0.4.9 起。A 股、港股、美股与国内外期货混合自选，股票支持新浪与腾讯双源自动回退，盘中刷新间隔 2–30 秒可调；展开首屏以 3×3 九宫格热力砖块单屏总览 9 只自选涨跌，点击进入详情支持前后直接切标的、画布悬停十字准星逐分查价及振幅、五档委比盘面深度，支持分档快捷盯盘、今日静音及低调模式 |
 | `timer` | 无 | 宿主 0.4.2 起。用 FFI 计时。到期时横幅提醒 30 秒，岛上保留「计时结束」，直到点「知道了」复位或点「再来一次」按原预设重新计时。「倒计时」渠道默认为「始终」；设为「按需」后，计时中和到期待处理时自动显示，暂停或复位后恢复按需唤出 |
@@ -26,7 +27,7 @@
 | [`weather`](weather.md) | `island/json.dll`、`island/location.dll` | 电脑定位或按区县、乡镇搜索选城；默认和风天气（StoneLeaves 匿名接口），可切换小米天气（中国大陆）或 Open-Meteo，所选源获取失败时自动切换其他源，查看实况、逐时和未来六天预报，背景随昼夜和天气变化 |
 | [`wechat`](../modules/wechat.md) | `island/wechat.dll`、`wechat.store/NOTICE.txt` | 宿主 0.4.2 起。通过 UI Automation 读取微信 4.x 会话未读消息，支持按好友、群消息、群聊 `@我`、服务号和公众号单独开关提醒（服务号与公众号默认关闭，提示时长默认 15 秒，1–30 秒动态可调），支持会话头像、已读联动撤回和点击唤醒直达 |
 
-哔哩哔哩、系统时间、FluxDown、正在播放、NodeSeek、AI 额度、股票与期货、划词翻译和天气使用宿主 0.4.2 内置的 `island.http`。
+哔哩哔哩、系统时间、FluxDown、正在播放、NodeSeek、快捷打开、AI 额度、股票与期货、划词翻译和天气使用宿主 0.4.2 内置的 `island.http`。
 
 商店和安装后的 `@icon` 共用 `plugins/<id>/assets/icon.png`。哔哩哔哩使用[客户端下载页](https://app.bilibili.com/)的[小电视图标](https://i0.hdslb.com/bfs/activity-plat/static/20220518/49ddaeaba3a23f61a6d2695de40d45f0/2nqyzFm9He.jpeg)，NodeSeek 使用[首页](https://www.nodeseek.com/)的[站点标识](https://www.nodeseek.com/static/image/favicon/android-chrome-512x512.png)，[FluxDown](https://github.com/zerx-lab/FluxDown/blob/v0.6.14/assets/logo/windows/app_icon.ico) 和 QQ 使用各自的 Windows 客户端图标。邮箱使用白底信封，岛内另绘透明底信封。随手记使用自绘黄色折角便签，股票与期货使用自绘红绿蜡烛图，输入法指示使用自绘蓝橙双键帽，系统时间使用自绘深蓝表盘与日历角标。AI 额度以 ChatGPT Windows 客户端标志为参考，用 `gpt-image-2.6-sunburst` 生成。其余九枚由同一模型成组生成后分切、调色。
 

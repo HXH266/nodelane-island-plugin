@@ -13,6 +13,7 @@
 | [文本选区](selection.md) | `island.selection` |
 | [输入法与大小写](ime.md) | `island.ime` |
 | [应用图标、焦点与唤醒](apps.md) | `island.apps` |
+| [本机快捷方式与 Shell 图标](shortcuts.md) | `island.shortcuts` |
 | [微信 4.x 会话未读与直达](wechat.md) | `island.wechat` |
 | [播放、音量与歌词](media.md) | `island.media` |
 | [Windows 单次定位](system.md#单次定位) | `island.location` |
