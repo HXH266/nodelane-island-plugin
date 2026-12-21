@@ -439,6 +439,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "island-shortcuts"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "island-utf8"
 version = "0.1.0"
 
