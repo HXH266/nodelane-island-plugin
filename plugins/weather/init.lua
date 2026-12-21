@@ -3,11 +3,12 @@
 @id          weather
 @name        天气
 @description 电脑定位或手动选城（可到区县乡镇），使用小米天气、和风天气或 Open-Meteo 查看实况、逐时和未来 6 天预报，主源失败时自动切换
-@version     0.3.3
+@version     0.3.4
 @author      NodeLane
 @api         1
 @min_host    0.4.10
 @icon        weather.store/icon.png
+@tags        生活 天气预报 气温 降水
 ==/IslandPlugin==
 
 ==Settings==
