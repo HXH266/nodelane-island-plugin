@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "island-core"
-version = "0.4.10"
+version = "0.4.11"
 
 [[package]]
 name = "island-plugins-qa"
@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "island-script"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "base64",
  "curl",
