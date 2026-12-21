@@ -86,10 +86,11 @@ local function tile(item, entry, hooks, width)
   }
   body[#body + 1] = icon_view(item, entry, ICON_SIZE)
   if show_names then
+    -- 用 max_w 而非固定 w：短名称保持自身宽度，才能被上方居中的 vstack 对齐到图标正下方。
     body[#body + 1] = ui.text(item.name, {
       key = "name:" .. item.id,
       style = "caption",
-      frame = { w = width - 4 },
+      frame = { max_w = width - 4 },
       truncate = "tail",
     })
   end

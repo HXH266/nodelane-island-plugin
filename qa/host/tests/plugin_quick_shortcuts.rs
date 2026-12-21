@@ -158,6 +158,23 @@ fn loads_groups_icons_failed_open_notice_and_unloads() {
         Paint::Button(_)
     ));
 
+    // 每个图标格的名称都必须水平居中在图标正下方，不能因固定文字宽度而偏左。
+    for label in ["打开 项目文件夹", "打开 失效链接", "打开 火箭"] {
+        let tile = button(&view, label);
+        let name = view
+            .primitives
+            .iter()
+            .find(|p| {
+                p.parent_button.as_ref() == Some(&tile.id) && matches!(p.paint, Paint::Text(_))
+            })
+            .unwrap_or_else(|| panic!("missing name label for {label}"));
+        assert!(
+            (name.rect.center().0 - tile.rect.center().0).abs() < 0.5,
+            "{label} name is not centered under its icon: {:?} vs {:?}",
+            name.rect,
+            tile.rect
+        );
+    }
     // 两行网格与第二组页的条目均被宿主预排
     assert!(has_text(&view, "项目文件夹"));
     assert!(has_text(&view, "失效链接"));
