@@ -1,6 +1,11 @@
-//! 输入法指示插件联测：非侵入加载原始脚本，校验 Header、预览、中英/大小写提醒、跨窗抑制、设置热更新、展开快捷控制、美式键盘与密码框分级禁用态及卸载回收。
+//! 输入法指示插件联测：胶囊定制与预览、快捷控制、切换提醒、受限输入上下文和卸载回收。
 #[path = "common/cdylib.rs"]
 mod cdylib;
+#[allow(dead_code, reason = "只用页面分节与按钮回放")]
+#[path = "common/forms.rs"]
+mod forms;
+#[path = "common/prefs.rs"]
+mod prefs;
 #[path = "common/preview.rs"]
 mod preview;
 #[allow(dead_code, reason = "仅使用插件夹具与有界命令接收")]
@@ -14,7 +19,11 @@ use island_core::{
     },
     arbiter::Owner,
     layout::{self, CompactKind, Layout, Monospace, Paint, Primitive, Slot},
-    stage::StageEvent,
+    prefs::{ActionId, EntityItem, PrefsNode, PrefsPage, PreviewResponse, SettingValue},
+    stage::{
+        StageEvent,
+        preview::{Mode, settled},
+    },
     view::Color,
 };
 use island_script::{PluginEvent, PluginHost, SettingsUpdate, UnloadResult, discover, package};
@@ -36,7 +45,9 @@ local function snap()
 end
 local function flip(field)
   return function(want)
-    s[field] = want == nil and not s[field] or want
+    -- 真实 DLL 总是返回布尔值；用 and/or 会把从开启切到关闭的 false 丢成 nil。
+    if want == nil then want = not s[field] end
+    s[field] = want
     return snap()
   end
 end
@@ -201,6 +212,26 @@ fn expanded(s: &ActivitySnapshot) -> Layout {
     layout::expanded(&s.views, ExpandedSize::L, 1920., &Monospace)
 }
 
+fn mock() -> Fixture {
+    let files = Fixture::new();
+    fs::create_dir_all(files.dir.join("plugins/ime/island")).unwrap();
+    fs::write(files.dir.join("plugins/ime/init.lua"), SOURCE).unwrap();
+    fs::write(files.dir.join("plugins/ime/island/ime.lua"), MOCK_MODULE).unwrap();
+    files
+}
+
+fn apply(host: &mut PluginHost, cfg: &toml::Table) -> ActivitySnapshot {
+    let validated = host.plugins()[0].validate_settings(cfg).unwrap();
+    // SAFETY: 设置只发送给临时目录内的测试插件。
+    assert_eq!(
+        unsafe { host.update_settings("ime", validated, None) }.unwrap(),
+        SettingsUpdate::Applied
+    );
+    let changes = sync(host);
+    assert!(!changes.iter().any(|c| matches!(c, HostCommand::Alert(_))));
+    status_of(&changes).clone()
+}
+
 #[test]
 fn discovers_header_and_runs_with_real_shipped_ime_dll() {
     let f = Fixture::new();
@@ -246,11 +277,7 @@ fn discovers_header_and_runs_with_real_shipped_ime_dll() {
 
 #[test]
 fn tracks_mode_caps_settings_and_grades_controls_for_us_layout_and_password_box() {
-    let files = Fixture::new();
-    fs::create_dir_all(files.dir.join("plugins/ime/island")).unwrap();
-    fs::write(files.dir.join("plugins/ime/init.lua"), SOURCE).unwrap();
-    fs::write(files.dir.join("plugins/ime/island/ime.lua"), MOCK_MODULE).unwrap();
-
+    let files = mock();
     let mut host = files.start();
     let startup = sync(&host);
     assert!(alerts_of(&startup, "mode").is_empty() && alerts_of(&startup, "caps").is_empty());
@@ -305,18 +332,12 @@ fn tracks_mode_caps_settings_and_grades_controls_for_us_layout_and_password_box(
     }
 
     // 热更新设置：only_caps_on + EN 标签 + 跨窗口提醒
-    let spec = &host.plugins()[0];
-    let mut cfg = spec.settings.clone();
+    let mut cfg = host.plugins()[0].settings.clone();
     cfg.insert("only_caps_on".into(), true.into());
     cfg.insert("mode_label".into(), "mix".into());
     cfg.insert("alert_on_window_change".into(), true.into());
-    let validated = spec.validate_settings(&cfg).unwrap();
     assert_eq!(
-        unsafe { host.update_settings("ime", validated, None) }.unwrap(),
-        SettingsUpdate::Applied
-    );
-    assert_eq!(
-        texts_in(&compact(status_of(&sync(&host))), Slot::CompactLeading),
+        texts_in(&compact(&apply(&mut host, &cfg)), Slot::CompactLeading),
         ["中"]
     );
 
@@ -389,4 +410,191 @@ fn tracks_mode_caps_settings_and_grades_controls_for_us_layout_and_password_box(
         fs::read(files.dir.join("plugins/ime/cancelled")).unwrap(),
         b"ok"
     );
+}
+
+fn sample(page: &PrefsPage) -> &PreviewResponse {
+    let PrefsNode::Grid { children, .. } = forms::section(page)[0].content() else {
+        panic!("缺少预览与布局设置")
+    };
+    let PrefsNode::IslandPreview(response) = children[0].content() else {
+        panic!("缺少灵动岛预览")
+    };
+    response
+}
+
+fn indicators(page: &PrefsPage) -> (&[EntityItem], &ActionId) {
+    let PrefsNode::Section { children, .. } = page.tabs[0].children[1].content() else {
+        panic!("缺少显示内容")
+    };
+    let PrefsNode::Collection {
+        items,
+        on_reorder: Some(reorder),
+        ..
+    } = children[0].content()
+    else {
+        panic!("缺少可排序的显示项")
+    };
+    (items, reorder)
+}
+
+#[test]
+fn preferences_save_visibility_and_order_and_preview_both_states_without_toggling_ime() {
+    let files = mock();
+    let (mut host, writes) = files.start_with_drafts();
+    let _ = sync(&host);
+    let session = host.router().open_preferences("ime").unwrap().unwrap();
+    let page = prefs::page(&session);
+    forms::press(&session, &page, "全部显示");
+    let page = prefs::page(&session);
+    assert!(writes.try_recv().is_ok());
+    let (items, reorder) = indicators(&page);
+    assert!(items.iter().all(|i| i.enabled == Some(true)));
+    let order = items
+        .iter()
+        .rev()
+        .map(|i| SettingValue::String(i.id.clone()))
+        .collect();
+    assert!(session.action(reorder.clone(), Some(SettingValue::Array(order))));
+    let page = prefs::page(&session);
+    let saved = writes.try_recv().unwrap();
+    let preview = sample(&page);
+    let mut side = Vec::new();
+    settled(preview, Mode::Vertical, None, Monospace)
+        .unwrap()
+        .draw_commands(|cmd| side.push(cmd.paint.clone()));
+    assert!(
+        matches!(side.as_slice(), [Paint::Canvas(_), Paint::Canvas(_), Paint::Text(a), Paint::Text(zh)]
+        if a.text.content.as_ref() == "a" && zh.text.content.as_ref() == "中")
+    );
+    let minimal = layout::minimal(&preview.views, None, &Monospace);
+    assert_eq!(minimal.primitives.len(), 1);
+    assert_eq!(minimal.primitives[0].paint, side[0]);
+    forms::press(&session, &page, "切换示例");
+    let page = prefs::page(&session);
+    let other = layout::compact(
+        &sample(&page).views,
+        1920.,
+        CompactKind::Single,
+        None,
+        &Monospace,
+    );
+    assert_eq!(texts_in(&other, Slot::CompactLeading), ["A", "英"]);
+    assert_ne!(other.primitives[0].paint, side[0]);
+    assert_ne!(other.primitives[1].paint, side[1]);
+    assert!(writes.try_recv().is_err() && sync(&host).is_empty());
+
+    let (items, _) = indicators(&page);
+    assert_eq!(items[3].id, "mode");
+    assert!(session.action(
+        items[3].on_toggle.clone().unwrap(),
+        Some(SettingValue::Bool(false))
+    ));
+    let page = prefs::page(&session);
+    let hidden = writes.try_recv().unwrap();
+    forms::press(&session, &page, "恢复默认");
+    let _ = prefs::page(&session);
+    let reset = writes.try_recv().unwrap();
+    drop(session);
+
+    // 回放实际写出的配置，校验偏好页与桌面胶囊使用同一顺序，预览没有改变系统状态。
+    let all = compact(&apply(&mut host, &saved.settings));
+    assert_eq!(texts_in(&all, Slot::CompactLeading), ["a", "中"]);
+    assert_eq!(all.primitives[0].paint, side[0]);
+    assert_eq!(all.primitives[1].paint, side[1]);
+    let changed = apply(&mut host, &hidden.settings);
+    assert_eq!(texts_in(&compact(&changed), Slot::CompactLeading), ["a"]);
+    click(&host, &expanded(&changed), "切换中文与英文标点");
+    let next = compact(status_of(&sync(&host)));
+    assert_eq!(next.primitives[0].paint, other.primitives[0].paint);
+    assert_eq!(next.primitives[1].paint, side[1]);
+    let reset = compact(&apply(&mut host, &reset.settings));
+    assert_eq!(texts_in(&reset, Slot::CompactLeading), ["中", "a"]);
+    assert_eq!(reset.primitives.len(), 2);
+    assert_eq!(host.unload("ime"), UnloadResult::Exited);
+}
+
+#[test]
+fn custom_layouts_update_in_place_and_skip_unsupported_indicators() {
+    let files = mock();
+    let mut host = files.start();
+    let _ = sync(&host);
+    let mut cfg = host.plugins()[0].settings.clone();
+    for row in cfg["indicators"].as_array_mut().unwrap() {
+        row["enabled"] = true.into();
+    }
+    cfg.insert("mode_label".into(), "custom".into());
+    cfg.insert("zh_tag".into(), "拼音".into());
+    cfg.insert("lower_tag".into(), "小写".into());
+    cfg.insert("shape_icon".into(), false.into());
+    cfg.insert("punct_icon".into(), false.into());
+    cfg.insert("zh_punct_tag".into(), "句读".into());
+    cfg.insert("punct_color".into(), "#87F7AD".into());
+    cfg.insert("spacing".into(), 8.into());
+    let all = apply(&mut host, &cfg);
+    let row = compact(&all);
+    assert_eq!(
+        texts_in(&row, Slot::CompactLeading),
+        ["拼音", "小写", "半角", "句读"]
+    );
+    assert!(
+        row.primitives
+            .iter()
+            .any(|p| matches!(&p.paint, Paint::Text(t)
+        if t.text.content.as_ref() == "句读" && t.text.color == Some(Color::rgb(0x87F7AD))))
+    );
+    let full = expanded(&all);
+    assert!(
+        !layout::compact(
+            &all.views,
+            1920.,
+            CompactKind::Single,
+            Some(&full),
+            &Monospace
+        )
+        .has_elements()
+    );
+
+    assert_eq!(row.primitives.len(), 4);
+    assert_eq!(
+        texts_in(
+            &layout::minimal(&all.views, None, &Monospace),
+            Slot::Minimal
+        ),
+        ["中"]
+    );
+    cfg.insert("badge_style".into(), "keycap".into());
+    let keycap = compact(&apply(&mut host, &cfg));
+    assert_eq!(keycap.primitives.len(), 5);
+    assert!(matches!(keycap.primitives[0].paint, Paint::Canvas(_)));
+    cfg.insert("compact_layout".into(), "stacked".into());
+    let grid = compact(&apply(&mut host, &cfg));
+    assert!(grid.size.width < row.size.width);
+    assert_eq!(grid.primitives.len(), 4);
+    assert!(grid.primitives[0].rect.bottom() <= grid.primitives[2].rect.y);
+    cfg.insert("compact_layout".into(), "split".into());
+    cfg.insert("badge_style".into(), "line".into());
+    let split = compact(&apply(&mut host, &cfg));
+    assert_eq!(texts_in(&split, Slot::CompactLeading), ["拼音", "小写"]);
+    assert_eq!(texts_in(&split, Slot::CompactTrailing), ["半角", "句读"]);
+
+    cfg["indicators"][0]["enabled"] = false.into();
+    cfg.insert("only_caps_on".into(), true.into());
+    let conversion = apply(&mut host, &cfg);
+    click(&host, &expanded(&conversion), "切换全角与半角字符");
+    assert!(has_text(&compact(status_of(&sync(&host))), "全"));
+    let us = trigger(&host, "us_layout");
+    let icon = compact(status_of(&us));
+    assert!(matches!(
+        icon.primitives.as_slice(),
+        [Primitive {
+            paint: Paint::Symbol(_),
+            ..
+        }]
+    ));
+    let caps = trigger(&host, "caps_on");
+    assert_eq!(
+        texts_in(&compact(status_of(&caps)), Slot::CompactLeading),
+        ["A"]
+    );
+    assert_eq!(host.unload("ime"), UnloadResult::Exited);
 }
