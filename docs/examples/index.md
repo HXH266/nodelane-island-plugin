@@ -46,7 +46,7 @@ Copy-Item .\plugins\notes\assets\icon.png "$dir\notes.store"
 
 ## 系统通知
 
-宿主 0.4.7 起可[导入](../guide/publish.md#本地导入) `packages/notifications-0.1.4.island`。插件接收未被专属插件或指定来源订阅处理的 Windows 通知，首次加载不补发历史消息。开发时按以下命令装配[应用辅助模块](../modules/apps.md)、剪贴板模块和图标：
+宿主 0.4.7 起可[导入](../guide/publish.md#本地导入) `packages/notifications-0.1.5.island`。插件接收未被专属插件或指定来源订阅处理的 Windows 通知，首次加载不补发历史消息。开发时按以下命令装配[应用辅助模块](../modules/apps.md)、剪贴板模块和图标：
 
 ```powershell
 cargo build --release --locked -p island-apps -p island-clipboard

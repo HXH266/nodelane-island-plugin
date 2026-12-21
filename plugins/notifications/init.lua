@@ -3,7 +3,7 @@
 @id          notifications
 @name        系统通知
 @description 在岛上收取 Windows 通知，按应用和内容筛选提醒，一键复制验证码或清空收件箱
-@version     0.1.4
+@version     0.1.5
 @author      NodeLane
 @api         1
 @min_host    0.4.7
