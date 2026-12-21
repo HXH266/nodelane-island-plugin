@@ -68,6 +68,7 @@ pub fn button<'a>(view: &'a Layout, label: &str) -> &'a Primitive {
 pub fn click(host: &PluginHost, view: &Layout, label: &str) {
     let button = button(view, label);
     assert!(host.route(StageEvent::Click {
+        serial: 1,
         owner: Owner::Activity(activity_id()),
         node: button.id.clone(),
         path: button.path.clone(),

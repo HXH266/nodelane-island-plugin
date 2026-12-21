@@ -17,7 +17,7 @@ use island_core::{
     geometry::Contour,
     layout::{self, CompactKind, Layout, Monospace, Paint, Slot},
     prefs::{Action, PrefsNode, SettingType, SettingValue},
-    view::{CanvasOp, CanvasScroll, Rect, Size, ViewKind},
+    view::{CanvasBrush, CanvasOp, CanvasScroll, Color, Rect, Size, ViewKind},
 };
 use island_script::{PluginHost, PluginRouter, PrefsSession, UnloadResult, discover};
 use prefs::page as prefs_page;
@@ -241,6 +241,39 @@ fn marker(view: &Layout) -> Option<f32> {
     })
 }
 
+fn brush_max_luminance(brush: &CanvasBrush) -> f32 {
+    let luminance = |color: Color| {
+        let channel = |value: u8| {
+            let value = f32::from(value) / 255.;
+            if value <= 0.03928 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+    };
+    match brush {
+        CanvasBrush::Solid(color) => luminance(*color),
+        CanvasBrush::Gradient(gradient) => gradient
+            .stops
+            .iter()
+            .map(|(_, color)| luminance(*color))
+            .fold(0., f32::max),
+    }
+}
+
+fn op_max_luminance(op: &CanvasOp) -> f32 {
+    match op {
+        CanvasOp::Line { color, .. }
+        | CanvasOp::Rect { color, .. }
+        | CanvasOp::Path { color, .. }
+        | CanvasOp::Arc { color, .. }
+        | CanvasOp::Bezier { color, .. } => brush_max_luminance(color),
+        CanvasOp::Clip { ops, .. } => ops.iter().map(op_max_luminance).fold(0., f32::max),
+    }
+}
+
 fn movement(view: &Layout) -> Option<CanvasScroll> {
     view.primitives
         .iter()
@@ -392,7 +425,7 @@ fn provider_changes_cancel_the_batch_and_clear_cached_cities_without_a_key() {
     let session = host.router().open_preferences("weather").unwrap().unwrap();
     let controls = || {
         let page = prefs_page(&session);
-        let PrefsNode::Section { children, .. } = page.tabs[0].children[1].content() else {
+        let PrefsNode::Section { children, .. } = page.tabs[0].children[2].content() else {
             panic!("缺少数据来源区")
         };
         children
@@ -572,6 +605,48 @@ fn failed_primary_source_switches_to_xiaomi_then_open_meteo() {
 }
 
 #[test]
+fn capsule_background_is_opt_in_and_keeps_white_text_contrast() {
+    let f = files(
+        &format!("{CITIES}{METEO}capsule_background = true\n"),
+        false,
+    );
+    let mut host = f.start();
+    step(&host, "stoeaves off");
+    present(&host, Some(Presentation::Compact));
+    let _loading = view_after(&host, "url latitude=30.29365&longitude=120.16142");
+    let data = step(&host, REPORT).unwrap();
+    let small = compact(&data, None);
+    let background: Vec<_> = small
+        .primitives
+        .iter()
+        .filter(|p| p.path.slot == Slot::CapsuleBackground)
+        .collect();
+    assert_eq!(background.len(), 4);
+    for layer in &background {
+        let Paint::Canvas(canvas) = &layer.paint else {
+            panic!("capsule background layer must be a canvas")
+        };
+        assert_eq!(
+            layer.rect,
+            Rect::new(0., 0., small.size.width, small.size.height)
+        );
+        // 每层实际画笔颜色（含渐变端点）都必须足够暗，白字对比度不低于 4.5:1。
+        let brightest = canvas.ops.iter().map(op_max_luminance).fold(0., f32::max);
+        assert!(
+            brightest <= 0.16,
+            "capsule background ink is too bright: {brightest}"
+        );
+        assert!(1.05 / (brightest + 0.05) >= 4.5);
+    }
+    assert!(data.views.background.is_some());
+    let full = expanded(&data);
+    assert_eq!(movement(&small), movement(&full));
+    present(&host, None);
+    step(&host, "idle");
+    assert_eq!(host.unload("weather"), UnloadResult::Exited);
+}
+
+#[test]
 fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failure() {
     let f = files(&format!("{CITIES}{METEO}"), false);
     let mut host = f.start();
@@ -590,9 +665,21 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
         assert!(step(&host, "count 1").is_none());
     }
     let small = compact(&data, None);
-    let sky = &small.primitives[0];
+    // 默认不更换收起胶囊背景：不提供主体背景，收起胶囊保持宿主默认黑色。
+    let background: Vec<_> = small
+        .primitives
+        .iter()
+        .filter(|p| p.path.slot == Slot::CapsuleBackground)
+        .collect();
+    assert!(background.is_empty());
+    assert!(data.views.background.is_none());
+    let sky = small
+        .primitives
+        .iter()
+        .find(|p| p.path.slot == Slot::CompactLeading && matches!(p.paint, Paint::Canvas(_)))
+        .unwrap();
     let temp = text_rect(&small, "18°").unwrap();
-    assert!(matches!(sky.paint, Paint::Canvas(_)) && data.views.minimal.is_some());
+    assert!(data.views.minimal.is_some());
     // 拖出单独固定时，图标和温度之间只留行内间距，两端各留宿主的 12 DIP 边距。
     assert_eq!(temp.x - sky.rect.right(), 6.);
     assert_eq!(small.size.width, sky.rect.width + 6. + temp.width + 24.);
@@ -620,8 +707,9 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
         assert!(refresh.y >= body.rect.bottom() && switch.y >= body.rect.bottom());
         assert!(refresh.right() <= switch.x);
     }
-    assert_eq!(movement(&small), None);
+    // 展开体仍铺满全幅天空，雨幕在展开体上滚动；收起胶囊默认没有主体背景。
     let rain = movement(&full).unwrap();
+    assert_eq!(movement(&small), None);
     assert!(rain.vertical);
     let y = |value| text_rect(&full, value).unwrap().center().1;
     for (name, value) in [
