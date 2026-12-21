@@ -44,6 +44,27 @@ Copy-Item .\plugins\notes\assets\icon.png "$dir\notes.store"
 
 记录与提醒保存在本机 `%LOCALAPPDATA%\Island\state\notes.sqlite3`，使用 Windows 自带的 SQLite，首次运行自动升级 0.1.0 的数据库。已完成待办默认保留 30 天，可在设置中调整。渠道预览使用示例内容。
 
+## 系统通知
+
+宿主 0.4.7 起可[导入](../guide/publish.md#本地导入) `packages/notifications-0.1.4.island`。插件接收未被专属插件或指定来源订阅处理的 Windows 通知，首次加载不补发历史消息。开发时按以下命令装配[应用辅助模块](../modules/apps.md)、剪贴板模块和图标：
+
+```powershell
+cargo build --release --locked -p island-apps -p island-clipboard
+if ($LASTEXITCODE) { throw '编译失败' }
+$dir = '.\target\dev\notifications'
+New-Item -ItemType Directory -Force "$dir\island", "$dir\notifications.store" | Out-Null
+Copy-Item .\plugins\notifications\*.lua $dir
+Copy-Item .\plugins\notifications\assets\icon.png "$dir\notifications.store"
+Copy-Item .\target\release\island_apps.dll "$dir\island\apps.dll"
+Copy-Item .\target\release\island_clipboard.dll "$dir\island\clipboard.dll"
+& $island --dev-plugins .\target\dev
+```
+
+- **收件箱**：展开铃铛，每页两条，超过 16 条时点「更早」或「最新」切换，最多保留 32 条。点通知查看全文、复制或打开应用；「仅应用」模式下直接打开应用。点验证码按钮即可复制。
+- **一键清理**：点列表右上角「清空」，或点齿轮进入「通知设置」后选「清空收件箱」。一次清理所有页的待处理通知，铃铛自动隐藏。只影响岛上收件箱，不删除 Windows 通知或标记原应用已读。
+- **提醒方式**：在「通知设置」调整预览、验证码识别、前台静默和连续通知合并。关闭「保留待处理通知」会清空收件箱，前台静默和「仅收件箱」的通知将不在岛上显示。三个设置页都会提示，重新开启后原有规则继续生效。
+- **规则优先级**：通知到达或更新时，只执行首条匹配的「内容规则」，支持关键词、正则表达式和跨午夜时段。未匹配时才使用「应用规则」。例如，应用设为「忽略」后，仍可用内容规则让紧急告警弹出横幅，超时后也能进入已开启的收件箱。
+
 ## 偏好页
 
 把命令中的 `pomodoro.lua` 换成下列文件名。进入「NodeLane Island 插件与偏好 → 插件 → 已安装」选择示例。这四项只提供偏好页，使用本地模拟数据。

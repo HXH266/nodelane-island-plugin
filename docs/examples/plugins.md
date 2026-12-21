@@ -16,6 +16,7 @@
 | `network` | `island/network.dll` | 宿主 0.4.2 起。上传和下载速度可左右或上下排列，支持固定 `KB/s` 或 `MB/s` 单位，展开查看外网信息和流量趋势 |
 | [`nodeseek`](nodeseek.md) | `island/json.dll`、`island/nodeseek.dll` | 在专属窗口登录后通过 libcurl 每日签到，查看鸡腿、等级、提及、回复、私信和系统通知，按板块和标题关键词监控新帖 |
 | [`notes`](index.md#随手记) | 无 | 宿主 0.4.7 起。原地编辑便签和待办，置顶一条到胶囊，设置单次或每周提醒。使用 Windows 自带的 SQLite 本地保存 |
+| [`notifications`](index.md#系统通知) | `island/apps.dll`、`island/clipboard.dll` | 宿主 0.4.7 起。按应用、关键词、正则和时段筛选 Windows 通知，合并连续提醒，一键复制验证码或清空收件箱 |
 | `resources` | `island/resources.dll` | 宿主 0.4.2 起。CPU、GPU、内存和磁盘可独立开关，选中的圆环越少，Compact 越窄 |
 | `privacy` | 无 | 用 FFI 聚合传感器来源。隐藏应用名的设置也适用于预览 |
 | [`qq`](qq.md) | `qq_probe.lua`、`qq.store/mail.png` | 好友、群、频道、新邮件和运营活动五类提醒可单独开关，默认全开。提醒时长默认 3 秒，可调为 1–30 秒；点带红点的企鹅查看积压消息，在设置中诊断和修复 Windows 通知通道 |
