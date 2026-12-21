@@ -25,6 +25,8 @@ Third-party open-source notices for Display & Devices (devices / island.devices)
    - viper-tray (Razer Viper V3 Pro Windows HID battery timing): https://github.com/damianyoko/viper-tray — Copyright (c) 2026 Damian Yoko
 
 4. Device and protocol references (interoperability facts only):
+   - ATK N9 V2 Ultimate USB and receiver identities and Bolutek battery reports: https://v3-hub.atkgear.com/ (ATK HUB 3.2.37)
+   - ATK N9 V2 Ultimate receiver HID collections: https://github.com/wushuai0802/myfinder-device-battery/issues/233
    - BatteryHub (SAPJoy device info, Nova and BaseInfo): https://github.com/krisgfx9/Wireless-Device-Battery-Monitor
    - Deadband (USB identities, Super Nova model and G7 Pro 8K charging flags): https://github.com/broroeror/gamesir-linux-tools
    - Super Nova Windows HID descriptor: https://github.com/wushuai0802/myfinder-device-battery/issues/1909

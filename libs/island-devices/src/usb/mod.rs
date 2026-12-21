@@ -554,15 +554,14 @@ pub(crate) struct UsbSnapshot {
     standalone: Vec<Device>,
 }
 
-fn vgn_cable_target(inst: &str, device: &Device) -> Option<(u16, u16, &'static str)> {
-    if device.kind != Kind::Keyboard {
-        return None;
-    }
+fn cable_target(inst: &str, device: &Device) -> Option<(u16, u16, &'static str)> {
     let (_, vid, pid) = parse_root_usb_instance(inst)?;
-    let (dongle, name) = match (vid, pid) {
+    let (dongle, name) = match (device.kind, vid, pid) {
+        (Kind::Headphones, ..) => catalog::atk_n9_v2_receiver(vid, pid)?,
         // 5055 也可能是狼蛛接收器，必须核对厂商报告对应的型号。
-        (0x320F, 0x5055) => (0x5088, catalog::VGN_V98_PRO_V2),
-        _ => catalog::vgn_beiying_receiver(vid, pid)?,
+        (Kind::Keyboard, 0x320F, 0x5055) => (0x5088, catalog::VGN_V98_PRO_V2),
+        (Kind::Keyboard, ..) => catalog::vgn_beiying_receiver(vid, pid)?,
+        _ => return None,
     };
     (pid != dongle && device.name == name).then_some((vid, dongle, name))
 }
@@ -603,7 +602,7 @@ impl UsbSnapshot {
                 continue;
             }
             if let [device] = devices.as_slice()
-                && let Some(target) = vgn_cable_target(inst, device)
+                && let Some(target) = cable_target(inst, device)
             {
                 cables.entry(target).or_default().push(device);
             } else if catalog::lookup_static_name_by_instance(inst).is_none() {
@@ -697,6 +696,28 @@ mod tests {
             group_key(r"\\?\hid#vid_373b&pid_12da&mi_01&col05#7&238db7cf&0&0004#{guid}"),
             group_key(r"\\?\hid#vid_373b&pid_12da&mi_01&col06#7&238db7cf&0&0005#{guid}")
         );
+    }
+
+    #[test]
+    fn n9_v2_ultimate_cable_supplies_charge_even_when_the_dongle_is_asleep() {
+        let cable = r"USB\VID_373B&PID_1261\CABLE";
+        let dongle = r"usb:USB\VID_373B&PID_1262\DONGLE";
+        let (name, kind) = identify_receiver(0x373B, 0x1262, || None, || false, || None).unwrap();
+        let receiver = Device::new(dongle.into(), name, kind, true, false);
+        let mut wired = receiver.clone();
+        wired.id = format!("usb:{cable}");
+        wired.battery = Some(73);
+        wired.charging = Some(true);
+        let mut snapshot = UsbSnapshot::default();
+        snapshot
+            .by_instance
+            .insert(cable.into(), vec![wired.clone()]);
+        assert_eq!(*snapshot.apply(Arc::default()), [wired]);
+
+        let rows = snapshot.apply(Arc::new(vec![receiver]));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, dongle);
+        assert_eq!((rows[0].battery, rows[0].charging), (Some(73), Some(true)));
     }
 
     #[test]

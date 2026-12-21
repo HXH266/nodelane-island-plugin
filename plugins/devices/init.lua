@@ -3,11 +3,12 @@
 @id          devices
 @name        显示与设备
 @description 显示蓝牙与 2.4G 无线鼠标、键盘、耳机、手柄等设备电量，并提示无线外设连接、断开
-@version     0.4.4
+@version     0.4.5
 @author      NodeLane
 @api         1
 @min_host    0.4.2
 @icon        devices.store/icon.png
+@tags        设备 蓝牙 电量
 ==/IslandPlugin==
 
 ==Settings==
