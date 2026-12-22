@@ -2,12 +2,13 @@
 ==IslandPlugin==
 @id          bilibili
 @name        哔哩哔哩
-@description 扫码登录 B 站，查看未读消息和详情，支持每日签到
-@version     0.1.10
+@description 扫码登录 B 站，查看等级、经验和未读消息详情，支持每日签到
+@version     0.1.14
 @author      NodeLane
 @api         1
 @min_host    0.4.4
 @icon        bilibili.store/icon.png
+@tags        消息 哔哩哔哩 B站 签到
 ==/IslandPlugin==
 
 ==Settings==
@@ -15,7 +16,8 @@ account = { type = "custom", label = "本机账号", default = {} }
 at = { type = "toggle", label = "@我的", default = true }
 whisper = { type = "toggle", label = "私信", default = true }
 reply = { type = "toggle", label = "回复我的", default = true }
-like = { type = "toggle", label = "收到的赞", default = true }
+like = { type = "toggle", label = "收到的赞", default = true, description = "关闭后停止同步点赞，也不再显示点赞未读数。" }
+quiet_likes = { type = "toggle", label = "点赞静默", default = false, description = "保留点赞未读数，不弹提醒、不亮红点，也不触发按需显示。需开启「收到的赞」。" }
 sys_msg = { type = "toggle", label = "系统通知", default = true }
 auto_sign = { type = "toggle", label = "每日自动签到", default = false, description = "按北京时间完成主站每日登录，向 B 站确认任务结果。" }
 ==/Settings==
@@ -91,10 +93,10 @@ local function username(name, vip, key, mini)
     return ui.hstack { spacing = 6, title, tag }
 end
 
-local function badge(n)
+local function badge(n, quiet)
     local w = n < 10 and 19 or n < 100 and 25 or 33
     return ui.zstack { frame = { w = w, h = 19 },
-        ui.progress(1, { color = red, frame = { w = w, h = 19 } }),
+        ui.progress(1, { color = quiet and "#48484A" or red, frame = { w = w, h = 19 } }),
         ui.text(n > 99 and "99+" or tostring(n), { style = "caption", color = "#FFFFFF", transition = "numeric" }),
     }
 end
@@ -342,6 +344,12 @@ local function message_pages(state, home)
     return #pages > 1 and ui.pager(pages) or pages[1]
 end
 
+-- 头像和账号信息分属两个槽位，分别铺满点击区，右侧的刷新和签到独立响应。
+local function home_link(key, content)
+    return ui.button(content, function() open("home") end, { key = key, frame = { w = "fill", h = 56 },
+        accent = "#FFFFFF00", accessible_name = "打开哔哩哔哩官网" })
+end
+
 local function overview(state, total)
     local item = state.focus
     local key = item and item[1]
@@ -375,7 +383,7 @@ local function overview(state, total)
                 ui.button(glyph(item, 20), function() show(item) end, { key = key, accent = color,
                     frame = { w = 48, h = 44 },
                     accessible_name = title .. (n > 0 and ("，" .. n .. " 条未读") or "") }),
-                n > 0 and ui.vstack { badge(n), ui.spacer() } or nil,
+                n > 0 and ui.vstack { badge(n, key == "like" and cfg.quiet_likes), ui.spacer() } or nil,
             },
             ui.text(title, { style = "subtitle", color = n > 0 and "#FFFFFF" or muted }),
         }
@@ -383,11 +391,18 @@ local function overview(state, total)
     local mark = state.signed and ui.text("已签到", { style = "subtitle", color = "#53DDB2" })
         or ui.button(ui.text("签到", { color = pink }), sign, { key = "sign", frame = { w = 44, h = 36 },
             accessible_name = "今日签到", loading = state.signing, accent = pink })
-    return { size = "l", leading = ui.zstack { key = "avatar", state.large or large },
-        center = ui.vstack { align = "start", spacing = 3,
+    local exp = state.exp and ("经验 " .. state.exp .. (state.next_exp and " / " .. state.next_exp or ""))
+    local progress = (state.level or exp) and ui.hstack { spacing = 8,
+        state.level and ui.text("Lv." .. state.level, { style = "label", color = "#FFBE55", shrink = false }),
+        exp and ui.text(exp, { style = "label", color = muted }),
+    }
+    return { size = "l",
+        leading = home_link("avatar", state.large or large),
+        center = home_link("account", ui.vstack { align = "start", spacing = progress and 1 or 3, frame = { w = "fill" },
             username(state.name or "哔哩哔哩", state.vip, "name"),
+            progress,
             ui.text(summary, { key = "summary", style = "subtitle", color = muted }),
-        },
+        }),
         trailing = ui.hstack { spacing = 8, reload, mark },
         bottom = message_pages(state, ui.hstack(row)),
     }
@@ -396,15 +411,17 @@ end
 local function inbox(state)
     local total = 0
     for _, n in pairs(state.counts) do total = total + n end
+    -- 点赞仍计入展开页的未读总数，头像红点和按需活动共用同一判断。
+    local active = total > (cfg.quiet_likes and state.counts.like or 0)
     -- 展开时头像与红点一起迁入卡片，点红点仍可直达最近消息。
     local icon = ui.zstack { key = "avatar", align = "end", frame = { w = "fit", h = 22 },
         state.small or small,
-        total > 0 and ui.vstack {
+        active and ui.vstack {
             ui.progress(1, { key = "counter", color = red, frame = { w = 8, h = 8 } }), ui.spacer(),
         } or nil,
     }
     return {
-        active = total > 0,
+        active = active,
         -- 竖排已显示全部内容，避免回退到 Minimal 后悬停再弹出同一头像。
         compact = { leading = icon, vertical = icon }, minimal = icon,
         expanded = state.current and detail(state) or overview(state, total),
@@ -412,6 +429,14 @@ local function inbox(state)
 end
 
 local verbs = { at = "提到了你", whisper = "发来私信", reply = "回复了你", like = "赞了你", sys_msg = "系统通知" }
+
+-- 每批每类只保留一条提醒。静默只从提醒中移除点赞，保留本机记录和未读数。
+local function remove_quiet_likes(fresh)
+    if not cfg.quiet_likes then return end
+    for i, entry in ipairs(fresh) do
+        if entry.item[1] == "like" then return table.remove(fresh, i) end
+    end
+end
 
 local function notification(state, fresh)
     local count = 0
@@ -468,7 +493,8 @@ local function notification(state, fresh)
 end
 
 island.preview(function(r)
-    local sample = { name = "晚风放映室", counts = { at = 2, whisper = 3, like = 7 }, signed = true, boxes = {} }
+    local sample = { name = "晚风放映室", level = 5, exp = 16380, next_exp = 28800,
+        counts = { at = 2, whisper = 3, like = 7 }, signed = true, boxes = {} }
     local examples = {
         at = { "栗子同学", "@晚风放映室 快看，最后一帧有彩蛋！" },
         whisper = { "海盐汽水", "周六去看展吗？我抢到下午两点的票了。" },
@@ -646,6 +672,8 @@ local function profile(check)
             else s.signed = day end
         end
         publish()
+        -- 补访首页时的导航早于奖励结算，确认成功后再读取实际经验和等级。
+        if visited and s.signed == day then profile(false) end
     end
     local function failed(r, status, timeout)
         finish("签到 · " .. problem(r, status, timeout))
@@ -690,6 +718,7 @@ local function profile(check)
                 sync(false)
             end
             s.name, s.vip, s.face_path = nav.name, nav.vip, image_url(nav.face)
+            s.level, s.exp, s.next_exp = nav.level, nav.exp, nav.next_exp
             if s.face ~= s.face_path then
                 cancel("avatar")
                 s.face, s.large, s.small = nil, nil, nil
@@ -1004,6 +1033,7 @@ function sync(manual)
             if changed or s.unsaved then save_history() end
             publish()
         end
+        remove_quiet_likes(fresh)
         if #fresh > 0 then
             dismiss()
             local spec = notification(s, fresh)
@@ -1049,7 +1079,7 @@ function refresh()
     restart_timer()
     s.error, s.open_failed = nil, false
     sync(true)
-    if not s.uid or s.muted then profile(false) end
+    profile(false)
 end
 
 local function start(value)
@@ -1083,6 +1113,17 @@ island.on("settings", function(settings)
     cfg = settings
     if slot ~= account_slot(cfg) then return restore() end
     if not token then return end
+    local resync = cfg.auto_sign ~= previous.auto_sign
+    for _, item in ipairs(categories) do
+        if cfg[item[1]] ~= previous[item[1]] then resync = true; break end
+    end
+    if not resync then
+        -- 切换静默时撤回正在显示的点赞，混合提醒原位保留其他消息。
+        if s.fresh and remove_quiet_likes(s.fresh) then
+            if #s.fresh == 0 then dismiss() else alert:update(notification(s, s.fresh)) end
+        end
+        return publish()
+    end
     -- 启动未读请求没有第二轮，切开关时让它收完，不重复请求也不抢跑详情。
     if s.base then
         for id in pairs(jobs) do if id:match("^sync:") then cancel(id) end end
@@ -1198,7 +1239,7 @@ local function mount(ctx)
     return {
         view = function()
             return prefs.page { tabs = {{ id = "messages", title = "消息与签到", children = {
-                account(), prefs.setting { key = "auto_sign" },
+                account(), prefs.setting { key = "auto_sign" }, prefs.setting { key = "quiet_likes" },
                 prefs.section { title = "计入未读并提醒", description = "通知会显示正文，每类最近 100 条加密保存在本机，退出登录后保留。同步可能改变站内已读状态。",
                     children = { prefs.settings_section { keys = { "at", "whisper", "reply", "like", "sys_msg" } } } },
             } }} }

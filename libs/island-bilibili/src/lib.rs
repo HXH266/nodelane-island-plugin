@@ -83,6 +83,7 @@ extern "C-unwind" fn decode(lua: Lua) -> c_int {
             text(c"session", &session.replace("%25", "%"));
         }
     }
+    let count = |v: &Value| v.as_u64().filter(|n| *n <= u32::MAX as u64);
     if data["isLogin"] == true {
         if let Some(uid) = messages::id(&data["mid"]) {
             text(c"uid", &uid);
@@ -91,6 +92,20 @@ extern "C-unwind" fn decode(lua: Lua) -> c_int {
             text(c"name", name);
         }
         messages::profile(lua, data);
+        let info = &data["level_info"];
+        if let Some(level) = info["current_level"].as_u64().filter(|n| *n <= 6) {
+            lua.push_integer(level as isize);
+            lua.set(c"level");
+        }
+        if let Some(exp) = count(&info["current_exp"]) {
+            lua.push_integer(exp as isize);
+            lua.set(c"exp");
+            // 满级时 next_exp 为 "--"，只交付高于当前经验的有效升级门槛。
+            if let Some(next) = count(&info["next_exp"]).filter(|n| *n > exp) {
+                lua.push_integer(next as isize);
+                lua.set(c"next_exp");
+            }
+        }
     }
     // 只有明确的 false 才需要补做每日登录；缺字段不能当作未完成。
     if let Some(signed) = data["login"].as_bool() {
@@ -110,15 +125,17 @@ extern "C-unwind" fn decode(lua: Lua) -> c_int {
     {
         text(c"login_date", day);
     }
-    let count = |key: &str| data[key].as_u64().filter(|n| *n <= u32::MAX as u64);
     for key in [c"at", c"reply", c"like", c"sys_msg"] {
-        if let Some(n) = count(key.to_str().expect("ASCII key")) {
+        if let Some(n) = count(&data[key.to_str().expect("ASCII key")]) {
             lua.push_integer(n as isize);
             lua.set(key);
         }
     }
     // 启动时只读一次全站总数，缺失的分组不能当作已读。
-    if let (Some(a), Some(b)) = (count("follow_unread"), count("unfollow_unread")) {
+    if let (Some(a), Some(b)) = (
+        count(&data["follow_unread"]),
+        count(&data["unfollow_unread"]),
+    ) {
         lua.push_integer((a + b) as isize);
         lua.set(c"whisper");
     }
@@ -126,7 +143,9 @@ extern "C-unwind" fn decode(lua: Lua) -> c_int {
 }
 
 extern "C-unwind" fn open(lua: Lua) -> c_int {
+    let has_target = lua.kind(2) > 0;
     let fallback = match lua.text(1).as_deref() {
+        Ok("home") if !has_target => w!("https://www.bilibili.com/"),
         Ok("at") => w!("https://message.bilibili.com/#/at"),
         Ok("whisper") => w!("https://message.bilibili.com/#/whisper"),
         Ok("reply") => w!("https://message.bilibili.com/#/reply"),
@@ -135,7 +154,7 @@ extern "C-unwind" fn open(lua: Lua) -> c_int {
         _ => return lua.failure("unknown message category"),
     };
     let target;
-    let url = if lua.kind(2) > 0 {
+    let url = if has_target {
         let Some(link) = lua.text(2).ok().and_then(|s| links::web(&s)) else {
             return lua.failure("invalid message destination");
         };

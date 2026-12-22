@@ -39,6 +39,9 @@
 ---@field session? string # 登录成功时的 SESSDATA；不得展示、记入日志或写进配置。
 ---@field uid? string
 ---@field name? string
+---@field level? integer # 登录账号等级（0–6）。
+---@field exp? integer # 当前累计经验。
+---@field next_exp? integer # 下一等级所需累计经验，满级或门槛无效时省略。
 ---@field at? integer
 ---@field whisper? integer # 已关注与未关注的未读私信之和。
 ---@field reply? integer
@@ -60,7 +63,8 @@ function bili.decode(body, source) end
 ---@return string jpeg # 随包提供的哔哩哔哩默认空头像。
 function bili.noface() end
 
----用默认浏览器打开消息目标，省略目标时打开分类。
+---用默认浏览器打开消息目标，省略目标时打开分类。"home" 只打开哔哩哔哩首页。
+---@overload fun(category: "home"): 1?, string?
 ---@param category IslandBilibiliCategory
 ---@param target? string # decode 返回的站内目标，打开前重新校验。
 ---@return 1? ok, string? err
