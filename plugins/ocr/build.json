@@ -1,0 +1,9 @@
+{
+  "release": true,
+  "modules": ["clipboard"],
+  "artifacts": [
+    "helpers/ocr_helper.exe",
+    "helpers/onnxruntime.dll",
+    "helpers/NOTICE.txt"
+  ]
+}
