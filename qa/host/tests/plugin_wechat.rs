@@ -50,6 +50,25 @@ function M.watch(fn)
         updated = {},
         removed = {},
       }
+    elseif cmd == "group_joins" then
+      listener {
+        added = {
+          { id = "trip@chatroom", kind = "group", body = '"小林"邀请"小王"加入了群聊' },
+          { id = "team@chatroom", kind = "group", body = '你邀请“小王”加入了群聊' },
+          { id = "骑行社", title = "骑行社", kind = "message", body = '"小林"通过扫描你分享的二维码加入群聊' },
+        },
+        updated = {
+          { id = "ride@chatroom", kind = "group", muted = true, mention = true,
+            body = '“小林” 通过扫描 “小王” 分享的二维码加入了群聊。' },
+        },
+      }
+    elseif cmd == "join_discussion" then
+      listener {
+        updated = {
+          { id = "trip@chatroom", kind = "group", title = "旅行群", sender = "阿远", body = '"小林"邀请"小王"加入了群聊' },
+          { id = "骑行社", title = "骑行社", kind = "message", body = '怎么通过扫描二维码加入群聊？' },
+        },
+      }
     elseif cmd == "service_and_official" then
       _G.__mock_time = "10:42"
       listener {
@@ -324,6 +343,8 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
         "[2条] 明早八点集合",
         15,
     );
+    // 系统消息即使带着旧的 @我 标记，也不能刷新或撤掉上一条真实提醒。
+    assert!(step(&host, "group_joins").is_empty());
 
     // 点横幅右上角 × 关闭按钮：直接撤回该条横幅，不唤醒微信，也不进入积压列表。
     press(
@@ -509,6 +530,13 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
     assert_eq!(labels(&expanded(&a_real.views)), ["小林", "刚才那条"]);
     assert!(!labels(&compact(&a_flash.views, None)).is_empty());
     finish(&host, &a_real, Timeout);
+    expect_activity(&host, "inbox");
+    apply_settings(&mut host, WeChatPrefs::default());
+    let discussion = step(&host, "join_discussion");
+    assert!(
+        matches!(&discussion[..], [HostCommand::Alert(a), HostCommand::Alert(b)]
+        if &*a.id.id == "trip@chatroom" && &*b.id.id == "骑行社")
+    );
     assert_eq!(host.unload("wechat"), UnloadResult::Exited);
 }
 

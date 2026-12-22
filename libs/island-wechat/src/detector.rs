@@ -112,6 +112,7 @@ struct RecentSignature {
 pub struct SessionDetector {
     sessions: HashMap<String, TrackedSession>,
     recent_new: HashMap<String, RecentSignature>,
+    pending_preview: Option<(String, Instant)>,
     initialized: bool,
 }
 
@@ -121,6 +122,13 @@ impl SessionDetector {
     }
 
     pub fn clear_active(&mut self, id: &str) {
+        if self
+            .pending_preview
+            .as_ref()
+            .is_some_and(|(key, _)| key == id)
+        {
+            self.pending_preview = None;
+        }
         if let Some(entry) = self.sessions.get_mut(id) {
             entry.active = false;
         }
@@ -137,6 +145,7 @@ impl SessionDetector {
         now: Instant,
         now_minutes: Option<u16>,
         is_wechat_foreground: bool,
+        flashed: bool,
     ) -> Batch {
         let mut batch = Batch::default();
 
@@ -171,15 +180,19 @@ impl SessionDetector {
             return batch;
         }
 
+        // 手机自发同步和后台打开的私聊来信可能都只有正文。只暂存会话键，等同进程闪烁确认。
+        let pending = self
+            .pending_preview
+            .take()
+            .filter(|(_, at)| now.saturating_duration_since(*at) <= crate::watch::FLASH_DELAY);
+        let mut preview = None;
         for session in current {
             if session.unread_count() == 0 {
                 self.recent_new.remove(&session.key);
             }
 
-            let mut was_active = false;
             let incoming = if let Some(prev) = self.sessions.get_mut(&session.key) {
                 prev.last_seen = now;
-                was_active = prev.active;
                 let prev_unread = prev.unread.unwrap_or(0);
                 let read_in_wechat = prev.active
                     && ((is_wechat_foreground
@@ -259,9 +272,31 @@ impl SessionDetector {
                 }
             };
 
-            if !incoming {
+            // 群内本人发送同步到电脑时可能只有正文。基线照常推进，不能拿进程级闪烁当作该群的发言人。
+            if session.kind == SessionKind::Group
+                && session.sender.is_none()
+                && session.unread_count() == 0
+                && !session.mention
+            {
                 continue;
             }
+
+            // 免打扰红点可能没有数字，仍走原来的用户设置。
+            let preview_only = session.kind == SessionKind::Message
+                && session.unread_count() == 0
+                && !session.mention
+                && !session.muted;
+            let changed_at = if incoming {
+                now
+            } else if preview_only
+                && session.is_selected
+                && let Some((key, at)) = &pending
+                && key == &session.key
+            {
+                *at
+            } else {
+                continue;
+            };
 
             // 微信处于前台且当前正打开该无未读角标会话时，用户正在实时阅读或输入，不弹提醒。
             if is_wechat_foreground && session.is_selected && session.unread_count() == 0 {
@@ -271,19 +306,40 @@ impl SessionDetector {
                 continue;
             }
 
-            if let Some(tracked) = self.sessions.get_mut(&session.key) {
-                tracked.active = true;
+            if preview_only {
+                if !is_wechat_foreground && (session.is_selected || flashed) {
+                    preview = Some((session, changed_at));
+                }
+                continue;
             }
-            let item = MessageItem::from_session(session, is_wechat_foreground);
-            if was_active {
-                batch.updated.push(item);
+            self.notify(&mut batch, session, is_wechat_foreground);
+        }
+
+        // 任务栏闪烁不带会话 ID；同批已有明确来信时不能再用它确认另一条手机同步。
+        if batch.added.is_empty()
+            && batch.updated.is_empty()
+            && let Some((session, at)) = preview
+        {
+            if flashed {
+                self.notify(&mut batch, session, false);
             } else {
-                batch.added.push(item);
+                self.pending_preview = Some((session.key.clone(), at));
             }
         }
 
         self.prune(now);
         batch
+    }
+
+    fn notify(&mut self, batch: &mut Batch, session: &ParsedSession, foreground: bool) {
+        let tracked = self.sessions.get_mut(&session.key).unwrap();
+        let item = MessageItem::from_session(session, foreground);
+        if tracked.active {
+            batch.updated.push(item);
+        } else {
+            batch.added.push(item);
+            tracked.active = true;
+        }
     }
 
     fn prune(&mut self, now: Instant) {
@@ -324,15 +380,21 @@ mod tests {
         let now_min = Some(10 * 60 + 42);
 
         let init = vec![row("小林\n[1条]\n早安\n10:40", 0, "session_item_xiaolin")];
-        assert!(detector.update(&init, t0, now_min, false).is_empty());
+        assert!(detector.update(&init, t0, now_min, false, false).is_empty());
         assert!(
             detector
-                .update(&[], t0 + Duration::from_millis(200), now_min, false)
+                .update(&[], t0 + Duration::from_millis(200), now_min, false, false)
                 .is_empty()
         );
         assert!(
             detector
-                .update(&init, t0 + Duration::from_millis(400), now_min, false)
+                .update(
+                    &init,
+                    t0 + Duration::from_millis(400),
+                    now_min,
+                    false,
+                    false
+                )
                 .is_empty()
         );
 
@@ -341,7 +403,7 @@ mod tests {
             0,
             "session_item_xiaolin",
         )];
-        let b1 = detector.update(&second, t0 + Duration::from_secs(1), now_min, false);
+        let b1 = detector.update(&second, t0 + Duration::from_secs(1), now_min, false, false);
         assert_eq!(b1.added.len(), 1);
         assert_eq!(b1.added[0].id, "xiaolin");
         assert_eq!(b1.added[0].unread, 2);
@@ -351,14 +413,14 @@ mod tests {
             0,
             "session_item_xiaolin",
         )];
-        let b2 = detector.update(&third, t0 + Duration::from_secs(2), now_min, false);
+        let b2 = detector.update(&third, t0 + Duration::from_secs(2), now_min, false, false);
         assert!(b2.added.is_empty() && b2.removed.is_empty());
         assert_eq!(b2.updated.len(), 1);
         assert_eq!(b2.updated[0].unread, 3);
 
         let mut read = row("小林\n八点集合\n10:42", 0, "session_item_xiaolin");
         read.is_selected = true;
-        let b3 = detector.update(&[read], t0 + Duration::from_secs(3), now_min, true);
+        let b3 = detector.update(&[read], t0 + Duration::from_secs(3), now_min, true, false);
         assert_eq!(b3.removed, ["xiaolin"]);
 
         for n in 1..=4 {
@@ -367,7 +429,13 @@ mod tests {
                 0,
                 "session_item_xiaolin",
             )];
-            let b = detector.update(&repeated, t0 + Duration::from_secs(3 + n), now_min, false);
+            let b = detector.update(
+                &repeated,
+                t0 + Duration::from_secs(3 + n),
+                now_min,
+                false,
+                false,
+            );
             if n == 1 {
                 assert_eq!(b.added.len(), 1);
             } else {
@@ -382,22 +450,97 @@ mod tests {
         let mut detector = SessionDetector::new();
         let t0 = Instant::now();
         let base = vec![row("阿远\n你好\n10:00", 0, "session_item_ayuan")];
-        detector.update(&base, t0, Some(600), true);
+        detector.update(&base, t0, Some(600), true, false);
 
         let mut active_chat = row("阿远\n对方正在说话\n10:01", 0, "session_item_ayuan");
         active_chat.is_selected = true;
         assert!(
             detector
-                .update(&[active_chat], t0 + Duration::from_secs(1), Some(601), true)
+                .update(
+                    &[active_chat],
+                    t0 + Duration::from_secs(1),
+                    Some(601),
+                    true,
+                    false
+                )
                 .is_empty()
         );
 
         let outgoing = row("阿远\n我: 好的收到\n10:02", 0, "session_item_ayuan");
         assert!(
             detector
-                .update(&[outgoing], t0 + Duration::from_secs(2), Some(602), false)
+                .update(
+                    &[outgoing],
+                    t0 + Duration::from_secs(2),
+                    Some(602),
+                    false,
+                    true
+                )
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn phone_sync_does_not_alert_but_a_flash_confirms_an_open_chat_once() {
+        let mut detector = SessionDetector::new();
+        let start = Instant::now();
+        let chat = |text: &str| {
+            let mut s = row(&format!("小林\n{text}\n13:38"), 2, "session_item_小林");
+            s.is_selected = true;
+            s
+        };
+        let mut poll = |rows: &[ParsedSession], ms, flashed| {
+            detector.update(
+                rows,
+                start + Duration::from_millis(ms),
+                Some(818),
+                false,
+                flashed,
+            )
+        };
+        assert!(poll(&[chat("原消息")], 0, false).is_empty());
+        assert!(poll(&[chat("手机发出")], 100, false).is_empty());
+        assert!(poll(&[chat("手机发出")], 800, false).is_empty());
+        assert!(poll(&[chat("手机发出")], 1500, true).is_empty());
+
+        // 两种顺序：先收到摘要再闪，或先闪再在补读中看到摘要。
+        assert!(poll(&[chat("来信一")], 2000, false).is_empty());
+        let first = poll(&[chat("来信一")], 2100, true);
+        assert_eq!(first.added[0].body, "来信一");
+        assert!(poll(&[chat("来信一")], 2200, true).is_empty());
+        let next = poll(&[chat("来信二")], 2300, true);
+        assert_eq!(next.updated[0].body, "来信二");
+        assert!(poll(&[chat("手机回复")], 2400, false).is_empty());
+        let other = row("小王\n[1条] 新消息\n13:38", 0, "session_item_小王");
+        let arrived = poll(&[chat("手机回复"), other], 2500, true);
+        assert_eq!(arrived.added[0].id, "小王");
+        assert!(arrived.updated.is_empty());
+    }
+
+    #[test]
+    fn group_sync_needs_a_sender_unread_or_mention() {
+        let mut detector = SessionDetector::new();
+        let start = Instant::now();
+        let mut poll = |preview: &str, selected, flashed| {
+            let mut chat = row(
+                &format!("骑行群\n{preview}\n14:45"),
+                2,
+                "session_item_骑行群",
+            );
+            chat.is_selected = selected;
+            detector.update(&[chat], start, Some(885), false, flashed)
+        };
+        assert!(poll("小林: 收到", true, false).is_empty());
+        assert!(poll("收到", true, false).is_empty());
+        assert!(poll("[图片]", false, true).is_empty());
+        // 本人发言也要推进基线，否则同一成员随后重复上一条内容时会被去重。
+        let member = poll("小林: 收到", true, false);
+        assert_eq!(member.added[0].sender.as_deref(), Some("小林"));
+        assert!(poll("我先出发了", true, false).is_empty());
+        let mention = poll("[有人@我] 快来\n消息免打扰", false, false);
+        assert!(mention.updated[0].mention && mention.updated[0].muted);
+        assert_eq!(poll("[1条] [图片]", false, false).updated[0].unread, 1);
+        assert_eq!(poll("到了", true, false).removed, ["骑行群"]);
     }
 
     #[test]

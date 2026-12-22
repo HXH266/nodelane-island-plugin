@@ -4,7 +4,7 @@ use crate::{
     avatar::{AvatarCache, AvatarRow},
     detector::{Batch, SessionDetector},
     gate::Gate,
-    parser::{ParsedSession, parse_session, session_key_from_element},
+    parser::{ParsedSession, is_non_chat, parse_session, session_key_from_element},
 };
 use std::{
     collections::HashMap,
@@ -38,11 +38,12 @@ use windows::{
                 AccessibleObjectFromWindow, CUIAutomation8, IAccessible, IUIAutomation2,
                 IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
                 IUIAutomationElementArray, IUIAutomationScrollItemPattern,
-                IUIAutomationSelectionItemPattern, TreeScope_Children, TreeScope_Descendants,
-                UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
-                UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ListControlTypeId,
-                UIA_ListItemControlTypeId, UIA_NamePropertyId, UIA_ScrollItemPatternId,
-                UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId,
+                IUIAutomationSelectionItemPattern, TreeScope, TreeScope_Children,
+                TreeScope_Descendants, TreeScope_Element, UIA_AutomationIdPropertyId,
+                UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
+                UIA_ControlTypePropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+                UIA_NamePropertyId, UIA_ScrollItemPatternId, UIA_SelectionItemIsSelectedPropertyId,
+                UIA_SelectionItemPatternId,
             },
             Shell::ShellExecuteW,
             WindowsAndMessaging::{
@@ -81,8 +82,8 @@ impl Drop for Apartment {
 pub struct UiaContext {
     pub uia: IUIAutomation2,
     row_cache: IUIAutomationCacheRequest,
-    list_cond: IUIAutomationCondition,
-    item_cond: IUIAutomationCondition,
+    page_cond: IUIAutomationCondition,
+    list_or_item: IUIAutomationCondition,
 }
 
 impl UiaContext {
@@ -111,12 +112,29 @@ impl UiaContext {
                 UIA_ControlTypePropertyId,
                 &VARIANT::from(UIA_ListItemControlTypeId.0),
             )?;
+            let list_or_item = uia.CreateOrCondition(&list_cond, &item_cond)?;
+            // 微信 4.2.1 在主窗口内展示「发现」。优先在页面容器处停下，旧版则在 sns_list 停下。
+            let discover = uia.CreatePropertyCondition(
+                UIA_ClassNamePropertyId,
+                &VARIANT::from("mmui::DiscoverPage"),
+            )?;
+            let chats = uia.CreatePropertyCondition(
+                UIA_AutomationIdPropertyId,
+                &VARIANT::from("session_list"),
+            )?;
+            let moments = uia
+                .CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from("sns_list"))?;
+            let named = uia.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from("会话"))?;
+            let pages = uia.CreateOrCondition(&chats, &moments)?;
+            let lists =
+                uia.CreateAndCondition(&list_cond, &uia.CreateOrCondition(&pages, &named)?)?;
+            let page_cond = uia.CreateOrCondition(&discover, &lists)?;
 
             Ok(Self {
                 uia,
                 row_cache,
-                list_cond,
-                item_cond,
+                page_cond,
+                list_or_item,
             })
         }
     }
@@ -136,9 +154,7 @@ pub struct Monitor {
     main_window: Option<HWND>,
     main_pid: u32,
     session_list: Option<IUIAutomationElement>,
-    session_list_strong: bool,
     last_search: Option<Instant>,
-    poked_accessibility: Option<HWND>,
     gate: Gate,
     stop: Option<Arc<AtomicBool>>,
 }
@@ -152,9 +168,7 @@ impl Monitor {
             main_window: None,
             main_pid: 0,
             session_list: None,
-            session_list_strong: false,
             last_search: None,
-            poked_accessibility: None,
             gate: Gate::default(),
             stop: None,
         }
@@ -178,17 +192,16 @@ impl Monitor {
             .is_some_and(|hwnd| self.is_target_foreground(hwnd))
     }
 
-    pub fn poll(&mut self, ctx: &UiaContext, now: Instant) -> (Batch, bool) {
+    pub fn poll(
+        &mut self,
+        ctx: &UiaContext,
+        now: Instant,
+        flash_pid: Option<u32>,
+    ) -> (Batch, bool) {
         // 允许附着关闭到系统托盘的主窗口，以便提前挂载进程级 SHOW/NAMECHANGE 钩子并保持会话检测。
         let Some(hwnd) = self.ensure_main_window(ctx, now, true) else {
             return (Batch::default(), false);
         };
-        // SAFETY: 仅查询窗口挂起标记，不解引用句柄。
-        if unsafe { IsHungAppWindow(hwnd).as_bool() } {
-            self.session_list = None;
-            return (Batch::default(), false);
-        }
-
         let rect_before = current_window_rect(hwnd);
         let Some((list, sessions, rects)) = self.read_sessions(ctx, hwnd) else {
             return (Batch::default(), false);
@@ -196,9 +209,13 @@ impl Monitor {
         let rect_after = current_window_rect(hwnd);
 
         let is_foreground = self.is_target_foreground(hwnd);
-        let mut batch = self
-            .detector
-            .update(&sessions, now, local_clock_minutes(), is_foreground);
+        let mut batch = self.detector.update(
+            &sessions,
+            now,
+            local_clock_minutes(),
+            is_foreground,
+            flash_pid == Some(self.main_pid),
+        );
 
         let mut need_retry = false;
         let window_drawable =
@@ -290,12 +307,6 @@ impl Monitor {
         self.main_window = None;
         self.main_pid = 0;
         self.session_list = None;
-        self.session_list_strong = false;
-    }
-
-    fn set_session_list(&mut self, list: IUIAutomationElement, strict: bool) {
-        self.session_list_strong = is_session_list(&list, strict);
-        self.session_list = Some(list);
     }
 
     fn session_pair(
@@ -304,20 +315,17 @@ impl Monitor {
         hwnd: HWND,
         strict: bool,
     ) -> Option<(IUIAutomationElement, Vec<IUIAutomationElement>)> {
-        if let Some(list) = self.session_list.clone() {
-            if let Some(items) = fetch_cached_items(ctx, &list) {
-                let items = session_items(items, strict, self.session_list_strong);
-                if !items.is_empty() {
-                    return Some((list, items));
-                }
-            }
-            self.session_list = None;
-            self.session_list_strong = false;
+        if let Some(list) = &self.session_list
+            && let Some(items) = fetch_cached_items(ctx, list, strict)
+        {
+            return Some((list.clone(), items));
         }
+        self.session_list = None;
         // SAFETY: 本线程为 MTA，跨进程调用受 UIA 连接与事务超时保护。
         let root = unsafe { ctx.uia.ElementFromHandle(hwnd) }.ok()?;
-        let (list, items) = find_best_session_list(ctx, &root, strict)?;
-        self.set_session_list(list.clone(), strict);
+        let list = find_session_list(ctx, &root)?;
+        let items = fetch_cached_items(ctx, &list, strict)?;
+        self.session_list = Some(list.clone());
         Some((list, items))
     }
 
@@ -350,6 +358,11 @@ impl Monitor {
         if let Some(hwnd) = self.main_window {
             // SAFETY: 校验缓存窗口句柄是否仍然存活。
             if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                // 切页可能复用窗口；采样和点击直达都不能访问已挂起的窗口或朋友圈。
+                if unsafe { IsHungAppWindow(hwnd).as_bool() } || is_moments_window(hwnd) {
+                    self.session_list = None;
+                    return None;
+                }
                 return Some(hwnd);
             }
             self.reset_window();
@@ -380,9 +393,6 @@ impl Monitor {
                 let (hwnd, pid, list) = discover_weixin_main_window(ctx)?;
                 self.main_window = Some(hwnd);
                 self.main_pid = pid;
-                self.session_list_strong = list
-                    .as_ref()
-                    .is_some_and(|element| is_session_list(element, true));
                 self.session_list = list;
                 Some(hwnd)
             }
@@ -395,39 +405,14 @@ impl Monitor {
         hwnd: HWND,
     ) -> Option<(IUIAutomationElement, Vec<ParsedSession>, Vec<RECT>)> {
         let strict = matches!(self.filter, TargetFilter::Weixin);
-        if let Some(list) = self.session_list.clone() {
-            if let Some(items) = fetch_cached_items(ctx, &list) {
-                let items = session_items(items, strict, self.session_list_strong);
-                if !items.is_empty() {
-                    let (sessions, rects) = parse_cached_items(&items);
-                    return Some((list, sessions, rects));
-                }
+        let (list, items) = self.session_pair(ctx, hwnd, strict).or_else(|| {
+            if tree_open(ctx, hwnd) || !self.gate.open(self.main_pid, &|| tree_open(ctx, hwnd)) {
+                return None;
             }
-            self.session_list = None;
-            self.session_list_strong = false;
-        }
-
-        if self.poked_accessibility != Some(hwnd) {
-            poke_qt_accessibility(hwnd);
-            self.poked_accessibility = Some(hwnd);
-        }
-        // SAFETY: 本线程为 MTA，超时受 SetConnectionTimeout 保护。
-        let root = unsafe { ctx.uia.ElementFromHandle(hwnd) }.ok()?;
-        if let Some((list, items)) = find_best_session_list(ctx, &root, strict) {
-            self.set_session_list(list.clone(), strict);
-            let (sessions, rects) = parse_cached_items(&items);
-            return Some((list, sessions, rects));
-        }
-        let pid = self.main_pid;
-        if !tree_open(ctx, hwnd) && self.gate.open(pid, &|| tree_open(ctx, hwnd)) {
-            let root = unsafe { ctx.uia.ElementFromHandle(hwnd) }.ok()?;
-            let (list, items) = find_best_session_list(ctx, &root, strict)?;
-            self.set_session_list(list.clone(), strict);
-            let (sessions, rects) = parse_cached_items(&items);
-            return Some((list, sessions, rects));
-        }
-        drop(root);
-        None
+            self.session_pair(ctx, hwnd, strict)
+        })?;
+        let (sessions, rects) = parse_cached_items(&items);
+        Some((list, sessions, rects))
     }
 
     fn find_open_standalone_session(
@@ -673,9 +658,20 @@ fn find_peer_window_by_title(
     expected_title: &str,
     qt_only: bool,
 ) -> Option<HWND> {
+    if is_moments_title(expected_title) {
+        return None;
+    }
     list_peer_windows(pid, main_hwnd, qt_only)
         .into_iter()
         .find(|&h| window_title(h) == expected_title)
+}
+
+fn is_moments_title(title: &str) -> bool {
+    title.contains("朋友圈") || title.eq_ignore_ascii_case("Moments")
+}
+
+pub(crate) fn is_moments_window(hwnd: HWND) -> bool {
+    is_moments_title(&window_title(hwnd))
 }
 
 fn window_title(hwnd: HWND) -> String {
@@ -715,13 +711,31 @@ fn poke_qt_accessibility(hwnd: HWND) {
 fn fetch_cached_items(
     ctx: &UiaContext,
     list: &IUIAutomationElement,
+    strict: bool,
 ) -> Option<Vec<IUIAutomationElement>> {
-    // SAFETY: 微信 4.x 会话项为 mmui::XTableView 的直接子元素，仅查 TreeScope_Children 防止空列表退化全树扫描。
+    // 切页可能复用控件，每次同批核对列表和直接子项。即使列表曾是会话，也不能放行整页未知行。
     unsafe {
         let array = list
-            .FindAllBuildCache(TreeScope_Children, &ctx.item_cond, &ctx.row_cache)
+            .FindAllBuildCache(
+                TreeScope(TreeScope_Element.0 | TreeScope_Children.0),
+                &ctx.list_or_item,
+                &ctx.row_cache,
+            )
             .ok()?;
-        collect_elements(&array)
+        let mut items = collect_elements(&array)?;
+        let header = items.first()?;
+        if !is_session_list(header) {
+            return None;
+        }
+        items.retain(|item| {
+            item.CachedControlType().ok() == Some(UIA_ListItemControlTypeId)
+                && (!strict
+                    || chat_session_cell(
+                        &bstr(item.CachedClassName()),
+                        &bstr(item.CachedAutomationId()),
+                    ))
+        });
+        (!items.is_empty()).then_some(items)
     }
 }
 
@@ -740,99 +754,29 @@ fn collect_elements(array: &IUIAutomationElementArray) -> Option<Vec<IUIAutomati
 }
 
 fn chat_session_cell(class: &str, auto_id: &str) -> bool {
-    class == "mmui::ChatSessionCell" || auto_id.starts_with("session_item_")
+    class == "mmui::ChatSessionCell" || (class.is_empty() && auto_id.starts_with("session_item_"))
 }
 
-fn session_items(
-    items: Vec<IUIAutomationElement>,
-    strict: bool,
-    strong: bool,
-) -> Vec<IUIAutomationElement> {
-    if !strict {
-        return items;
-    }
-    let cells: Vec<IUIAutomationElement> = items
-        .iter()
-        .filter(|item| {
-            let class = bstr(unsafe { item.CachedClassName() });
-            let auto_id = bstr(unsafe { item.CachedAutomationId() });
-            chat_session_cell(&class, &auto_id)
-        })
-        .cloned()
-        .collect();
-    if !cells.is_empty() {
-        cells
-    } else if strong {
-        // 明确的会话列表控件在缓存属性偶发缺失时保留原条目，避免误把真实会话列表过滤空。
-        items
-    } else {
-        Vec::new()
+fn is_session_list(list: &IUIAutomationElement) -> bool {
+    // 微信 4.2.1 主列表和折叠页共用 session_list；没有 ID 的旧控件只按「会话」识别。
+    unsafe {
+        let id = bstr(list.CachedAutomationId());
+        let name = bstr(list.CachedName());
+        list.CachedControlType().ok() == Some(UIA_ListControlTypeId)
+            && ((id == "session_list" && !is_non_chat(name.trim()))
+                || (id.is_empty() && name == "会话"))
     }
 }
 
-fn is_session_list(list: &IUIAutomationElement, strict: bool) -> bool {
-    let auto_id = bstr(unsafe { list.CurrentAutomationId() });
-    let name = bstr(unsafe { list.CurrentName() });
-    let class = bstr(unsafe { list.CurrentClassName() });
-    auto_id == "session_list" || name == "会话" || (!strict && class == "mmui::XTableView")
-}
-
-fn find_best_session_list(
+fn find_session_list(
     ctx: &UiaContext,
     root: &IUIAutomationElement,
-    strict: bool,
-) -> Option<(IUIAutomationElement, Vec<IUIAutomationElement>)> {
-    // SAFETY: 在主窗口树下检索 List 控件，跳过右侧聊天正文气泡列表。
-    let lists = unsafe { root.FindAll(TreeScope_Descendants, &ctx.list_cond) }.ok()?;
-    let list_elements = collect_elements(&lists)?;
-
-    let mut best: Option<(i32, IUIAutomationElement, Vec<IUIAutomationElement>)> = None;
-    for list in list_elements {
-        let list_auto_id = bstr(unsafe { list.CurrentAutomationId() });
-        let list_class = bstr(unsafe { list.CurrentClassName() });
-        if list_auto_id == "chat_message_list" || list_class == "mmui::RecyclerListView" {
-            continue;
-        }
-        let list_name = bstr(unsafe { list.CurrentName() });
-        let named_session = list_auto_id == "session_list"
-            || list_name == "会话"
-            || (!strict && list_class == "mmui::XTableView");
-
-        let Some(items) = fetch_cached_items(ctx, &list) else {
-            continue;
-        };
-        let items = session_items(items, strict, named_session);
-        if items.is_empty() {
-            continue;
-        }
-
-        if list_auto_id == "session_list" {
-            return Some((list, items));
-        }
-
-        let mut multiline_or_cell = 0_i32;
-        for item in &items {
-            let name = bstr(unsafe { item.CachedName() });
-            let class = bstr(unsafe { item.CachedClassName() });
-            let auto_id = bstr(unsafe { item.CachedAutomationId() });
-            if name.contains('\n') || chat_session_cell(&class, &auto_id) {
-                multiline_or_cell += 1;
-            }
-        }
-        if multiline_or_cell == 0 && !named_session {
-            continue;
-        }
-        let score =
-            (if named_session { 500 } else { 0 }) + multiline_or_cell * 10 + (items.len() as i32);
-        if best
-            .as_ref()
-            .is_none_or(|(best_score, _, _)| score > *best_score)
-        {
-            best = Some((score, list, items));
-        }
-    }
-
-    best.map(|(_, list, items)| (list, items))
+) -> Option<IUIAutomationElement> {
+    // 只取首个匹配节点自身，发现页及朋友圈列表都不请求子项。
+    let list =
+        unsafe { root.FindFirstBuildCache(TreeScope_Descendants, &ctx.page_cond, &ctx.row_cache) }
+            .ok()?;
+    is_session_list(&list).then_some(list)
 }
 
 fn parse_cached_items(items: &[IUIAutomationElement]) -> (Vec<ParsedSession>, Vec<RECT>) {
@@ -942,7 +886,10 @@ fn discover_weixin_main_window(
             }
         };
     for (hwnd, pid) in scan.candidates {
-        if is_window_cloaked(hwnd) || unsafe { IsHungAppWindow(hwnd).as_bool() } {
+        if is_window_cloaked(hwnd)
+            || unsafe { IsHungAppWindow(hwnd).as_bool() }
+            || is_moments_window(hwnd)
+        {
             continue;
         }
         let visible_or_iconic =
@@ -953,11 +900,10 @@ fn discover_weixin_main_window(
             poke_qt_accessibility(hwnd);
             if let Ok(root) = unsafe { ctx.uia.ElementFromHandle(hwnd) } {
                 let uia_class = bstr(unsafe { root.CurrentClassName() });
-                let title = window_title(hwnd);
-                if title.contains("朋友圈") || title.eq_ignore_ascii_case("Moments") {
+                if uia_class.starts_with("mmui::") && uia_class != "mmui::MainWindow" {
                     continue;
                 }
-                let list = find_best_session_list(ctx, &root, true).map(|(l, _)| l);
+                let list = find_session_list(ctx, &root);
                 if uia_class == "mmui::MainWindow" {
                     if list.is_some() {
                         return Some((hwnd, pid, list));
@@ -967,8 +913,7 @@ fn discover_weixin_main_window(
                     }
                     continue;
                 }
-                let non_main_mmui = uia_class.starts_with("mmui::");
-                if !non_main_mmui && (large_shell || list.is_some()) {
+                if large_shell || list.is_some() {
                     consider_fallback(
                         (list.is_some(), visible_or_iconic, large_shell),
                         hwnd,
@@ -1065,6 +1010,10 @@ mod tests {
         assert!(chat_session_cell("mmui::ChatSessionCell", ""));
         assert!(chat_session_cell("", "session_item_wxid_demo"));
         assert!(!chat_session_cell("mmui::SnsFeedCell", "sns_post_1"));
+        assert!(!chat_session_cell(
+            "mmui::TimeLineContentCell",
+            "session_item_old"
+        ));
         assert!(!chat_session_cell("mmui::XTableView", ""));
     }
     use super::*;
@@ -1122,13 +1071,29 @@ mod tests {
                     None,
                 )
                 .unwrap();
+                // 标准 LISTBOX 的无障碍名称由前一个静态标签提供。
+                let label = CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    w!("会话"),
+                    WS_CHILD | WS_VISIBLE,
+                    0,
+                    0,
+                    280,
+                    20,
+                    Some(shell),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
                 let list = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("LISTBOX"),
                     w!("会话"),
                     WS_CHILD | WS_VISIBLE | WINDOW_STYLE(LBS_NOTIFY as u32),
                     0,
-                    0,
+                    20,
                     280,
                     460,
                     Some(shell),
@@ -1153,7 +1118,8 @@ mod tests {
                     Some(LPARAM(row1.as_ptr() as isize)),
                 );
 
-                tx.send((shell.0 as usize, list.0 as usize)).unwrap();
+                tx.send((shell.0 as usize, list.0 as usize, label.0 as usize))
+                    .unwrap();
 
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -1167,9 +1133,10 @@ mod tests {
             }
         });
 
-        let (shell_raw, list_raw) = rx.recv().unwrap();
+        let (shell_raw, list_raw, label_raw) = rx.recv().unwrap();
         let shell = HWND(shell_raw as _);
         let list = HWND(list_raw as _);
+        let label = HWND(label_raw as _);
 
         let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let _apt = Apartment::new().unwrap();
@@ -1177,7 +1144,9 @@ mod tests {
         let mut monitor = Monitor::new(TargetFilter::Window(shell));
         let t0 = Instant::now();
 
-        assert!(monitor.poll(&ctx, t0).0.is_empty());
+        assert!(monitor.poll(&ctx, t0, None).0.is_empty());
+        // 名为「会话」的标准列表也不能在微信严格模式下放行无会话标识的多行文本。
+        assert!(fetch_cached_items(&ctx, monitor.session_list.as_ref().unwrap(), true).is_none());
 
         let updated = encode_wide("小林\n[2条]\n明天一起去骑车吗？\n10:42");
         unsafe {
@@ -1189,7 +1158,26 @@ mod tests {
                 Some(LPARAM(updated.as_ptr() as isize)),
             );
         }
-        let (b1, _) = monitor.poll(&ctx, t0 + Duration::from_secs(1));
+        // 同一控件切页后，缓存和重新查找都不能消费未读；回主列表仍按原基线通知。
+        for (ms, page) in [(200, w!("朋友圈")), (400, w!("折叠的聊天"))] {
+            unsafe { SetWindowTextW(label, page).unwrap() };
+            assert!(
+                monitor
+                    .poll(&ctx, t0 + Duration::from_millis(ms), None)
+                    .0
+                    .is_empty()
+            );
+        }
+        unsafe { SetWindowTextW(label, w!("会话")).unwrap() };
+        unsafe { SetWindowTextW(shell, w!("Moments")).unwrap() };
+        assert!(
+            monitor
+                .poll(&ctx, t0 + Duration::from_millis(600), None)
+                .0
+                .is_empty()
+        );
+        unsafe { SetWindowTextW(shell, w!("SyntheticWeixinShell")).unwrap() };
+        let (b1, _) = monitor.poll(&ctx, t0 + Duration::from_secs(1), None);
         assert_eq!(b1.added.len(), 1);
         assert_eq!(b1.added[0].id, "小林");
         assert_eq!(b1.added[0].body, "明天一起去骑车吗？");
