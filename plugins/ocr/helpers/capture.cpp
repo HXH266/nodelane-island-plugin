@@ -1,5 +1,4 @@
 #include "ocr.h"
-#include <dwmapi.h>
 #include <windowsx.h>
 #include <wincodec.h>
 #include <wrl/client.h>
@@ -24,38 +23,160 @@ Image load_image(const wchar_t* file) {
     return image;
 }
 
-static POINT start, cursor, hint;
-static bool dragging, selected;
-static constexpr COLORREF clear = RGB(1, 2, 3);
+// 自顶向下的 32 位 DIB，窗口坐标就是像素下标，不受虚拟桌面负原点影响。
+struct Surface {
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bitmap{};
+    DWORD* pixels{};
 
-static RECT selection() {
-    return {std::min(start.x, cursor.x), std::min(start.y, cursor.y),
-            std::max(start.x, cursor.x), std::max(start.y, cursor.y)};
-}
+    void create(int w, int h) {
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        void* bits = nullptr;
+        bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!dc || !bitmap || !SelectObject(dc, bitmap)) throw ImageError;
+        pixels = static_cast<DWORD*>(bits);
+    }
+    ~Surface() {
+        DeleteDC(dc);
+        DeleteObject(bitmap);
+    }
+};
+
+struct Selection {
+    int w, h;
+    Surface original, dim;
+    HFONT font{};
+    POINT start{}, cursor{};
+    RECT label{};
+    wchar_t text[64] = L"拖动框选文字    Esc 或右键取消";
+    bool dragging = false, selected = false;
+    static constexpr int border = 3;
+
+    Selection(int width, int height) : w(width), h(height) {
+        Image::check_size(w, h);
+        original.create(w, h);
+        dim.create(w, h);
+    }
+    ~Selection() { DeleteObject(font); }
+
+    bool freeze(HDC desktop, int x, int y) {
+        // 只读一次桌面。GDI 写完后再按通道减半，拖动期间两张底图均只读。
+        if (!BitBlt(original.dc, 0, 0, w, h, desktop, x, y, SRCCOPY | CAPTUREBLT) || !GdiFlush())
+            return false;
+        for (int i = 0; i < w * h; ++i)
+            dim.pixels[i] = (original.pixels[i] >> 1) & 0x007f7f7f;
+        return true;
+    }
+
+    RECT box() const {
+        return {std::min(start.x, cursor.x), std::min(start.y, cursor.y),
+                std::max(start.x, cursor.x), std::max(start.y, cursor.y)};
+    }
+
+    void place_label(POINT pos) {
+        SIZE size{};
+        auto old = SelectObject(dim.dc, font);
+        GetTextExtentPoint32W(dim.dc, text, lstrlenW(text), &size);
+        SelectObject(dim.dc, old);
+        if (dragging) {
+            auto area = box();
+            pos.x = area.left - border;
+            pos.y = area.top >= size.cy + 8 ? area.top - size.cy - 8 : area.bottom + 8;
+        }
+        pos.x = std::clamp(pos.x, 0L, std::max(0L, w - size.cx));
+        pos.y = std::clamp(pos.y, 0L, std::max(0L, h - size.cy));
+        label = {pos.x, pos.y, pos.x + size.cx, pos.y + size.cy};
+    }
+
+    void move(HWND hwnd, POINT next) {
+        // 起点固定，只有移动边扫过的两条带会变。跨过起点时条带自然覆盖旧、新两侧。
+        RECT span = box();
+        if (next.x != cursor.x) {
+            RECT strip{std::min(cursor.x, next.x), std::min(span.top, next.y),
+                       std::max(cursor.x, next.x), std::max(span.bottom, next.y)};
+            InflateRect(&strip, border, border);
+            InvalidateRect(hwnd, &strip, FALSE);
+        }
+        if (next.y != cursor.y) {
+            RECT strip{std::min(span.left, next.x), std::min(cursor.y, next.y),
+                       std::max(span.right, next.x), std::max(cursor.y, next.y)};
+            InflateRect(&strip, border, border);
+            InvalidateRect(hwnd, &strip, FALSE);
+        }
+        cursor = next;
+        InvalidateRect(hwnd, &label, FALSE);
+        swprintf_s(text, L"%ld × %ld", std::abs(cursor.x - start.x), std::abs(cursor.y - start.y));
+        place_label({});
+        InvalidateRect(hwnd, &label, FALSE);
+    }
+
+    void paint(HDC dc, const RECT& dirty) const {
+        // BeginPaint 的裁剪区保留各条带和标签之间的空隙，即使外接矩形很大也不重画内部。
+        BitBlt(dc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top,
+               dim.dc, dirty.left, dirty.top, SRCCOPY);
+        auto area = box();
+        if (!IsRectEmpty(&area)) {
+            BitBlt(dc, area.left, area.top, area.right - area.left, area.bottom - area.top,
+                   original.dc, area.left, area.top, SRCCOPY);
+            SetDCBrushColor(dc, RGB(65, 205, 255));
+            for (int i = 0; i < border; ++i) {
+                InflateRect(&area, 1, 1);
+                FrameRect(dc, &area, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            }
+        }
+        auto old = SelectObject(dc, font);
+        SetTextColor(dc, RGB(255, 255, 255));
+        SetBkColor(dc, RGB(0, 0, 0));
+        ExtTextOutW(dc, label.left, label.top, ETO_OPAQUE | ETO_CLIPPED, &label, text, lstrlenW(text), nullptr);
+        SelectObject(dc, old);
+    }
+
+    Image crop() const {
+        const auto area = box();
+        if (!selected || area.right - area.left < 4 || area.bottom - area.top < 4) throw Cancelled;
+        Image image(area.right - area.left, area.bottom - area.top);
+        // 只从原图取 BGR，排除窗口上的遮罩、边框和尺寸文字。
+        auto dst = image.bgr.data();
+        for (int y = area.top; y < area.bottom; ++y) {
+            const auto src = original.pixels + y * w + area.left;
+            for (int x = 0; x < image.w; ++x, dst += 3) memcpy(dst, src + x, 3);
+        }
+        return image;
+    }
+};
 
 static LRESULT CALLBACK overlay(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto s = reinterpret_cast<Selection*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!s) return DefWindowProcW(hwnd, msg, wp, lp);
+    // 捕获鼠标后坐标可能越界，裁剪前限制在冻结图的边界内。
+    auto point = [&]() -> POINT {
+        return {std::clamp(GET_X_LPARAM(lp), 0, s->w), std::clamp(GET_Y_LPARAM(lp), 0, s->h)};
+    };
     switch (msg) {
     case WM_LBUTTONDOWN:
-        dragging = true;
-        start = cursor = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        s->dragging = true;
+        s->start = s->cursor = point();
+        s->move(hwnd, s->cursor);
         SetCapture(hwnd);
         return 0;
     case WM_MOUSEMOVE:
-        if (dragging) {
-            cursor = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
+        if (s->dragging) s->move(hwnd, point());
         return 0;
     case WM_LBUTTONUP:
-        if (dragging) {
-            cursor = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            selected = true;
+        if (s->dragging) {
+            s->cursor = point();
+            s->selected = true;
             DestroyWindow(hwnd);
         }
         return 0;
     case WM_RBUTTONDOWN:
         // 等抬起后才关窗，避免右键穿透到原应用。
-        dragging = false;
+        s->dragging = false;
         SetCapture(hwnd);
         return 0;
     case WM_RBUTTONUP:
@@ -70,33 +191,7 @@ static LRESULT CALLBACK overlay(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hwnd, &ps);
-        FillRect(dc, &ps.rcPaint, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-        auto box = selection();
-        if (dragging) {
-            // 拖动中已捕获鼠标，色键挖空选区，原文保持正常亮度。
-            auto fill = CreateSolidBrush(clear);
-            FillRect(dc, &box, fill);
-            DeleteObject(fill);
-            auto border = CreateSolidBrush(RGB(65, 205, 255));
-            for (int i = 0; i < 3; ++i) {
-                InflateRect(&box, 1, 1);
-                FrameRect(dc, &box, border);
-            }
-            DeleteObject(border);
-        }
-        HFONT font = CreateFontW(-MulDiv(17, GetDpiForWindow(hwnd), 96), 0, 0, 0, FW_SEMIBOLD,
-                                 FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                 ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-        auto old = SelectObject(dc, font);
-        SetTextColor(dc, RGB(255, 255, 255));
-        SetBkColor(dc, RGB(0, 0, 0));
-        auto label = dragging ? std::to_wstring(std::abs(cursor.x - start.x)) + L" × " +
-                                std::to_wstring(std::abs(cursor.y - start.y))
-                              : std::wstring(L"拖动框选文字    Esc 或右键取消");
-        auto pos = dragging ? POINT{box.left, box.top > 40 ? box.top - 32 : box.bottom + 6} : hint;
-        TextOutW(dc, pos.x, pos.y, label.c_str(), int(label.size()));
-        SelectObject(dc, old);
-        DeleteObject(font);
+        s->paint(dc, ps.rcPaint);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -107,7 +202,7 @@ static LRESULT CALLBACK overlay(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-RECT select_region() {
+Image capture_region() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
@@ -116,54 +211,33 @@ RECT select_region() {
     MONITORINFO screen{};
     screen.cbSize = sizeof screen;
     GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &screen);
-    hint = {screen.rcWork.left - vx + 24, screen.rcWork.top - vy + 24};
+    Selection s(vw, vh);
+    HDC desktop = GetDC(nullptr);
+    if (!desktop) throw ImageError;
+    bool ok = s.freeze(desktop, vx, vy);
+    ReleaseDC(nullptr, desktop);
+    if (!ok) throw ImageError;
     WNDCLASSW wc{};
     wc.lpfnWndProc = overlay;
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"IslandOcrOverlay";
     wc.hCursor = LoadCursorW(nullptr, IDC_CROSS);
     if (!RegisterClassW(&wc)) throw ImageError;
-    auto hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW, wc.lpszClassName,
+    auto hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName,
                                 L"截图识别", WS_POPUP, vx, vy, vw, vh, nullptr, nullptr, wc.hInstance, nullptr);
-    if (!hwnd || !SetLayeredWindowAttributes(hwnd, clear, 128, LWA_ALPHA | LWA_COLORKEY)) throw ImageError;
+    if (!hwnd) throw ImageError;
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&s));
+    s.font = CreateFontW(-MulDiv(17, GetDpiForWindow(hwnd), 96), 0, 0, 0, FW_SEMIBOLD,
+                         FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                         ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    s.place_label({screen.rcWork.left - vx + 24, screen.rcWork.top - vy + 24});
     ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
     SetForegroundWindow(hwnd);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    auto area = selection();
-    if (!selected || area.right - area.left < 4 || area.bottom - area.top < 4) throw Cancelled;
-    OffsetRect(&area, vx, vy);
-    return area;
-}
-
-Image capture_region(RECT area) {
-    // 先等合成器移除遮罩，只读取框选的像素；24 位 DIB 每行按四字节对齐。
-    DwmFlush();
-    int w = area.right - area.left, h = area.bottom - area.top;
-    Image image(w, h);
-    int stride = (w * 3 + 3) & ~3;
-    Bytes pixels(size_t(stride) * h);
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = w;
-    info.bmiHeader.biHeight = -h;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 24;
-    HDC desktop = GetDC(nullptr);
-    HDC mem = CreateCompatibleDC(desktop);
-    HBITMAP bmp = CreateCompatibleBitmap(desktop, w, h);
-    auto old = SelectObject(mem, bmp);
-    bool ok = desktop && old && BitBlt(mem, 0, 0, w, h, desktop, area.left, area.top, SRCCOPY | CAPTUREBLT);
-    SelectObject(mem, old);
-    if (ok) ok = GetDIBits(mem, bmp, 0, h, pixels.data(), &info, DIB_RGB_COLORS) == h;
-    DeleteObject(bmp);
-    DeleteDC(mem);
-    ReleaseDC(nullptr, desktop);
-    if (!ok) throw ImageError;
-    for (int y = 0; y < h; ++y)
-        memcpy(image.bgr.data() + y * w * 3, pixels.data() + y * stride, size_t(w) * 3);
-    return image;
+    return s.crop();
 }

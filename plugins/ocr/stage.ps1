@@ -47,7 +47,7 @@ try {
     $src = "$PSScriptRoot\helpers"
     cl.exe /nologo /std:c++20 /utf-8 /EHsc /O2 /MT /W4 /DUNICODE /D_UNICODE /external:Iinclude /external:W0 `
         "$src\ocr_helper.cpp" "$src\capture.cpp" "$src\engine.cpp" "/Fe:$lib\ocr_helper.exe" `
-        user32.lib gdi32.lib dwmapi.lib ole32.lib windowscodecs.lib winhttp.lib bcrypt.lib | Out-Host
+        user32.lib gdi32.lib ole32.lib windowscodecs.lib winhttp.lib bcrypt.lib | Out-Host
     if ($LASTEXITCODE) { throw 'OCR helper build failed' }
 } finally {
     Pop-Location

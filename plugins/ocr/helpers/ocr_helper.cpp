@@ -199,7 +199,7 @@ static void run(int argc, wchar_t** argv, Status& status) {
         return;
     }
     // 读完像素再发进度，避免把提示截进去。
-    auto pixels = image ? load_image(image) : capture_region(select_region());
+    auto pixels = image ? load_image(image) : capture_region();
     progress(1, 0, 0);
     // 松开鼠标后再读取模型，框选不必等大文件。推理直接使用已核验的副本。
     auto det = model_file(dir, *v, false, false);
