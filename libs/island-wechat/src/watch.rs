@@ -4,8 +4,8 @@ use crate::{
     detector::{Batch, MessageItem},
     parser::SessionKind,
     uia::{
-        Apartment, Monitor, TargetFilter, UiaContext, is_weixin_process, open_weixin_uri,
-        window_looks_like_qt_or_mmui,
+        Apartment, Monitor, TargetFilter, UiaContext, is_moments_window, is_weixin_process,
+        open_weixin_uri, window_looks_like_qt_or_mmui,
     },
 };
 use std::{
@@ -40,7 +40,7 @@ const MAX_AVATAR_RETRIES: u8 = 3;
 const HSHELL_FLASH: u32 = 0x8006;
 // 与 BrimDeck 一致：每次任务栏闪烁都立即读，并在 400ms、1200ms 各补读一次。
 const FLASH_RETRY: Duration = Duration::from_millis(400);
-const FLASH_DELAY: Duration = Duration::from_millis(1200);
+pub(crate) const FLASH_DELAY: Duration = Duration::from_millis(1200);
 const FLASH_GROUP: Duration = Duration::from_secs(5);
 const FLASH_SPAN: Duration = Duration::from_secs(3);
 const CLASS_NAME: windows::core::PCWSTR = w!("IslandWeChatFlash");
@@ -88,7 +88,8 @@ unsafe extern "system" fn shell_proc(
         let mut pid = 0;
         // SAFETY: 只读取闪光窗口所属进程号，再用现有进程路径校验是否微信。
         unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
-        if pid == 0 || !is_weixin_process(pid) {
+        // 朋友圈与聊天窗口同属微信进程，不能用朋友圈的闪烁确认私聊或生成兜底提醒。
+        if pid == 0 || !is_weixin_process(pid) || is_moments_window(window) {
             return;
         }
         let mut shared = target.slot.lock().unwrap();
@@ -399,7 +400,7 @@ fn run_loop(
     let mut monitor = Monitor::new(TargetFilter::Weixin);
     monitor.set_stop(stop.clone());
     {
-        let _ = monitor.poll(&ctx, Instant::now());
+        let _ = monitor.poll(&ctx, Instant::now(), None);
         let pid = monitor.attached_pid();
         pid_atom.store(pid, Ordering::Relaxed);
         ProcessHooks::sync(&mut proc_hooks, pid);
@@ -507,7 +508,8 @@ fn run_loop(
         }
 
         if should_poll {
-            let (mut batch, need_avatar_retry) = monitor.poll(&ctx, Instant::now());
+            let (mut batch, need_avatar_retry) =
+                monitor.poll(&ctx, Instant::now(), flash_pending.as_ref().map(|p| p.pid));
             let pid = monitor.attached_pid();
             pid_atom.store(pid, Ordering::Relaxed);
             ProcessHooks::sync(&mut proc_hooks, pid);

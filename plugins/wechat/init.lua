@@ -3,11 +3,12 @@
 @id          wechat
 @name        微信消息
 @description 通过 UI Automation 读取微信 4.x 会话未读消息，分类提醒并支持点按直达或唤醒微信
-@version     0.1.15
+@version     0.1.19
 @author      NodeLane
 @api         1
 @min_host    0.4.2
 @icon        wechat.store/icon.png
+@tags        消息 微信
 ==/IslandPlugin==
 
 ==Settings==
@@ -304,9 +305,23 @@ dismiss_session = function(id)
   return remove_pending(id) ~= nil
 end
 
+local function is_group_join(item)
+  -- 4.2.1 的会话 ID 可能只是显示名，群名不带“群”时会归到普通会话。
+  if item.kind ~= "group" and not (item.kind == "message" and item.id == item.title) then return false end
+  -- 只匹配无发言人的完整系统摘要，群成员转述或讨论入群仍正常提醒。
+  if item.sender or not item.body or not item.body:find("加入", 1, true) then return false end
+  local text = item.body:gsub("“", '"'):gsub("”", '"'):gsub("%s+", "")
+  text = text:gsub("。$", ""):gsub("加入了群聊$", "加入群聊")
+  return text:match('^"[^"]+"邀请".+"加入群聊$')
+      or text:match('^你邀请".+"加入群聊$')
+      or text:match('^"[^"]+"通过扫描"[^"]+"分享的二维码加入群聊$')
+      or text:match('^"[^"]+"通过扫描你分享的二维码加入群聊$')
+end
+
 local function show(item)
   local id = item.id
-  if not id or id == "" then return false end
+  -- 已在原生层更新未读基线；跳过系统消息，不覆盖同群已有的真实提醒。
+  if not id or id == "" or is_group_join(item) then return false end
 
   local row = format_row(item)
   if not is_allowed(row) then

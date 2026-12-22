@@ -48,8 +48,22 @@ const OFFICIAL_LABEL: &str = "公众号";
 const SUBSCRIPTION_LABEL: &str = "订阅号";
 const SUBSCRIPTION_BOX: &str = "订阅号消息";
 const GROUP_LABEL: &str = "群聊";
-const FOLDED_LABEL: &str = "折叠的聊天";
 const DEFAULT_BODY: &str = "收到一条新消息";
+
+pub(crate) fn is_non_chat(name: &str) -> bool {
+    matches!(
+        name,
+        "折叠的聊天"
+            | "折叠的群聊"
+            | "折叠置顶聊天"
+            | "群助手"
+            | "群聊助手"
+            | "群消息助手"
+            | "朋友圈"
+            | "朋友圈消息"
+    ) || name.eq_ignore_ascii_case("Folded Chats")
+        || name.eq_ignore_ascii_case("Moments")
+}
 
 pub fn parse_session<'a>(
     raw_name: &'a str,
@@ -66,13 +80,7 @@ pub fn parse_session<'a>(
     }
 
     let title = lines[0];
-    // 折叠容器行汇集用户主动收起的群聊，本身不显示未读角标，不作为提醒来源。
-    if title == FOLDED_LABEL {
-        return None;
-    }
-
-    let auto_id = automation_id.map(str::trim).unwrap_or("");
-    let key = resolve_key(title, auto_id);
+    let key = resolve_key(title, automation_id)?;
     let personal = is_personal_id(&key);
 
     let mut unread: Option<u32> = None;
@@ -189,16 +197,19 @@ pub fn session_key_from_element(raw_name: &str, automation_id: Option<&str>) -> 
         .split('\n')
         .map(|s| s.trim_matches(|c: char| c == '\r' || c.is_whitespace()))
         .find(|s| !s.is_empty())?;
-    (first != FOLDED_LABEL).then(|| resolve_key(first, automation_id.map(str::trim).unwrap_or("")))
+    resolve_key(first, automation_id)
 }
 
-fn resolve_key(title: &str, auto_id: &str) -> String {
-    if let Some(stripped) = auto_id.strip_prefix(SESSION_PREFIX)
-        && !stripped.is_empty()
-    {
-        return stripped.to_owned();
+fn resolve_key(title: &str, automation_id: Option<&str>) -> Option<String> {
+    let key = automation_id
+        .and_then(|id| id.trim().strip_prefix(SESSION_PREFIX))
+        .filter(|id| !id.is_empty())
+        .unwrap_or(title);
+    // 采样和点击直达都跳过非聊天入口，但保留有明确联系人或群 ID 的同名会话。
+    if is_non_chat(key) || (is_non_chat(title) && !is_personal_id(key) && !is_group_id(key)) {
+        return None;
     }
-    title.to_owned()
+    Some(key.to_owned())
 }
 
 fn strip_session_prefix(value: &str) -> &str {
@@ -456,30 +467,19 @@ pub fn is_recent_timestamp(value: &str, now_minutes: Option<u16>) -> bool {
 }
 
 pub fn looks_like_outgoing(preview: &str) -> bool {
-    let value = preview.trim_start();
-    if value.is_empty() {
-        return false;
-    }
-    if value
-        .get(..3)
-        .is_some_and(|head| head.eq_ignore_ascii_case("you"))
-    {
-        let rest = value[3..].trim_start();
-        if rest.starts_with(':') || rest.starts_with('：') {
+    // UIA 摘要的发送人两侧可能带零宽空格；只匹配完整的自称，不按正文首字判断。
+    let space = |c: char| c.is_whitespace() || matches!(c, '\u{200b}' | '\u{feff}');
+    let value = preview.trim_start_matches(space);
+    if let Some((actor, _)) = value.split_once([':', '：']) {
+        let actor = actor.trim_end_matches(space);
+        if actor == "我" || actor.eq_ignore_ascii_case("you") || actor.eq_ignore_ascii_case("me") {
             return true;
         }
     }
     let Some(after_me) = value.strip_prefix('我') else {
         return false;
     };
-    let had_space = after_me.chars().next().is_some_and(char::is_whitespace);
-    let rest = after_me.trim_start();
-    if rest.starts_with(':') || rest.starts_with('：') {
-        return true;
-    }
-    if !had_space {
-        return false;
-    }
+    let rest = after_me.trim_start_matches(space);
     const FIXED_SUMMARIES: &[&str] = &[
         "[图片]",
         "[文件]",
@@ -491,10 +491,16 @@ pub fn looks_like_outgoing(preview: &str) -> bool {
         "[链接]",
         "[音乐]",
         "[小程序]",
+        "[视频号]",
+        "[名片]",
+        "[聊天记录]",
         "发起了语音通话",
         "发起了视频通话",
     ];
-    FIXED_SUMMARIES.iter().any(|item| rest.starts_with(item))
+    // 没有分隔空格时只认完整附件摘要，避免误拦“我[图片]发错了”等正文。
+    FIXED_SUMMARIES
+        .iter()
+        .any(|item| rest == *item || (rest != after_me && rest.starts_with(item)))
 }
 
 #[cfg(test)]
@@ -616,7 +622,34 @@ mod tests {
                 "{auto_id}"
             );
         }
-        assert!(parse_session("折叠的聊天\n某群: 消息\n10:00", 10, None).is_none());
+    }
+
+    #[test]
+    fn non_chat_rows_are_neither_notifications_nor_activation_targets() {
+        for (raw, id) in [
+            ("折叠的聊天\n某群: 消息\n10:00", None),
+            ("群助手\n[3条] 邀请入群\n10:01", Some("session_item_群助手")),
+            ("群聊\n[2条] 旧消息\n10:02", Some("session_item_折叠的群聊")),
+            ("Folded Chats\n[1条] Hi\n10:03", None),
+            ("朋友圈\n[1条] 新动态\n10:04", Some("session_item_朋友圈")),
+            ("朋友圈消息\n[2条] 赞\n10:05", None),
+            ("Moments\n[1条] Hi\n10:06", None),
+        ] {
+            assert!(parse_session(raw, 0, id).is_none());
+            assert!(session_key_from_element(raw, id).is_none());
+        }
+        let chat = parse_session(
+            "群助手\n阿远: 在吗\n10:04",
+            0,
+            Some("session_item_1@chatroom"),
+        );
+        assert_eq!(chat.unwrap().sender.as_deref(), Some("阿远"));
+        let contact = parse_session(
+            "朋友圈\n看朋友圈了吗\n10:07",
+            0,
+            Some("session_item_wxid_demo"),
+        );
+        assert_eq!(contact.unwrap().key, "wxid_demo");
     }
 
     #[test]
@@ -624,8 +657,14 @@ mod tests {
         assert!(looks_like_outgoing("我: 马上到"));
         assert!(looks_like_outgoing("我：收到"));
         assert!(looks_like_outgoing("You: on my way"));
+        assert!(looks_like_outgoing("Me：收到"));
+        assert!(looks_like_outgoing("\u{feff}我\u{200b}：收到"));
         assert!(looks_like_outgoing("我 [图片]"));
+        assert!(looks_like_outgoing("我[图片]"));
+        assert!(looks_like_outgoing("我 [聊天记录]"));
         assert!(looks_like_outgoing("我 发起了语音通话"));
+        assert!(!looks_like_outgoing("我[图片]发错了"));
+        assert!(!looks_like_outgoing("Mei: 收到"));
         assert!(!looks_like_outgoing("我爱骑车"));
         assert!(!looks_like_outgoing("你好：明天见"));
         assert!(!looks_like_outgoing("我们明天出发"));
