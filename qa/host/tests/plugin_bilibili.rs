@@ -32,6 +32,9 @@ const HTTP: &str = r#"
 local bili = require "island.bilibili"
 assert(not bili.open("https://example.invalid") and not bili.decode("bad JSON"))
 assert(not bili.open("whisper", "../") and not bili.archive("../"))
+assert(not bili.open("home", "https://message.bilibili.com/#/at"))
+local bad = bili.decode('{"code":0,"data":{"isLogin":true,"level_info":{"current_level":-1,"current_exp":-1,"next_exp":100}}}')
+assert(not bad.level and not bad.exp and not bad.next_exp)
 assert(not bili.decode('{"code":0,"data":{"at":-3,"like":0}}').at)
 assert(not bili.decode('{"code":0,"data":{"follow_unread":3}}').whisper)
 assert(not bili.decode('{"code":0,"data":{"code":0,"url":"https://example.invalid/?SESSDATA=test"}}').session)
@@ -513,6 +516,76 @@ fn photo(layout: &Layout, side: u32) -> bool {
         .primitives
         .iter()
         .any(|p| matches!(&p.paint, Paint::Image(image, _) if image.natural == (side, side)))
+}
+
+#[test]
+fn quiet_likes_keep_unread_without_alerts_or_dock_activity() {
+    let f = signed_in();
+    let mut host = f.start();
+    step(&host, NAV);
+    step(
+        &host,
+        r#"unread {"code":0,"data":{"at":0,"reply":0,"like":1,"sys_msg":0}}"#,
+    );
+    step(
+        &host,
+        r#"single_unread {"code":0,"data":{"follow_unread":0,"unfollow_unread":0}}"#,
+    );
+    let check = |commands: &[HostCommand], active| {
+        let card = inbox(commands);
+        assert_eq!(card.active, active);
+        for view in [
+            compact(&card.views, None),
+            layout::minimal(&card.views, None, &Monospace),
+        ] {
+            let dot = NodeId::Stable(Identity::Key("counter".into()));
+            assert_eq!(view.primitives.iter().any(|p| p.id == dot), active);
+        }
+    };
+    check(&lists(&host, &[]), true);
+    let toggle = |host: &mut PluginHost, quiet: bool| {
+        let mut cfg = host.plugins()[0].settings.clone();
+        cfg.insert("quiet_likes".into(), quiet.into());
+        // SAFETY: 隔离夹具中只热更新点赞静默开关，不换账号或模块。
+        unsafe { host.update_settings("bilibili", cfg, None) }.unwrap();
+        step(host, "absent like")
+    };
+    check(&toggle(&mut host, true), false);
+    step(&host, "tick 120");
+    let likes = lists(&host, &[LIKE]);
+    check(&likes, false);
+    assert!(!likes.iter().any(|c| matches!(c, HostCommand::Alert(_))));
+    let home = snapshot(&likes, "2 条未读消息");
+    assert!(has(&home, "2") && has(&home, "•  年糕"));
+    assert!(!home.primitives.iter().any(
+        |p| matches!(p.paint, Paint::Progress(bar) if bar.color == Some(Color::rgb(0xDC2434)))
+    ));
+
+    // 同批新赞不把提及变成汇总提醒。读完提及后只剩点赞，关闭静默立即恢复红点。
+    step(&host, "tick 60");
+    let next = LIKE.replace("1700000080", "1700000150");
+    let mixed = lists(&host, &[&next, AT]);
+    check(&mixed, true);
+    alert(&mixed, "at");
+    click(&host, &snapshot(&mixed, "4 条未读消息"), "at");
+    check(&step(&host, "absent unread"), false);
+    check(&toggle(&mut host, false), true);
+    step(&host, "tick 60");
+    assert!(lists(&host, &[&next, AT]).is_empty());
+
+    // 开启静默时，已显示的汇总只保留回复，单独的点赞提醒直接撤回。
+    step(&host, "tick 60");
+    let next = LIKE.replace("1700000080", "1700000260");
+    alert(&lists(&host, &[&next, AT, REPLY]), "new");
+    let filtered = toggle(&mut host, true);
+    assert!(has(&alert(&filtered, "reply").1, "在片尾"));
+    toggle(&mut host, false);
+    step(&host, "tick 60");
+    let next = LIKE.replace("1700000080", "1700000320");
+    alert(&lists(&host, &[&next, AT, REPLY]), "like");
+    let muted = toggle(&mut host, true);
+    assert!(muted.iter().any(|c| matches!(c, HostCommand::Dismiss(_))));
+    assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
 }
 
 #[test]
@@ -1060,7 +1133,12 @@ fn manual_refresh_restarts_poll_and_transient_errors_retry_only_the_affected_lis
     let home = snapshot(&lists(&host, &[]), "6 条未读消息");
     click(&host, &home, "refresh");
     snapshot(&step(&host, "rescheduled"), "正在同步…");
-    snapshot(&lists(&host, &[]), "6 条未读消息");
+    step(
+        &host,
+        r#"nav {"code":0,"data":{"isLogin":true,"mid":555,"uname":"晚风","level_info":{"current_level":0,"current_exp":0,"next_exp":0}}}"#,
+    );
+    let refreshed = snapshot(&lists(&host, &[]), "6 条未读消息");
+    assert!(has(&refreshed, "Lv.0") && has(&refreshed, "经验 0"));
     step(&host, "tick 60");
     assert!(lists(&host, &["at timeout"]).is_empty());
     step(&host, "absent reply");
@@ -1144,6 +1222,46 @@ fn visit_when_unsigned(host: &PluginHost) {
     step(host, "home");
     step(host, NAV);
     step(host, "absent reward");
+}
+
+#[test]
+fn account_header_opens_home_and_settled_reward_updates_experience() {
+    let f = signed_in();
+    let mut host = f.start();
+    step(
+        &host,
+        r#"nav {"code":0,"data":{"isLogin":true,"mid":555,"uname":"晚风","vipStatus":1,"level_info":{"current_level":5,"current_exp":28795,"next_exp":28800}}}"#,
+    );
+    step(&host, FEED);
+    step(&host, DM);
+    let home = snapshot(&lists(&host, &[]), "经验 28795 / 28800");
+    let avatar = button(&home, "avatar");
+    assert!(home.primitives.iter().any(|p| {
+        matches!(p.paint, Paint::Image(..)) && p.parent_button.as_ref() == Some(&avatar.id)
+    }));
+    click(&host, &home, "avatar");
+    let mut home = snapshot(&step(&host, "opened home"), "6 条未读消息");
+    for label in [
+        "晚风",
+        "大会员",
+        "Lv.5",
+        "经验 28795 / 28800",
+        "6 条未读消息",
+    ] {
+        follow(&host, &home, label);
+        home = snapshot(&step(&host, "opened home"), "6 条未读消息");
+    }
+    click(&host, &home, "sign");
+    visit_when_unsigned(&host);
+    step(&host, "settle");
+    step(&host, SIGNED);
+    let settled = step(
+        &host,
+        r#"nav {"code":0,"data":{"isLogin":true,"mid":555,"uname":"晚风","level_info":{"current_level":6,"current_exp":28800,"next_exp":"--"}}}"#,
+    );
+    let home = snapshot(&settled, "经验 28800");
+    assert!(has(&home, "Lv.6") && has(&home, "已签到"));
+    assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
 }
 
 #[test]
@@ -1256,6 +1374,7 @@ fn local_history_recovers_after_timeout_and_survives_settings_and_account_change
     snapshot(&step(&host, "absent unread"), "5 条未读消息");
     step(&host, "tick 60");
     click(&host, &full, "refresh");
+    step(&host, NAV);
     lists(&host, &[AT, LIKE, "get_sessions timeout"]);
     snapshot(&step(&host, "get_sessions timeout"), "私信 · 请求超时");
     step(&host, "tick 60");
