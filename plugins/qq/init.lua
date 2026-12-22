@@ -3,11 +3,12 @@
 @id          qq
 @name        QQ 消息
 @description 分别设置好友、群、频道、新邮件和运营提醒，调节提醒时长，点企鹅查看积压通知。支持诊断和修复 Windows 通知通道
-@version     0.2.7
+@version     0.2.8
 @author      NodeLane
 @api         1
 @min_host    0.4.2
 @icon        qq.store/icon.png
+@tags        消息 QQ
 ==/IslandPlugin==
 
 ==Settings==
