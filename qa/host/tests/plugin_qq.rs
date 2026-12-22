@@ -488,7 +488,7 @@ fn qq_settings_filter_live_and_pending_notifications_without_reloading() {
     let files = Fixture::new();
     fs::write(
         files.dir.join("config.toml"),
-        "[plugins.qq.settings]\nmessage=false\nguild=false\ncampaign=false\nalert_duration=1",
+        "[plugins.qq.settings]\nmessage=false\nguild=false\ncampaign=false\nhide_content=true\nalert_duration=1",
     )
     .unwrap();
     let mut host = start(&files, FIXTURE);
@@ -506,6 +506,7 @@ fn qq_settings_filter_live_and_pending_notifications_without_reloading() {
         ["b", "d", "f"]
     );
     assert_eq!(mail.duration, Some(Duration::from_secs(1)));
+    assert_eq!(labels(&expanded(&mail.views)), ["小林", "有新消息"]);
     for alert in [group, mail] {
         assert!(host.route(StageEvent::AlertEnded(
             alert.id.clone(),
@@ -531,6 +532,7 @@ fn qq_settings_filter_live_and_pending_notifications_without_reloading() {
     assert_eq!(id, &active.id);
     let list = expanded(&inbox.views);
     assert_eq!(labels(&list)[1], "1 条待处理");
+    assert!(labels(&list).contains(&"路线图"));
     inbox::button(&list, "open:d");
 
     let revised = step(&host, "revise");
