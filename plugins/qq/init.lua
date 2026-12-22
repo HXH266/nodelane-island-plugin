@@ -3,7 +3,7 @@
 @id          qq
 @name        QQ 消息
 @description 分别设置好友、群、频道、新邮件和运营提醒，调节提醒时长，点企鹅查看积压通知。支持诊断和修复 Windows 通知通道
-@version     0.2.6
+@version     0.2.7
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -16,6 +16,7 @@ group = { type = "toggle", label = "群消息", default = true, description = "�
 guild = { type = "toggle", label = "频道消息", default = true, description = "包括频道私信、@我 消息和发言邀请。" }
 mail = { type = "toggle", label = "新邮件提醒", default = true }
 campaign = { type = "toggle", label = "运营活动提醒", default = true }
+hide_content = { type = "toggle", label = "隐私模式", default = false, description = "新提醒保留头像和标题，正文显示为「有新消息」。展开积压通知仍可查看原文。" }
 alert_duration = { type = "slider", label = "提醒时长", default = 3, min = 1, max = 30, step = 1, unit = "秒", description = "调整后续横幅和强提醒的停留时间。轻提示固定显示 1.5 秒。" }
 ==/Settings==
 
@@ -233,9 +234,10 @@ local function notification(item, channel)
 end
 
 local function message(row)
+  local body = island.settings.hide_content and "有新消息" or row.body
   return {
     compact = { leading = row.photo.small, trailing = ui.text(row.title) },
-    expanded = { size = "s", leading = row.photo.large, center = p.titles(row.title, row.body) },
+    expanded = { size = "s", leading = row.photo.large, center = p.titles(row.title, body) },
   }
 end
 
