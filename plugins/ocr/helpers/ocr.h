@@ -16,16 +16,18 @@ struct Image {
     int w, h;
     Bytes bgr;
 
-    Image(int width, int height) : w(width), h(height) {
+    static void check_size(int w, int h) {
         if (w <= 0 || h <= 0 || w > 32768 || h > 32768 || int64_t(w) * h > 64000000)
             throw ImageError;
+    }
+    Image(int width, int height) : w(width), h(height) {
+        check_size(w, h);
         bgr.resize(size_t(w) * h * 3);
     }
     const uint8_t* pixel(int x, int y) const { return bgr.data() + (y * w + x) * 3; }
 };
 
-RECT select_region();
-Image capture_region(RECT area);
+Image capture_region();
 Image load_image(const wchar_t* file);
 void progress(unsigned stage, unsigned done, unsigned total);
 std::string recognize(const Image& image, const Bytes& det, const Bytes& rec);
