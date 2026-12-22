@@ -3,7 +3,7 @@
 @id          wechat
 @name        微信消息
 @description 通过 UI Automation 读取微信 4.x 会话未读消息，分类提醒并支持点按直达或唤醒微信
-@version     0.1.19
+@version     0.1.20
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -18,6 +18,7 @@ mention = { type = "toggle", label = "群聊 @我", default = true, description 
 service = { type = "toggle", label = "服务号通知", default = false, description = "接收服务号、服务通知、微信支付与小程序客服等通知。" }
 official = { type = "toggle", label = "公众号与订阅号", default = false, description = "接收公众号、订阅号消息与腾讯新闻等资讯推送。" }
 alert_duration = { type = "slider", label = "消息提示时长", default = 15, min = 1, max = 30, step = 1, unit = "秒", description = "控制新消息横幅与强提醒的停留时间（轻提示固定为 1.5 秒）；调整后立即对后续提醒生效。" }
+hide_content = { type = "toggle", label = "隐私模式", default = false, description = "新提醒保留头像和标题，正文显示为「有新消息」。展开积压通知仍可查看原文。" }
 ignore_muted = { type = "toggle", label = "忽略免打扰会话", default = true, description = "跳过微信中设为「消息免打扰」的会话；开启「群聊 @我」时，被提及仍会提醒。" }
 suppress_foreground = { type = "toggle", label = "微信在前台时静默", default = false, description = "正在使用微信窗口时不弹出新提醒；当前选中的聊天始终不重复提醒。" }
 ==/Settings==
@@ -68,6 +69,7 @@ local type_enabled = {
   official = false,
 }
 local alert_duration = 15
+local hide_content = false
 local ignore_muted = true
 local suppress_foreground = false
 
@@ -79,6 +81,7 @@ local function sync_settings(s)
   type_enabled.service = s.service == true
   type_enabled.official = s.official == true
   alert_duration = tonumber(s.alert_duration) or 15
+  hide_content = s.hide_content == true
   ignore_muted = s.ignore_muted ~= false
   suppress_foreground = s.suppress_foreground == true
 end
@@ -149,7 +152,7 @@ local function message_view(row)
     expanded = {
       size = "s",
       leading = row.photo.large,
-      center = p.titles(heading, row.body),
+      center = p.titles(heading, hide_content and "有新消息" or row.body),
       trailing = ui.button(
         ui.symbol("Dismiss", { size = 14, color = p.color.secondary }),
         close_alert(row.id),
