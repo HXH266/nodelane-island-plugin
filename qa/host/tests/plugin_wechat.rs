@@ -166,6 +166,7 @@ struct WeChatPrefs {
     service: bool,
     official: bool,
     alert_duration: i64,
+    hide_content: bool,
     ignore_muted: bool,
     suppress_foreground: bool,
 }
@@ -179,6 +180,7 @@ impl Default for WeChatPrefs {
             service: false,
             official: false,
             alert_duration: 15,
+            hide_content: false,
             ignore_muted: true,
             suppress_foreground: false,
         }
@@ -192,6 +194,10 @@ fn apply_settings(host: &mut PluginHost, prefs: WeChatPrefs) {
         ("mention".into(), toml::Value::Boolean(prefs.mention)),
         ("service".into(), toml::Value::Boolean(prefs.service)),
         ("official".into(), toml::Value::Boolean(prefs.official)),
+        (
+            "hide_content".into(),
+            toml::Value::Boolean(prefs.hide_content),
+        ),
         (
             "alert_duration".into(),
             toml::Value::Integer(prefs.alert_duration),
@@ -240,6 +246,7 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
         ("mention", true),
         ("service", false),
         ("official", false),
+        ("hide_content", false),
     ] {
         assert_eq!(loaded.get(k), Some(&toml::Value::Boolean(expected)), "{k}");
     }
@@ -469,6 +476,7 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
             group: false,
             mention: true,
             alert_duration: 3,
+            hide_content: true,
             suppress_foreground: true,
             ..Default::default()
         },
@@ -480,14 +488,14 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
         "at_me@chatroom",
         "group",
         "[有人@我] 小王 · 项目讨论组",
-        "请确认排期",
+        "有新消息",
         3,
     );
     finish(&host, &a_mention, Timeout);
-    assert_eq!(
-        labels(&expanded(&expect_activity(&host, "inbox").views))[1],
-        "2 条待处理 · 1 条提到我"
-    );
+    // 隐私模式只遮住提醒正文，手动展开时仍能看到原文。
+    let inbox = expanded(&expect_activity(&host, "inbox").views);
+    assert_eq!(labels(&inbox)[1], "2 条待处理 · 1 条提到我");
+    assert!(labels(&inbox).contains(&"请确认排期"));
 
     apply_settings(
         &mut host,
