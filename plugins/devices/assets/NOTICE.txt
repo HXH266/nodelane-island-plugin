@@ -41,6 +41,10 @@ Third-party open-source notices for Display & Devices (devices / island.devices)
    - RK100 RGB Wireless USB identity: https://github.com/rnayabed/rangoli/blob/master/supported-keyboards.md
    - EWEADN X98 model and battery protocol data: https://new-hub.eweadn.cn/ and https://hub.eweadn.cn/by/kb/x98/8k/light/
    - X98 HID descriptors (issues 1933, 3094, 2973, 2838) and Wireless8K captures: https://github.com/wushuai0802/myfinder-device-battery/pull/2200
+   - EWEADN Z108 Bluetooth name and channel selection: https://file.eweadn.cn/product-pdf/Z108三模电子说明书.pdf
+   - GANSS GS3104T Pro product strings, device information and charging status: https://ganss.driveall.cn/
+   - GS3104T Pro 2.4G receiver capture: https://github.com/ferloom/Wireless-Device-Battery-Monitor/issues/968
+   - AirPods Pro model identifiers and Continuity battery fields: https://github.com/SpriteOvO/AirPodsDesktop/blob/master/Source/Core/AppleCP.cpp
 
 MIT License
 

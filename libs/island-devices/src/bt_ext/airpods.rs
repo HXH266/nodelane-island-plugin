@@ -74,8 +74,9 @@ const PAIRING_STATUS_PREFIX: u8 = 0x01;
 const FRESH_FOR: Duration = Duration::from_secs(180);
 /// Backoff before retrying watcher startup if Bluetooth radio or WinRT rejected `Start()`.
 const WATCHER_RETRY_BACKOFF: Duration = Duration::from_secs(10);
-/// TTL for caching nearby stranger RPAs confirmed not to be paired to this PC.
+/// 只缓存已排除的地址；仅配对经典蓝牙的 Pro 需要在下次刷新重新检查广播。
 const REJECTED_RPA_TTL: Duration = Duration::from_secs(60);
+const NEARBY_WINDOW: Duration = Duration::from_secs(10);
 
 const WATCHER_START_MAX_MS: u32 = 2000;
 const INITIAL_LISTEN_MS: u32 = 250;
@@ -120,6 +121,10 @@ fn is_headset(model: u16) -> bool {
     matches!(model, 0x200a | 0x201f | 0x202d)
 }
 
+fn is_pro(model: u16) -> bool {
+    matches!(model, 0x200e | 0x2014 | 0x2024 | 0x2027)
+}
+
 /// Supported Apple AirPods model PIDs (`0x2002..=0x2036`):
 /// - `0x2002`: AirPods (1st gen)
 /// - `0x200a`: AirPods Max (Lightning)
@@ -131,25 +136,15 @@ fn is_headset(model: u16) -> bool {
 /// - `0x201b`: AirPods 4 (ANC)
 /// - `0x201f`: AirPods Max (USB-C, code A)
 /// - `0x2024`: AirPods Pro (2nd gen, USB-C)
-/// - `0x2027`: AirPods (3rd gen, MagSafe/USB-C)
+/// - `0x2027`: AirPods Pro (3rd gen)
 /// - `0x202d`: AirPods Max (USB-C, code B)
-/// - `0x2030`: AirPods Pro (next-gen code A)
-/// - `0x2036`: AirPods Pro (next-gen code B)
+/// - `0x2030`, `0x2036`: AirPods (5th gen)
 fn supports_model(model: u16) -> bool {
     is_headset(model)
+        || is_pro(model)
         || matches!(
             model,
-            0x2002
-                | 0x200e
-                | 0x200f
-                | 0x2013
-                | 0x2014
-                | 0x2019
-                | 0x201b
-                | 0x2024
-                | 0x2027
-                | 0x2030
-                | 0x2036
+            0x2002 | 0x200f | 0x2013 | 0x2019 | 0x201b | 0x2030 | 0x2036
         )
 }
 
@@ -619,6 +614,29 @@ struct Observation {
     model: u16,
     batteries: Batteries,
     observed: Instant,
+    close_packets: u8,
+}
+
+// Windows 只配对经典蓝牙时，Pro 的轮换广播地址通常没有独立的 LE 配对记录。
+// 仅允许一副已连接、由 PnP 确认型号且没有已知 LE 地址的 Pro 使用近场读数。
+fn classic_pro_only(groups: &[PairedAirPods], model: u16) -> Option<&PairedAirPods> {
+    let [group] = groups else { return None };
+    (group.model == model
+        && is_pro(model)
+        && matches!(
+            group.addresses.as_slice(),
+            [(_, BluetoothAddressType::Public)]
+        ))
+    .then_some(group)
+}
+
+// shortcut: 信号强度不能证明归属，出现多个同型号广播源时放弃；有配对地址时只走精确匹配。
+fn unique_nearby_address(pending: &[Observation], now: Instant) -> Option<u64> {
+    let mut recent = pending
+        .iter()
+        .filter(|obs| now.saturating_duration_since(obs.observed) <= NEARBY_WINDOW);
+    let candidate = recent.next()?;
+    (candidate.close_packets >= 2 && recent.next().is_none()).then_some(candidate.address)
 }
 
 fn record_latest(slot: &mut Option<Observation>, observation: Observation) {
@@ -664,7 +682,7 @@ impl SharedInbox {
         self.rejected_rpas.push_back((address, now));
     }
 
-    fn record_incoming(&mut self, obs: Observation, addr_type: BluetoothAddressType) -> bool {
+    fn record_incoming(&mut self, mut obs: Observation, addr_type: BluetoothAddressType) -> bool {
         if addr_type == BluetoothAddressType::Random && self.is_rejected(obs.address, obs.observed)
         {
             return false;
@@ -693,7 +711,14 @@ impl SharedInbox {
                     .iter_mut()
                     .find(|item| item.address == obs.address)
                 {
-                    if obs.observed >= existing.observed {
+                    if obs.observed > existing.observed {
+                        if obs.close_packets > 0
+                            && existing.close_packets > 0
+                            && obs.model == existing.model
+                            && obs.observed.duration_since(existing.observed) <= NEARBY_WINDOW
+                        {
+                            obs.close_packets = 2;
+                        }
                         *existing = obs;
                     }
                 } else {
@@ -721,27 +746,31 @@ impl SharedInbox {
                 .and_then(|(_, slot)| slot.take());
             next_matched.push(carried);
         }
-        let mut remaining_unresolved = VecDeque::with_capacity(self.unresolved.len());
+        // 连接对象变化后，旧的未确认广播不能用于新耳机的近场判断。
         while let Some(obs) = self.unresolved.pop_front() {
             if let Some(Route::Known(idx)) =
                 address_route(next_groups, obs.address, BluetoothAddressType::Random)
+                && same_model(next_groups[idx].model, obs.model)
             {
-                if same_model(next_groups[idx].model, obs.model) {
-                    record_latest(&mut next_matched[idx], obs);
-                }
-            } else {
-                remaining_unresolved.push_back(obs);
+                record_latest(&mut next_matched[idx], obs);
             }
         }
         self.groups = next_groups.to_vec();
         self.matched = next_matched;
-        self.unresolved = remaining_unresolved;
     }
 
     fn take_pending(&mut self) -> (Vec<Option<Observation>>, Vec<Observation>) {
         let matched = self.matched.iter_mut().map(Option::take).collect();
         let unresolved = self.unresolved.drain(..).collect();
         (matched, unresolved)
+    }
+
+    fn ready(&self) -> bool {
+        // 初次刷新若只收到一帧近场广播，在原有等待预算内给第二帧留出时间。
+        self.matched.iter().any(Option::is_some)
+            || self.unresolved.iter().any(|obs| {
+                obs.close_packets != 1 || classic_pro_only(&self.groups, obs.model).is_none()
+            })
     }
 }
 
@@ -933,12 +962,17 @@ fn handle_received_advertisement(
         model: message.model,
         batteries: message.batteries,
         observed: Instant::now(),
+        // 至少两次近距离广播，忽略 Windows 的无效 RSSI（-127 或 0）。
+        close_packets: u8::from(
+            args.RawSignalStrengthInDBm()
+                .is_ok_and(|v| (-65..0).contains(&v)),
+        ),
     };
-    let recorded = inbox
+    let ready = inbox
         .lock()
-        .map(|mut state| state.record_incoming(observation, addr_type))
+        .map(|mut state| state.record_incoming(observation, addr_type) && state.ready())
         .unwrap_or(false);
-    if recorded {
+    if ready {
         let _ = packet_event.signal();
     }
 }
@@ -1087,11 +1121,8 @@ impl WatcherSession {
         }
     }
 
-    fn has_pending(&self) -> bool {
-        self.inbox
-            .lock()
-            .map(|s| s.matched.iter().any(Option::is_some) || !s.unresolved.is_empty())
-            .unwrap_or(false)
+    fn ready(&self) -> bool {
+        self.inbox.lock().is_ok_and(|s| s.ready())
     }
 
     fn take_pending(&self) -> (Vec<Option<Observation>>, Vec<Observation>) {
@@ -1222,7 +1253,7 @@ fn resolve_rpa_paired_identity(address: u64, batch: &Batch) -> RpaResolution {
                 let resolved = (|| {
                     let info = device.DeviceInformation().ok()?;
                     if !info.Pairing().ok()?.IsPaired().ok()? {
-                        return None;
+                        return Some(RpaResolution::NotPaired);
                     }
                     let aep_id = info.Id().ok()?.to_string_lossy();
                     if aep_id.is_empty() {
@@ -1230,17 +1261,15 @@ fn resolve_rpa_paired_identity(address: u64, batch: &Batch) -> RpaResolution {
                     }
                     let mac = endpoint_mac(&aep_id);
                     let container = extract_info_container(&info);
-                    Some(ResolvedBleIdentity {
+                    Some(RpaResolution::Paired(ResolvedBleIdentity {
                         aep_id,
                         mac,
                         container,
-                    })
+                    }))
                 })();
                 let _ = device.Close();
-                match resolved {
-                    Some(id) => RpaResolution::Paired(id),
-                    None => RpaResolution::NotPaired,
-                }
+                // 无法读取配对信息不等于未配对，不能据此启用近场回退。
+                resolved.unwrap_or(RpaResolution::Aborted)
             }
             // WinRT returns S_OK with a null result pointer when the RPA is unknown locally.
             Err(e) if e.code() == S_OK => RpaResolution::NotPaired,
@@ -1377,7 +1406,7 @@ impl Monitor {
         }
 
         // When a newly connected AirPods has no cached reading yet, listen briefly on the STA
-        // (waking early as soon as the first Continuity packet arrives or `batch.stop` fires).
+        // (waking early when a reading is ready or `batch.stop` fires).
         let needs_initial_reading = self.tracked.iter().any(|t| t.reading.is_none());
         if needs_initial_reading
             && let Some(session) = &self.watcher
@@ -1385,7 +1414,7 @@ impl Monitor {
         {
             // SAFETY: `session.packet_event` is a live manual-reset event handle.
             let _ = unsafe { ResetEvent(session.packet_event.handle()) };
-            if !session.has_pending() {
+            if !session.ready() {
                 let wait_ms = remaining.as_millis().min(u128::from(INITIAL_LISTEN_MS)) as u32;
                 if wait_ms > 0 {
                     let _ = dispatch_until(
@@ -1405,6 +1434,7 @@ impl Monitor {
             }
 
             let mut groups_dirty = false;
+            let candidate = unique_nearby_address(&unresolved, Instant::now());
             for obs in unresolved {
                 if batch.remaining().is_none() {
                     break;
@@ -1429,7 +1459,16 @@ impl Monitor {
                         }
                     }
                     RpaResolution::NotPaired => {
-                        session.reject_rpa(obs.address, Instant::now());
+                        let Some(group) = classic_pro_only(&effective_groups, obs.model) else {
+                            session.reject_rpa(obs.address, Instant::now());
+                            continue;
+                        };
+                        // 只补本轮缺失值，不记作已验证地址或写入三分钟缓存。
+                        if candidate == Some(obs.address)
+                            && let Some(ov) = to_override(obs.batteries)
+                        {
+                            out.nearby_pro = Some((group.key.clone(), ov));
+                        }
                     }
                     RpaResolution::Aborted => break,
                 }
@@ -1881,6 +1920,93 @@ mod tests {
     }
 
     #[test]
+    fn classic_airpods_pro_needs_one_recent_repeated_nearby_source() {
+        let dev = bt_device("pods", "AirPods Pro", true, &["123456789ABC"]);
+        assert!(PairedAirPods::from_device(&dev, &[]).is_none());
+        let group = |model| {
+            PairedAirPods::from_device(
+                &dev,
+                &[PnpNode {
+                    transport: BtTransport::Classic,
+                    address: dev.macs[0].clone(),
+                    container: None,
+                    airpods_model: Some(model),
+                }],
+            )
+            .unwrap()
+        };
+        for pid in [0x200e, 0x2014, 0x2024, 0x2027] {
+            assert!(classic_pro_only(&[group(pid)], pid).is_some());
+        }
+        assert!(classic_pro_only(&[group(0x2013)], 0x2013).is_none());
+        assert!(classic_pro_only(&[group(0x2014)], 0x2024).is_none());
+        assert!(classic_pro_only(&[group(0x2024), group(0x2024)], 0x2024).is_none());
+        let verified = group(0x2024).with_verified_rpas(&VecDeque::from([0x5A1122334455]));
+        assert!(classic_pro_only(&[verified], 0x2024).is_none());
+
+        let mut inbox = SharedInbox::new(vec![group(0x2024)]);
+        let now = Instant::now();
+        let adv = parse(&pairing(0x2024, 0x20, 0x48, 0x5a)).unwrap();
+        let mut obs = Observation {
+            address: 0x5A1122334455,
+            model: adv.model,
+            batteries: adv.batteries,
+            observed: now,
+            close_packets: 1,
+        };
+        let random = BluetoothAddressType::Random;
+        let candidate = |inbox: &mut SharedInbox, at| {
+            unique_nearby_address(inbox.unresolved.make_contiguous(), at)
+        };
+        assert!(inbox.record_incoming(obs, random));
+        assert!(!inbox.ready());
+        assert_eq!(candidate(&mut inbox, now), None);
+        obs.observed += Duration::from_secs(1);
+        assert!(inbox.record_incoming(obs, random));
+        assert!(inbox.ready());
+        assert_eq!(candidate(&mut inbox, obs.observed), Some(obs.address));
+        let mut readings = Overrides {
+            nearby_pro: Some((
+                inbox.groups[0].key.clone(),
+                to_override(obs.batteries).unwrap(),
+            )),
+            ..Overrides::default()
+        };
+        let base = Arc::new(vec![dev.clone()]);
+        let applied = readings.apply(base.clone());
+        assert_eq!(applied[0].battery, Some(40));
+        assert_eq!(applied[0].parts.unwrap().left.unwrap().battery, 80);
+        assert!(applied[0].approximate);
+        let mut windows = dev.clone();
+        windows.battery = Some(67);
+        assert_eq!(*readings.apply(Arc::new(vec![windows.clone()])), [windows]);
+        readings.by_mac.insert(
+            dev.macs[0].clone(),
+            BtDeviceOverride {
+                battery: Some(73),
+                ..BtDeviceOverride::default()
+            },
+        );
+        assert_eq!(readings.apply(base)[0].battery, Some(73));
+        assert_eq!(
+            candidate(
+                &mut inbox,
+                obs.observed + NEARBY_WINDOW + Duration::from_secs(1)
+            ),
+            None
+        );
+        assert!(inbox.record_incoming(
+            Observation {
+                address: 0x6B1122334455,
+                ..obs
+            },
+            random
+        ));
+        assert_eq!(candidate(&mut inbox, obs.observed), None);
+        assert!(inbox.matched[0].is_none());
+    }
+
+    #[test]
     fn stale_observations_expire_after_fresh_for_window_and_inbox_promotes_rpas() {
         let t0 = Instant::now();
         assert!(is_fresh(t0, t0));
@@ -1898,6 +2024,7 @@ mod tests {
         let obs = Observation {
             address: rpa,
             model: 0x2024,
+            close_packets: 0,
             batteries: Batteries {
                 left: Some(Battery {
                     percent: 90,

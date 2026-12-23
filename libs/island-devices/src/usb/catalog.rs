@@ -11,6 +11,16 @@ pub(crate) const HAUTE_4DS_NAME: &str = "DualSense（Haute 4DS）";
 pub(super) const VGN_V98_PRO_V2: &str = "VGN V98 Pro V2";
 pub(super) const X98_1K: &str = "前行者 X98 (1K)";
 
+// 05AC:024F 也用于苹果有线键盘，发现和电量查询都必须核对完整无线产品名。
+pub(super) fn is_gs3104t_pro_receiver(product_lower: &str) -> bool {
+    matches!(
+        product_lower
+            .strip_prefix("ganss ")
+            .unwrap_or(product_lower),
+        "gs3104t-pro 2.4g" | "gs3104t pro 2.4g" | "gs3104tpro 2.4g"
+    )
+}
+
 // 02D7 与凌豹 Hi87 Pro、106C 与 IPI 极光 65 Pro 共用，发现和读电量使用同一份产品串。
 pub(super) fn x98_receiver_name(vid: u16, pid: u16, product_lower: &str) -> Option<&'static str> {
     match (vid, pid, product_lower) {
@@ -189,7 +199,7 @@ pub(crate) fn identify_receiver(
     } else if (vid, pid) == (0x05AC, 0x024F) {
         let prod = get_product()?;
         let prod = prod.trim();
-        if prod.eq_ignore_ascii_case("GS3104T-PRO 2.4G") {
+        if is_gs3104t_pro_receiver(&prod.to_ascii_lowercase()) {
             GANSS_GS3104T_PRO_RECEIVER
         } else if prod.eq_ignore_ascii_case("ES101T 2.4G") {
             GANSS_ES101T_RECEIVER
@@ -436,16 +446,28 @@ mod tests {
             )
             .is_none()
         );
-        let (name, kind) = identify_receiver(
-            0x05AC,
-            0x024F,
-            || Some(" GS3104T-PRO 2.4g ".into()),
-            || false,
-            || Some(Kind::Keyboard),
-        )
-        .unwrap();
-        assert_eq!(name, GANSS_GS3104T_PRO_RECEIVER);
-        assert_eq!(kind, Kind::Keyboard);
+        let identify = |product: &str| {
+            identify_receiver(
+                0x05AC,
+                0x024F,
+                || Some(product.into()),
+                || false,
+                || Some(Kind::Mouse),
+            )
+        };
+        for product in [
+            " GS3104T-PRO 2.4g ",
+            "GANSS GS3104T PRO 2.4G",
+            "GS3104TPRO 2.4G",
+        ] {
+            assert_eq!(
+                identify(product),
+                Some((GANSS_GS3104T_PRO_RECEIVER.into(), Kind::Keyboard))
+            );
+        }
+        for product in ["GS3104T-PRO", "GS3104T 2.4G", "GS3108T-PRO 2.4G"] {
+            assert_eq!(identify(product), None);
+        }
 
         assert!(
             identify_receiver(0x342D, 0xE554, || Some("NUT108".into()), || false, || None)

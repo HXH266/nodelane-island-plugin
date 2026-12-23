@@ -105,6 +105,11 @@ impl Kind {
         } else if has_word("rk100")
             || has_word("rk100rgb")
             || words.windows(2).any(|w| w == ["rk", "100"])
+            || has_word("z108")
+            || has_word("前行者z108")
+            || has_word("eweadnz108")
+            || has_word("gs3104tpro")
+            || words.windows(2).any(|w| w == ["gs3104t", "pro"])
             || has(&["前行者 x98", "前行者x98", "eweadn x98"])
             || matches!(
                 words.as_slice(),
@@ -586,6 +591,14 @@ mod tests {
             (Source::Paired, "X98 BT1", "", "keyboard"),
             (Source::Paired, "EWEADN X98 Pro", "", "keyboard"),
             (Source::Paired, "X98", "Phone.SmartPhone", "phone"),
+            (Source::Paired, "Z108", "", "keyboard"),
+            (Source::Paired, "前行者Z108", "", "keyboard"),
+            (Source::Paired, "EWEADN Z108 BT3", "Input", "keyboard"),
+            (Source::Paired, "Z108", "Phone.SmartPhone", "phone"),
+            (Source::Paired, "Z1080", "", "bluetooth"),
+            (Source::Paired, "GS3104T PRO", "", "keyboard"),
+            (Source::Paired, "GANSS GS3104T-PRO BT1", "", "keyboard"),
+            (Source::Paired, "GS3104T PROXY", "", "bluetooth"),
             (Source::Paired, "Xbox Wireless Controller", "", "gamepad"),
             (Source::Paired, "GAMESIR-T4 pro", "", "gamepad"),
             (Source::Paired, "GameSir Nova Lite", "", "gamepad"),
