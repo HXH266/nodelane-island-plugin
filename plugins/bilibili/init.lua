@@ -3,7 +3,7 @@
 @id          bilibili
 @name        哔哩哔哩
 @description 扫码登录 B 站，查看等级、经验和未读消息详情，支持每日签到
-@version     0.1.14
+@version     0.1.16
 @author      NodeLane
 @api         1
 @min_host    0.4.4
@@ -58,6 +58,13 @@ end
 local noface = bili.noface()
 local empty = portrait(noface)
 local small, large = avatar(noface, 22), avatar(noface, 56)
+local vip_icon = "bilibili.store/big-vip.png"
+local vip_thumb = ui.image(vip_icon, { size = 13, corner = 0 })
+local vip_large = ui.image(vip_icon, { size = 22, corner = 0 })
+
+local function corner_badge(photo, icon)
+    return ui.zstack { align = "end", photo, ui.vstack { ui.spacer(), icon } }
+end
 
 local function image_url(face)
     -- 只加载 B 站图片域；协议相对地址和旧 HTTP 地址均强制使用 HTTPS。
@@ -79,18 +86,14 @@ local function sender(state, key, row, size)
     local people, images = senders(row), {}
     for i, user in ipairs(people) do
         local photo = state.faces and state.faces[user.face] or empty
-        if #people == 1 then return size == 30 and photo.thumb or avatar(photo.bytes, size) end
+        if #people == 1 then
+            local image = size == 30 and photo.thumb or avatar(photo.bytes, size)
+            if row.vip ~= 1 or size == 20 then return image end
+            return corner_badge(image, size == 30 and vip_thumb or vip_large)
+        end
         images[i] = { src = { bytes = photo.bytes } }
     end
     return ui.avatar_group(images, { key = "likers:" .. row.id, size = size, limit = 3, shrink = false })
-end
-
-local function username(name, vip, key, mini)
-    local title = ui.text(name, { key = key, style = mini and "label" or "title" })
-    if vip ~= 1 then return title end
-    local tag = mini and ui.text("大会员", { color = pink, style = "caption", shrink = false })
-        or p.chip { key = "vip", text = "大会员", color = pink }
-    return ui.hstack { spacing = 6, title, tag }
 end
 
 local function badge(n, quiet)
@@ -172,12 +175,16 @@ local function recount()
 end
 
 local function read(key, row)
-    local box = s.boxes[key]
     if row then row.unread = false
     else
-        box.cleared = true
-        box.extra = 0
-        for _, r in ipairs(box) do r.unread = false end
+        -- 首页只清计入总数的分类，保留已关闭分类的历史未读。整批只存档一次。
+        for id, n in pairs(s.counts) do
+            if n > 0 and (not key or key == id) then
+                local box = s.boxes[id]
+                box.cleared, box.extra = true, 0
+                for _, r in ipairs(box) do r.unread = false end
+            end
+        end
     end
     dismiss()
     recount()
@@ -266,7 +273,7 @@ local function detail(state)
     if row.quote ~= "" then body = body .. "\n原文：" .. row.quote end
     local photo = sender(state, key, row, 30)
     local header = ui.vstack { align = "start", spacing = 2,
-        username(row.author, row.vip, "title"),
+        ui.text(row.author, { key = "title", style = "title" }),
         ui.text(state.open_failed and "无法打开浏览器" or label .. " · " .. stamp(row), { style = "subtitle", color = muted }),
     }
     if photo then header = ui.hstack { spacing = 8, photo, header } end
@@ -292,7 +299,7 @@ local function message_list(state, entries, first, in_alert)
         local content = ui.hstack { spacing = 8, padding = { x = 8 }, frame = { w = "fill" },
             sender(state, item[1], row, 30) or glyph(item, 18),
             ui.vstack { align = "start", spacing = 1, frame = { w = "fill" },
-                username(title, row.vip, nil, true), ui.text(row.text, { style = "caption", color = muted }) },
+                ui.text(title, { style = "label" }), ui.text(row.text, { style = "caption", color = muted }) },
             ui.text(item[2], { style = "caption", color = item[4], shrink = false }),
         }
         rows[#rows + 1] = ui.button(content, function()
@@ -344,7 +351,7 @@ local function message_pages(state, home)
     return #pages > 1 and ui.pager(pages) or pages[1]
 end
 
--- 头像和账号信息分属两个槽位，分别铺满点击区，右侧的刷新和签到独立响应。
+-- 头像与账号信息各自铺满点击区，右侧操作独立响应。
 local function home_link(key, content)
     return ui.button(content, function() open("home") end, { key = key, frame = { w = "fill", h = 56 },
         accent = "#FFFFFF00", accessible_name = "打开哔哩哔哩官网" })
@@ -361,8 +368,9 @@ local function overview(state, total)
         or (state.muted and "消息提醒已关闭")
         or (state.uncertain and ("启动读数不全 · " .. unread .. " 条未读"))
         or (unread > 0 and unread .. " 条未读消息" or "暂无未读消息")
-    local reload = ui.button(ui.symbol("Refresh", { size = 16 }), refresh,
-        { key = "refresh", accessible_name = "刷新消息", loading = state.syncing })
+    local reload = ui.button(ui.symbol("Refresh", { size = item and 16 or 14 }), refresh,
+        { key = "refresh", accessible_name = "刷新消息", loading = state.syncing,
+            frame = not item and { w = 30, h = 26 } or nil })
     if item then
         local bottom = message_pages(state)
         local title = p.titles(item[2], summary)
@@ -388,22 +396,28 @@ local function overview(state, total)
             ui.text(title, { style = "subtitle", color = n > 0 and "#FFFFFF" or muted }),
         }
     end
-    local mark = state.signed and ui.text("已签到", { style = "subtitle", color = "#53DDB2" })
-        or ui.button(ui.text("签到", { color = pink }), sign, { key = "sign", frame = { w = 44, h = 36 },
+    local sign_frame = { w = 48, h = 26 }
+    local mark = state.signed and ui.zstack { frame = sign_frame, ui.text("已签到", { style = "subtitle", color = "#53DDB2" }) }
+        or ui.button(ui.text("签到", { style = "subtitle", color = pink }), sign, { key = "sign", frame = sign_frame,
             accessible_name = "今日签到", loading = state.signing, accent = pink })
+    local read_all = ui.button(ui.hstack { spacing = 4,
+        ui.symbol("Check", { size = 13 }), ui.text("全部已读", { style = "subtitle", color = "#FFFFFF" }),
+    }, function() read(); publish() end, { key = "read:all", frame = { w = 84, h = 26 },
+        disabled = unread == 0, accessible_name = "将全部消息标为已读" })
     local exp = state.exp and ("经验 " .. state.exp .. (state.next_exp and " / " .. state.next_exp or ""))
     local progress = (state.level or exp) and ui.hstack { spacing = 8,
         state.level and ui.text("Lv." .. state.level, { style = "label", color = "#FFBE55", shrink = false }),
         exp and ui.text(exp, { style = "label", color = muted }),
     }
+    local face = state.large or large
     return { size = "l",
-        leading = home_link("avatar", state.large or large),
+        leading = home_link("avatar", state.vip == 1 and corner_badge(face, vip_large) or face),
         center = home_link("account", ui.vstack { align = "start", spacing = progress and 1 or 3, frame = { w = "fill" },
-            username(state.name or "哔哩哔哩", state.vip, "name"),
+            ui.text(state.name or "哔哩哔哩", { key = "name", style = "title" }),
             progress,
             ui.text(summary, { key = "summary", style = "subtitle", color = muted }),
         }),
-        trailing = ui.hstack { spacing = 8, reload, mark },
+        trailing = ui.vstack { spacing = 4, ui.hstack { spacing = 6, reload, mark }, read_all },
         bottom = message_pages(state, ui.hstack(row)),
     }
 end
@@ -456,17 +470,16 @@ local function notification(state, fresh)
     local key, _, icon, color = unpack(item)
     local leading, bottom, size
     local photo = sender(state, key, row, 56)
-    if key == "like" then
+    -- 大会员角标占用右下角时，消息类型由副标题说明。
+    if key == "like" or row.vip == 1 then
         leading = photo
     elseif photo then
-        leading = ui.zstack { align = "end", photo,
-            ui.vstack { ui.spacer(), ui.zstack {
-                ui.progress(1, { color = "#000000", frame = { w = 24, h = 24 } }),
-                ui.progress(1, { color = color, frame = { w = 20, h = 20 } }),
-                key == "at" and ui.text("@", { style = "metric", color = "#210911" })
-                    or ui.symbol(icon, { size = 13, color = "#071928" }),
-            } },
-        }
+        leading = corner_badge(photo, ui.zstack {
+            ui.progress(1, { color = "#000000", frame = { w = 24, h = 24 } }),
+            ui.progress(1, { color = color, frame = { w = 20, h = 20 } }),
+            key == "at" and ui.text("@", { style = "metric", color = "#210911" })
+                or ui.symbol(icon, { size = 13, color = "#071928" }),
+        })
     else leading = p.badge(icon, color) end
     local sub = verbs[key] .. " · " .. (count > 1 and ("共 " .. count .. " 条") or stamp(row))
     if key == "like" then
@@ -482,18 +495,20 @@ local function notification(state, fresh)
         bottom = ui.text(row.text, { style = "subtitle", color = "#FFFFFF", lines = 2 })
     end
     return { channel = key, accent = color, on_click = function() open(key, row) end, view = {
-        compact = { leading = ui.hstack { spacing = 6, sender(state, key, row, 20) or glyph(item, 16), username(row.author, row.vip, nil, true) },
+        compact = { leading = ui.hstack { spacing = 6, sender(state, key, row, 20) or glyph(item, 16),
+                ui.text(row.author, { style = "label" }),
+                row.vip == 1 and ui.text("大会员", { color = pink, style = "caption", shrink = false }) or nil },
             trailing = ui.text(key == "like" and ("赞了「" .. row.text .. "」") or row.text, { color = color }) },
         expanded = { size = size, leading = leading, bottom = bottom,
             center = ui.vstack { align = "start", spacing = 2,
-                username(row.author, row.vip, "title"), ui.text(sub, { style = "subtitle", color = muted }) },
+                ui.text(row.author, { key = "title", style = "title" }), ui.text(sub, { style = "subtitle", color = muted }) },
             trailing = ui.button(ui.symbol("Check", { size = 16 }), function() read(key, row); publish() end,
                 { key = "read:" .. row.id, accessible_name = "标为已读" }) },
     } }
 end
 
 island.preview(function(r)
-    local sample = { name = "晚风放映室", level = 5, exp = 16380, next_exp = 28800,
+    local sample = { name = "晚风放映室", vip = 1, level = 5, exp = 16380, next_exp = 28800,
         counts = { at = 2, whisper = 3, like = 7 }, signed = true, boxes = {} }
     local examples = {
         at = { "栗子同学", "@晚风放映室 快看，最后一帧有彩蛋！" },
@@ -554,7 +569,7 @@ local function stop()
     token, s = nil, { counts = {} }
 end
 
-local function request(id, url, done, source, buvid)
+local function request(id, url, done, source, device)
     local job, headers = {}, { Referer = source and "https://message.bilibili.com/" or "https://www.bilibili.com/" }
     -- 扫码、头像不带 Cookie。其余请求只发往下方固定的 B 站地址，HTTP 模块禁止自动跳转。
     local image = id == "avatar" or id:match("^portrait:")
@@ -564,9 +579,11 @@ local function request(id, url, done, source, buvid)
     if id == "reward" or id == "exp" then
         headers.Origin, headers.Referer = "https://account.bilibili.com", "https://account.bilibili.com/account/home"
     end
-    if s.signing and s.uid and (id == "home" or id == "nav") then
-        headers.Cookie = headers.Cookie .. "; DedeUserID=" .. s.uid
-        if buvid then headers.Cookie = headers.Cookie .. "; buvid3=" .. buvid end
+    if id == "home" or device then
+        -- 同一轮签到的导航、任务和经验流水共用会话，设备信息不发给消息接口。
+        headers.Cookie = headers.Cookie .. "; DedeUserID=" .. s.uid .. (device or "")
+        headers["Accept-Language"] = "zh-CN,zh;q=0.9"
+        headers.Accept = id == "home" and "text/html" or "application/json, text/plain, */*"
     end
     jobs[id] = job
     local function receive(reply, err)
@@ -664,7 +681,7 @@ local function profile(check)
     if check then s.signing, s.error = true, nil end
     if jobs.nav then return end
     local day = today()
-    local visited, on_nav
+    local device, on_nav
     local function finish(issue)
         s.signing, s.retry, s.error = false, nil, nil
         if day == today() then
@@ -672,38 +689,57 @@ local function profile(check)
             else s.signed = day end
         end
         publish()
-        -- 补访首页时的导航早于奖励结算，确认成功后再读取实际经验和等级。
-        if visited and s.signed == day then profile(false) end
+        -- 导航可能早于奖励结算，确认后再读取实际经验和等级。
+        if s.signed == day then profile(false) end
     end
     local function failed(r, status, timeout)
         finish("签到 · " .. problem(r, status, timeout))
     end
-    local function visit()
-        visited = true
-        request("home", "https://www.bilibili.com/", function(cookies, status, timeout)
+    -- 参考 BiliBiliToolPro 的 SetCookies → LoginByCookie → GetDailyTaskStatus。
+    local function login()
+        request("home", "https://www.bilibili.com/", function(cookies, status)
             if day ~= today() then return finish() end
-            if status ~= 200 then return failed({}, status, timeout) end
-            -- 按主站首页的加载顺序请求导航。只沿用首页签发的设备标识，不保存或转发其他 Cookie。
-            local buvid
-            for _, line in ipairs(cookies) do
-                local value = line:match("^buvid3=([^;]+)")
-                if value and #value <= 128 and value:match("^[%w_%-]+$") then buvid = value end
+            -- 首页仅用于补齐设备信息，失败仍用原会话登录。禁止覆盖扫码凭据或转发任意 Cookie。
+            device = ""
+            if status == 200 then
+                local values = {}
+                for _, line in ipairs(cookies) do
+                    local name, value = line:match("^([%w_]+)=([^;]*)")
+                    if name then values[name] = value end
+                end
+                for _, name in ipairs({ "buvid3", "buvid4", "b_nut" }) do
+                    local value = values[name]
+                    if value and #value <= 256 and value:match("^[%w_%%%.%-]+$") then
+                        device = device .. "; " .. name .. "=" .. value
+                    end
+                end
             end
-            request("nav", api .. "web-interface/nav", on_nav, nil, buvid)
+            request("nav", api .. "web-interface/nav", on_nav, nil, device)
         end)
     end
-    local function reward()
+    local function reward(recheck)
         if day ~= today() then return finish() end
         request("reward", api .. "member/web/exp/reward", function(r, status, timeout)
             if day ~= today() or r.signed == 1 then return finish() end
+            -- 登录结算有延迟，未完成或临时断线时只复查一次，退出账号时取消。
+            if not recheck and (r.signed == 0 or not status or status == 502 or status == 503 or status == 504) then
+                local job = {}
+                jobs.reward = job
+                local timer = island.after(5000, function()
+                    if jobs.reward ~= job then return end
+                    jobs.reward = nil
+                    reward(true)
+                end)
+                job.stop = function() timer:cancel() end
+                return
+            end
             if r.signed ~= 0 then return failed(r, status, timeout) end
-            if not visited then return visit() end
             request("exp", api .. "member/web/exp/log", function(log, http_status, timed_out)
                 if log.code ~= 0 then return failed(log, http_status, timed_out) end
                 if log.login_date == day then return finish() end
                 finish("签到未确认，请稍后重试")
-            end)
-        end)
+            end, nil, device)
+        end, nil, device)
     end
     function on_nav(nav, status, timeout)
         if nav.name and nav.uid then
@@ -727,17 +763,12 @@ local function profile(check)
         elseif not s.uid then s.sync_issue, s.syncing = "账号 · " .. problem(nav, status, timeout), false end
         if not s.signing then return publish() end
         if not nav.name or not nav.uid then return failed(nav, status, timeout) end
-        if not visited then return reward() end
-        -- 登录结算是异步的。每次只补访一次，退出或切换账号时一起取消复查。
-        local job = {}
-        jobs.reward = job
-        local timer = island.after(5000, function()
-            if jobs.reward ~= job then return end
-            jobs.reward = nil
-            reward()
-        end)
-        job.stop = function() timer:cancel() end
+        if device then return reward() end
+        -- 启动时先确认账号，消息同步不必等待签到；普通刷新期间点签到也从这里接续。
+        publish()
+        login()
     end
+    if check and s.uid then return login() end
     request("nav", api .. "web-interface/nav", on_nav)
 end
 

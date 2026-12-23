@@ -38,7 +38,7 @@ assert(not bad.level and not bad.exp and not bad.next_exp)
 assert(not bili.decode('{"code":0,"data":{"at":-3,"like":0}}').at)
 assert(not bili.decode('{"code":0,"data":{"follow_unread":3}}').whisper)
 assert(not bili.decode('{"code":0,"data":{"code":0,"url":"https://example.invalid/?SESSDATA=test"}}').session)
-local now, pending, late, opened, visited = 1700000000, {}, {}
+local now, pending, late, opened, visited, device = 1700000000, {}, {}
 local archive = {}
 bili.archive = function(uid, data)
     assert(uid == "555" or uid == "666")
@@ -77,9 +77,10 @@ island.on("step", function(input)
         elseif id == "settle" then now = now + 5; done()
         elseif data == "timeout" then done(nil, "timeout")
         elseif id == "home" then
-            visited = true
+            device = "; buvid3=test-device; buvid4=test%3D%3D; b_nut=1700000000"
             done({ status = 200, body = "<html></html>", set_cookies = {
-                "SESSDATA=ignored; Path=/", "buvid3=test-device; Path=/", "sid=ignored; Path=/" } })
+                "SESSDATA=ignored; Path=/", "buvid3=old; Path=/", "b_nut=1700000000; Path=/",
+                "buvid4=test%3D%3D; Path=/", "buvid3=test-device; Path=/", "sid=ignored; Path=/" } })
         elseif id == "poll" and data == "cookies" then
             -- 没有跨域回跳链接，凭据位于第一条响应头，末尾还有其他 Cookie。
             done({ status = 200, body = '{"code":0,"data":{"code":0,"url":""}}',
@@ -103,11 +104,10 @@ return { request_async = function(req, callback)
         local session = "SESSDATA=test%2Csession*01"
         if id == "home" then
             assert(not req.follow_redirects and req.headers.Cookie == session .. "; DedeUserID=555")
-        elseif id == "nav" and visited then
-            assert(req.headers.Cookie == session .. "; DedeUserID=555; buvid3=test-device")
-            visited = false
-        elseif id == "nav" then
-            assert(req.headers.Cookie == session or req.headers.Cookie == session .. "; DedeUserID=555")
+            visited, device = true, ""
+        elseif (id == "nav" and visited) or id == "reward" or id == "log" then
+            assert(not req.follow_redirects and req.headers.Cookie == session .. "; DedeUserID=555" .. device)
+            if id == "nav" then visited = false end
         else
             assert(req.headers.Cookie == session)
         end
@@ -126,6 +126,13 @@ fn files(live: bool) -> Fixture {
     let f = Fixture::new();
     let mock = (!live).then(|| [AVATAR, HTTP].concat());
     f.install_with_http("bilibili", mock.as_deref());
+    let assets = f.dir.join("plugins/bilibili.store");
+    fs::create_dir(&assets).unwrap();
+    fs::copy(
+        "../../plugins/bilibili/assets/big-vip.png",
+        assets.join("big-vip.png"),
+    )
+    .unwrap();
     let libs = ["bilibili"];
     f.install_modules(&cdylib::build(&libs, false), &libs);
     f
@@ -519,6 +526,47 @@ fn photo(layout: &Layout, side: u32) -> bool {
 }
 
 #[test]
+fn read_all_clears_visible_counts_and_rows_but_keeps_hidden_and_new_messages() {
+    let f = signed_in();
+    let mut host = f.start();
+    step(&host, NAV);
+    step(&host, FEED);
+    step(&host, DM);
+    lists(&host, &[]);
+    let mut cfg = host.plugins()[0].settings.clone();
+    cfg.insert("like".into(), false.into());
+    // SAFETY: 只在隔离夹具内切换分类，不更换账号或模块。
+    unsafe { host.update_settings("bilibili", cfg.clone(), None) }.unwrap();
+    step(&host, "absent like");
+    lists(&host, &["like skip"]);
+    step(&host, "tick 120");
+    let mixed = lists(&host, &[AT, REPLY, "like skip"]);
+    alert(&mixed, "new");
+    let home = snapshot(&mixed, "7 条未读消息");
+    assert!(has(&home, "全部已读"));
+    click(&host, &home, "read:all");
+    let cleared = step(&host, "absent unread");
+    let home = snapshot(&cleared, "暂无未读消息");
+    assert!(!inbox(&cleared).active && has(&home, "小林") && has(&home, "南风"));
+    assert!(cleared.iter().any(|c| matches!(c, HostCommand::Dismiss(_))));
+    assert!(home.primitives.iter().any(|p| {
+        p.id == NodeId::Stable(Identity::Key("read:all".into()))
+            && matches!(&p.paint, Paint::Button(b) if b.disabled)
+    }));
+    cfg.insert("like".into(), true.into());
+    // SAFETY: 恢复夹具中的点赞开关，检查原有未读仍可见。
+    unsafe { host.update_settings("bilibili", cfg, None) }.unwrap();
+    snapshot(&step(&host, "absent unread"), "1 条未读消息");
+    lists(&host, &[AT, REPLY]);
+    step(&host, "tick 60");
+    let reply = REPLY.replace("1700000070", "1700000180");
+    let next = lists(&host, &[AT, &reply]);
+    alert(&next, "reply");
+    snapshot(&next, "2 条未读消息");
+    assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
+}
+
+#[test]
 fn quiet_likes_keep_unread_without_alerts_or_dock_activity() {
     let f = signed_in();
     let mut host = f.start();
@@ -690,7 +738,7 @@ fn sender_photos_vip_and_links_recover_without_losing_a_delayed_dm() {
     );
     let (_, fallback) = alert(&added, "at");
     // 自己的头像是 1×1 PNG；对方头像到达前必须是哔哩哔哩的空头像。
-    assert!(photo(&fallback, 180) && has(&fallback, "大会员"));
+    assert!(photo(&fallback, 180) && photo(&fallback, 64));
     let updated = step(&host, "b.jpg@128w_128h_1c.jpg png");
     let (a, view) = alert(&updated, "at");
     assert!(photo(&view, 1) && has(&view, "小林"));
@@ -725,7 +773,7 @@ fn sender_photos_vip_and_links_recover_without_losing_a_delayed_dm() {
         r#"cards {"code":0,"data":{"123":{"name":"海盐","face":"https://i2.hdslb.com/bfs/face/c.jpg","vip":{"type":2,"status":0}}}}"#,
     );
     let (_, view) = alert(&commands, "whisper");
-    assert!(has(&view, "[图片]") && !has(&view, "大会员") && photo(&view, 180));
+    assert!(has(&view, "[图片]") && !photo(&view, 64) && photo(&view, 180));
     let updated = step(&host, "c.jpg@128w_128h_1c.jpg png");
     assert!(photo(&alert(&updated, "whisper").1, 1));
     let home = snapshot(&updated, "7 条未读消息");
@@ -769,7 +817,7 @@ fn system_dm_uses_session_profile_and_repairs_saved_rows_without_replaying() {
         r#"cards {"code":0,"data":{"123":{"name":"同号用户","face":"//i0.hdslb.com/bfs/face/user.png","vip":true}}}"#,
     );
     let old = snapshot(&step(&host, "user.png@128w_128h_1c.jpg png"), "•  同号用户");
-    assert!(photo(&old, 1) && has(&old, "大会员"));
+    assert!(photo(&old, 1) && photo(&old, 64));
     click(&host, &old, "whisper");
     let first = snapshot(&step(&host, "absent unread"), "同号用户");
     assert!(has(&first, "社区公告") && has(&first, "1 条未读消息"));
@@ -778,7 +826,7 @@ fn system_dm_uses_session_profile_and_repairs_saved_rows_without_replaying() {
     step(&host, "tick 60");
     let missing = SESSION.replace(r#""last_msg""#, r#""system_msg_type":5,"last_msg""#);
     let fallback = snapshot(&lists(&host, &[&missing]), "•  UID 123");
-    assert!(!photo(&fallback, 1) && !has(&fallback, "大会员"));
+    assert!(!photo(&fallback, 1) && !photo(&fallback, 64));
     step(&host, "tick 60");
 
     // 会话序号没变，单凭会话资料修复一条已读和一条未读，不重拉正文、不重复提醒。
@@ -825,7 +873,7 @@ fn system_dm_uses_session_profile_and_repairs_saved_rows_without_replaying() {
     );
     step(&host, "absent cards");
     let (_, view) = alert(&added, "whisper");
-    assert!(has(&view, "社区中心") && has(&view, "新活动") && !has(&view, "大会员"));
+    assert!(has(&view, "社区中心") && has(&view, "新活动") && !photo(&view, 64));
     let loaded = step(&host, "new.png@128w_128h_1c.jpg png");
     assert!(photo(&alert(&loaded, "whisper").1, 1));
     click(&host, &snapshot(&loaded, "5 条未读消息"), "whisper");
@@ -849,7 +897,7 @@ fn reply_photo_recovers_and_survives_relogin_with_quote_and_comment_link() {
         .replace(r#""source_content""#, r#""uri":"//www.bilibili.com/video/BV123","source_id":85,"source_content""#);
     let first = lists(&host, &[&reply]);
     let (_, view) = alert(&first, "reply");
-    assert!(has(&view, "大会员") && photo(&view, 180));
+    assert!(photo(&view, 64) && photo(&view, 180));
     step(&host, "absent cards");
     step(&host, "r.jpg@128w_128h_1c.jpg timeout");
     step(&host, "tick 60");
@@ -868,7 +916,7 @@ fn reply_photo_recovers_and_survives_relogin_with_quote_and_comment_link() {
     let restored = snapshot(&step(&host, "r.jpg@128w_128h_1c.jpg png"), "7 条未读消息");
     click(&host, &restored, "row:reply:34:85");
     let detail = snapshot(&step(&host, "absent unread"), "在片尾\n原文：求时间点");
-    assert!(has(&detail, "大会员") && has(&detail, "南风") && photo(&detail, 1));
+    assert!(photo(&detail, 64) && has(&detail, "南风") && photo(&detail, 1));
     follow(&host, &detail, "南风");
     step(&host, "opened https://www.bilibili.com/video/BV123#reply85");
     assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
@@ -904,7 +952,7 @@ fn startup_overlap_alerts_only_for_new_rows_and_backfills_late_reply_profiles() 
     let home = snapshot(&step(&host, "d.jpg@128w_128h_1c.jpg png"), "7 条未读消息");
     click(&host, &home, "reply");
     let rows = snapshot(&step(&host, "absent unread"), "暂无未读消息");
-    assert!(has(&rows, "南风") && has(&rows, "大会员") && photo(&rows, 1));
+    assert!(has(&rows, "南风") && photo(&rows, 64) && photo(&rows, 1));
     assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
 }
 
@@ -1092,7 +1140,10 @@ fn scroll_history(host: &PluginHost) {
     let dock = stage.frame().blobs[0].contour.center;
     stage.handle(Input::Move(dock), now);
     settle(&mut stage, &mut now);
-    assert!(stage.reading_owner().is_none(), "竖排悬停不应重复弹出头像");
+    assert!(
+        stage.reading_owners().next().is_none(),
+        "竖排悬停不应重复弹出头像"
+    );
     stage.handle(Input::Down(dock, Gesture::Left), now);
     stage.handle(Input::Up(dock), now);
     settle(&mut stage, &mut now);
@@ -1216,11 +1267,17 @@ fn recent_inbox_keeps_delayed_and_long_messages_separate_from_the_baseline() {
     assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
 }
 
-fn visit_when_unsigned(host: &PluginHost) {
-    step(host, NAV);
-    assert!(step(host, UNSIGNED).is_empty());
+fn login_before_reward(host: &PluginHost) {
+    step(host, "absent nav");
+    step(host, "absent reward");
     step(host, "home");
+    step(host, "absent reward");
     step(host, NAV);
+}
+
+fn wait_for_reward(host: &PluginHost) {
+    login_before_reward(host);
+    assert!(step(host, UNSIGNED).is_empty());
     step(host, "absent reward");
 }
 
@@ -1236,23 +1293,27 @@ fn account_header_opens_home_and_settled_reward_updates_experience() {
     step(&host, DM);
     let home = snapshot(&lists(&host, &[]), "经验 28795 / 28800");
     let avatar = button(&home, "avatar");
-    assert!(home.primitives.iter().any(|p| {
-        matches!(p.paint, Paint::Image(..)) && p.parent_button.as_ref() == Some(&avatar.id)
-    }));
+    let images: Vec<_> = home
+        .primitives
+        .iter()
+        .filter(|p| {
+            matches!(p.paint, Paint::Image(..)) && p.parent_button.as_ref() == Some(&avatar.id)
+        })
+        .collect();
+    let [face, badge] = images.as_slice() else {
+        panic!("大会员头像应包含头像和角标")
+    };
+    assert!(!has(&home, "大会员") && badge.rect.width < face.rect.width);
+    assert_eq!(badge.rect.right(), face.rect.right());
+    assert_eq!(badge.rect.bottom(), face.rect.bottom());
     click(&host, &home, "avatar");
     let mut home = snapshot(&step(&host, "opened home"), "6 条未读消息");
-    for label in [
-        "晚风",
-        "大会员",
-        "Lv.5",
-        "经验 28795 / 28800",
-        "6 条未读消息",
-    ] {
+    for label in ["晚风", "Lv.5", "经验 28795 / 28800", "6 条未读消息"] {
         follow(&host, &home, label);
         home = snapshot(&step(&host, "opened home"), "6 条未读消息");
     }
     click(&host, &home, "sign");
-    visit_when_unsigned(&host);
+    wait_for_reward(&host);
     step(&host, "settle");
     step(&host, SIGNED);
     let settled = step(
@@ -1261,6 +1322,7 @@ fn account_header_opens_home_and_settled_reward_updates_experience() {
     );
     let home = snapshot(&settled, "经验 28800");
     assert!(has(&home, "Lv.6") && has(&home, "已签到"));
+    assert!(!photo(&home, 64));
     assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
 }
 
@@ -1271,19 +1333,19 @@ fn manual_sign_waits_for_settlement_and_ignores_cancelled_or_previous_day_result
     let card = snapshot(&step(&host, NAV), "签到");
     step(&host, "absent reward");
     click(&host, &card, "sign");
-    visit_when_unsigned(&host);
+    wait_for_reward(&host);
     relogin(&mut host);
     step(&host, "!settle");
     step(&host, "absent reward");
 
     let card = snapshot(&step(&host, NAV), "签到");
     click(&host, &card, "sign");
-    visit_when_unsigned(&host);
+    wait_for_reward(&host);
     step(&host, "settle");
     step(&host, "tick 64000");
     let card = snapshot(&step(&host, SIGNED), "签到");
     click(&host, &card, "sign");
-    visit_when_unsigned(&host);
+    wait_for_reward(&host);
     step(&host, "settle");
     snapshot(&step(&host, SIGNED), "已签到");
     step(&host, "absent log");
@@ -1304,12 +1366,17 @@ fn sign_distinguishes_request_errors_and_accepts_todays_login_reward() {
         (r#"reward {"code":0,"data":{}}"#, "签到 · 响应异常"),
     ] {
         click(&host, &card, "sign");
-        step(&host, NAV);
+        login_before_reward(&host);
+        if reply == "reward timeout" {
+            step(&host, reply);
+            step(&host, "settle");
+        }
         card = snapshot(&step(&host, reply), reason);
         step(&host, "absent home");
+        step(&host, "absent settle");
     }
     click(&host, &card, "sign");
-    visit_when_unsigned(&host);
+    wait_for_reward(&host);
     step(&host, "settle");
     step(&host, UNSIGNED);
     let result = step(
@@ -1332,7 +1399,9 @@ fn local_history_recovers_after_timeout_and_survives_settings_and_account_change
     let mut host = f.start();
     step(&host, NAV);
     step(&host, "a.jpg@128w_128h_1c.jpg timeout");
+    login_before_reward(&host);
     step(&host, SIGNED);
+    step(&host, NAV);
     step(&host, "absent home");
     step(&host, DM);
     step(&host, FEED);
@@ -1419,7 +1488,9 @@ fn local_history_recovers_after_timeout_and_survives_settings_and_account_change
     let restored = snapshot(&lists(&host, &[AT, LIKE, &next]), "2 条未读消息");
     click(&host, &restored, "whisper");
     snapshot(&step(&host, "absent unread"), "周六看展吗？");
+    login_before_reward(&host);
     step(&host, SIGNED);
+    step(&host, NAV);
     cfg.insert("whisper".into(), false.into());
     // SAFETY: 当前代只热应用开关，不更换代码或模块。
     unsafe { host.update_settings("bilibili", cfg, None) }.unwrap();
@@ -1427,7 +1498,7 @@ fn local_history_recovers_after_timeout_and_survives_settings_and_account_change
     lists(&host, &[AT, LIKE, "get_sessions skip"]);
     // 起始时间为北京时间 06:13:20；本地时区不影响午夜判定。
     step(&host, "tick 64000");
-    visit_when_unsigned(&host);
+    wait_for_reward(&host);
     step(&host, "tick 60");
     step(&host, "absent nav");
     step(&host, "settle");
@@ -1443,6 +1514,8 @@ fn local_history_recovers_after_timeout_and_survives_settings_and_account_change
     step(&host, "tick 60");
     step(&host, "absent nav");
     click(&host, &snapshot(&failed, "签到未确认，请稍后重试"), "sign");
+    // 首页不可达时仍可从原登录会话确认任务。
+    step(&host, "home timeout");
     step(&host, NAV);
     snapshot(&step(&host, SIGNED), "已签到");
     assert!(
