@@ -1,10 +1,14 @@
 ---@meta island.mail
 
+---@alias IslandMailCategory "primary"|"social"|"promotions"|"updates"|"forums"
+
 ---@class IslandMailOptions
 ---@field host string # IMAP 服务器名，不含协议或端口。
 ---@field port? integer # 直接 TLS，默认 993。
 ---@field user string # 服务商要求的登录名。
 ---@field password string # 只在发起连接时从凭据槽取用。
+---@field provider? string # 指定 categories 时必填，目前支持 "gmail"（imap.gmail.com）。
+---@field categories? IslandMailCategory[] # 非空、无重复，匹配任一分类。省略或全选表示不限制分类。
 ---@field timeout_ms? integer # 每轮总时限，默认 10000。
 
 ---@class IslandMailMessage
@@ -54,12 +58,13 @@ function job:close() end
 ---@class IslandMailInbox
 ---@field [integer] IslandMailMessage
 ---@field validity integer # UIDVALIDITY 变化后，旧 UID 全部失效。
+---@field high integer # 整箱 UIDNEXT - 1；限定分类时可回查末封 UID，无法取得水位时为 0。
 
 ---@class IslandMailSession
 local session = {}
 
 ---收到 island.mail.ready 后取结果。未完成时无返回值；事件可能丢失，需设兜底定时器。
----@return IslandMailInbox? inbox, "network"|"proxy"|"tls"|"timeout"|"auth"|"mailbox"|"mark_read"|"protocol"|"unavailable"|"closed"|nil err
+---@return IslandMailInbox? inbox, "network"|"proxy"|"tls"|"timeout"|"auth"|"mailbox"|"category"|"mark_read"|"protocol"|"unavailable"|"closed"|nil err
 function session:poll() end
 
 ---上一轮结果已取走后复用连接。失败后关闭并重新连接。
@@ -92,13 +97,13 @@ local mail = {}
 ---@return IslandMailSession? session, "invalid"|"unavailable"|nil err
 function mail.open(options) end
 
----启动只读 INBOX 的 IMAP IDLE 监听连接。服务器支持推送时新信件到达会触发 island.mail.ready；
+---启动整个 INBOX 的只读 IMAP IDLE 监听连接。推送触发 island.mail.ready，分类过滤由收信会话执行。
 ---不支持 IDLE 时线程自动退出，不返回错误。每 60 秒无推送时也唤醒一次以刷新收件箱。
 ---@param options IslandMailOptions
 ---@return IslandMailWatcher? watcher, "invalid"|"unavailable"|nil err
 function mail.watch(options) end
 
----按与收信相同的系统代理规则测试登录和打开收件箱；成功时 poll 返回含 validity 的空列表。
+---测试登录和打开收件箱；限定分类时还检查扩展能力。成功时 poll 返回含 validity、high 的空列表。
 ---@param options IslandMailOptions
 ---@return IslandMailSession? session, "invalid"|"unavailable"|nil err
 function mail.test(options) end
@@ -111,7 +116,7 @@ function mail.send(options, message) end
 
 ---读写本机已读记录。省略 data 时读取，首次读取返回空串。不会修改 IMAP 标志。
 ---@param key string # 账号标识、服务器、端口和登录名组成的稳定键，不含授权码。
----@param data? string # 冒号分隔的 UIDVALIDITY、首次接入起点、已同步的最高 UID 和至多 12 个本机已读 UID。
+---@param data? string # 冒号分隔的 UIDVALIDITY、首次接入起点、整箱提醒水位和至多 60 个本机已读 UID。
 ---@return string? data, "invalid"|"unavailable"|nil err
 function mail.read_state(key, data) end
 
