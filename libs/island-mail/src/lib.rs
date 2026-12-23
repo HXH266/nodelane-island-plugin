@@ -10,7 +10,7 @@ mod state;
 mod tls;
 mod watch;
 
-use inbox::{Account, Inbox, Request};
+use inbox::{Account, CategoryFilter, Inbox, Request};
 use lua::{BusyGuard, Lua, Post};
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
@@ -36,6 +36,7 @@ struct Worker {
 impl Worker {
     fn start(
         account: Account,
+        filter: Option<CategoryFilter>,
         mut request: Request,
         timeout: Duration,
         post: Post,
@@ -63,7 +64,13 @@ impl Worker {
                     let mut last = Arc::<Inbox>::default();
                     loop {
                         let now = UNIX_EPOCH.elapsed().map_err(|_| "unavailable")?.as_secs();
-                        last = Arc::new(inbox::sync(&mut session, &last, request, now as i64)?);
+                        last = Arc::new(inbox::sync(
+                            &mut session,
+                            &last,
+                            request,
+                            now as i64,
+                            filter.as_ref(),
+                        )?);
                         deliver(Ok(last.clone()));
                         if matches!(request, Request::Test) {
                             return Ok(());
@@ -157,6 +164,8 @@ unsafe extern "C-unwind" {
     fn lua_getfield(l: Lua, index: c_int, key: *const c_char);
     fn lua_pushvalue(l: Lua, index: c_int);
     fn lua_pushboolean(l: Lua, value: c_int);
+    fn lua_pushnil(l: Lua);
+    fn lua_next(l: Lua, index: c_int) -> c_int;
     fn lua_rawseti(l: Lua, index: c_int, n: c_int);
     fn lua_tonumber(l: Lua, index: c_int) -> f64;
     fn lua_settop(l: Lua, index: c_int);
@@ -187,8 +196,40 @@ fn account_options(lua: Lua, default_port: u32) -> Option<(Account, Duration)> {
     account.valid().then_some((account, timeout))
 }
 
-fn options(lua: Lua) -> Option<(Account, Duration)> {
-    account_options(lua, 993)
+fn categories(lua: Lua, index: c_int) -> lua::Argument<Vec<String>> {
+    if lua.kind(index) != lua::TABLE {
+        return Err(c"invalid");
+    }
+    let mut ids = Vec::new();
+    let mut last = 0;
+    // SAFETY: field 将分类表置于栈顶。遍历实际键，拒绝断档或混入非数组项的配置。
+    unsafe {
+        lua_pushnil(lua);
+        while lua_next(lua, -2) != 0 {
+            if ids.len() >= inbox::MAX_CATEGORIES {
+                return Err(c"invalid");
+            }
+            last = last.max(positive_u32(lua, -2)?);
+            ids.push(lua.text(-1)?);
+            lua.pop();
+        }
+    }
+    if last as usize != ids.len() {
+        return Err(c"invalid");
+    }
+    Ok(ids)
+}
+
+fn options(lua: Lua) -> Option<(Account, Duration, Option<CategoryFilter>)> {
+    let (account, timeout) = account_options(lua, 993)?;
+    let filter = match lua.field(1, c"categories", categories).ok()? {
+        Some(ids) => {
+            let provider = lua.field(1, c"provider", Lua::text).ok()??;
+            CategoryFilter::for_account(&account.host, &provider, &ids).ok()?
+        }
+        None => None,
+    };
+    Some((account, timeout, filter))
 }
 
 fn outgoing(lua: Lua) -> Option<smtp::Outgoing> {
@@ -217,7 +258,7 @@ fn send_options(lua: Lua) -> Option<(Account, smtp::Mode, Duration)> {
 }
 
 fn start(lua: Lua, request: Request) -> c_int {
-    let Some((account, timeout)) = options(lua) else {
+    let Some((account, timeout, filter)) = options(lua) else {
         return lua.failure("invalid");
     };
     let Some((api, plugin)) = lua.host() else {
@@ -234,7 +275,7 @@ fn start(lua: Lua, request: Request) -> c_int {
         lua_setmetatable(lua, -2);
         slot
     };
-    match Worker::start(account, request, timeout, post, plugin) {
+    match Worker::start(account, filter, request, timeout, post, plugin) {
         Ok(worker) => {
             // SAFETY: 槽仍在本帧栈顶，尚未对外暴露。
             unsafe { slot.write(Some(worker)) };
@@ -252,7 +293,7 @@ extern "C-unwind" fn test(lua: Lua) -> c_int {
 }
 
 extern "C-unwind" fn watch(lua: Lua) -> c_int {
-    let Some((account, timeout)) = options(lua) else {
+    let Some((account, timeout, _)) = options(lua) else {
         return lua.failure("invalid");
     };
     let Some((api, plugin)) = lua.host() else {
@@ -434,9 +475,11 @@ extern "C-unwind" fn poll(lua: Lua) -> c_int {
         Ok(inbox) => inbox,
         Err(reason) => return lua.failure(reason),
     };
-    lua.table(1);
+    lua.table(2);
     lua.push_integer(inbox.validity as isize);
     lua.set(c"validity");
+    lua.push_integer(inbox.high as isize);
+    lua.set(c"high");
     for (i, row) in inbox.rows.iter().enumerate() {
         let message = &row.message;
         lua.table(19);

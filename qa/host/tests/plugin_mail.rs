@@ -23,7 +23,7 @@ use island_core::{
     activity::{ActivitySnapshot, HostCommand},
     arbiter::Owner,
     layout::{Identity, Layout, NodeId, Paint},
-    prefs::{ActionId, PrefsNode, SettingValue},
+    prefs::{ActionId, PrefsInput, PrefsNode, SettingValue},
     stage::{StageEvent, TextEdit},
     view::{Color, EditorEvent, Rect, SymbolId},
 };
@@ -189,7 +189,7 @@ fn blank_install_previews_and_custom_account_store_only_a_slot() {
     let f = Fixture::new();
     let dir = f.dir.join("plugins/mail");
     fs::create_dir(&dir).unwrap();
-    let bytes = fs::read("../../packages/mail-0.1.18.island").unwrap();
+    let bytes = fs::read("../../packages/mail-0.1.19.island").unwrap();
     let verified = package::verify_package(&bytes).unwrap();
     package::extract(&bytes, &verified, &dir).unwrap();
     let source = fs::read_to_string(dir.join("init.lua")).unwrap();
@@ -223,6 +223,7 @@ fn blank_install_previews_and_custom_account_store_only_a_slot() {
     let choose = find_template_picker(&chooser.subview.as_ref().unwrap().children).unwrap();
     assert!(session.action(choose, Some(SettingValue::String("custom".into()))));
     let mut edit = page(&session);
+    assert!(forms::input(rows(&edit), "收信分类").is_none());
     for (name, value) in [
         ("邮箱地址", "me@example.org"),
         ("IMAP 服务器", "imap.example.org"),
@@ -259,7 +260,7 @@ unread_only = false
 
 const MOCK: &str = r#"
 local native, ready, tick, pending, value, copied, fail = require "island.mail"
-local seen, sent, job_done = {}, nil, false
+local seen, sent, job_done, categories = {}, nil, false
 local on = island.on
 island.on = function(name, fn)
     if name == "island.mail.ready" then ready = fn end
@@ -279,8 +280,13 @@ require("island.clipboard").write = function(text)
     return true
 end
 native.open = function(opts)
-    assert(opts.user == "test@qq.com" and opts.password == "test-only")
-    assert(opts.host == "imap.qq.com" and opts.port == 993)
+    assert(opts.password == "test-only" and opts.port == 993)
+    if opts.provider == "gmail" then
+        assert(opts.host == "imap.gmail.com" and opts.user == "test@gmail.com")
+        categories = opts.categories and table.concat(opts.categories, ",") or "all"
+    else
+        assert(opts.user == "test@qq.com" and opts.host == "imap.qq.com" and not opts.categories)
+    end
     pending = true
     return { refresh = function() assert(not pending); pending = true; return true end,
         mark_read = function(_, validity, uid)
@@ -345,13 +351,14 @@ island.on("step", function(command)
     elseif command == "writing after dismiss" then assert(pending == "12 7")
     elseif command == "idle" then assert(not pending)
     elseif command == "refreshing" then assert(pending == true)
+    elseif command:match("^categories ") then assert(command == "categories " .. categories and pending == true)
     elseif command == "receipt" then
     else
         -- m 为普通信，w 为宽字符验证码，裸 UID 为数字验证码。
-        local list, epoch = command:match("^([mw%d,]*) (%d+)$")
+        local list, epoch, high = command:match("^([mw%d,]*) (%d+) ?(%d*)$")
         value = command
         if list then
-            value = {validity = tonumber(epoch)}
+            value = {validity = tonumber(epoch), high = tonumber(high)}
             for kind, uid in list:gmatch("([mw]?)(%d+)") do
                 local key = uid .. " " .. epoch
                 if pending == key then seen[key] = true end
@@ -371,6 +378,115 @@ island.on("step", function(command)
     island.activity { id = "receipt" }
 end)
 "#;
+
+#[test]
+fn gmail_categories_apply_per_account_and_do_not_replay_hidden_mail() {
+    let f = files(&ACCOUNT.replace("qq", "gmail"), MOCK);
+    if !appdata::isolated(&f.dir).unwrap() {
+        return;
+    }
+    let (mut host, rx) = f.start_with_drafts();
+    step(&host, "categories all");
+    let initial = step(&host, "m10 7");
+    click(
+        &host,
+        &expanded(&activity(&initial).views),
+        "dismiss:a:7:10",
+    );
+    step(&host, "idle");
+    let session = host.router().open_preferences("mail").unwrap().unwrap();
+    let edit = |summary: &str, count| {
+        let home = page(&session);
+        let item = &collection(&home).0[0];
+        assert!(item.subtitle.as_deref().unwrap().contains(summary));
+        assert!(session.action(item.on_edit.clone().unwrap(), None));
+        let edit = page(&session);
+        let (node, _) = forms::input(rows(&edit), "收信分类").unwrap();
+        let PrefsNode::Input {
+            field: PrefsInput::MultiSelect { value, options, .. },
+            ..
+        } = node.content()
+        else {
+            panic!("缺少分类多选")
+        };
+        assert_eq!(value.len(), count);
+        assert_eq!(
+            options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(),
+            ["主要", "社交", "推广", "动态", "论坛"]
+        );
+        edit
+    };
+    let pick = |nodes: &[PrefsNode], ids: &[&str]| {
+        forms::change(
+            &session,
+            nodes,
+            "收信分类",
+            SettingValue::Array(
+                ids.iter()
+                    .map(|id| SettingValue::String((*id).into()))
+                    .collect(),
+            ),
+        )
+    };
+    let save = |nodes: &[PrefsNode], ids: &[&str]| {
+        forms::press(&session, &pick(nodes, ids), "保存");
+        let draft = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(draft.secrets.is_empty());
+        let mut cfg = host.plugins()[0].settings.clone();
+        cfg.extend(draft.settings);
+        assert!(host.send("mail", PluginEvent::Settings(cfg)));
+    };
+    let empty = pick(rows(&edit("全部分类", 5)), &[]);
+    assert!(forms::notice(rows(&empty), "至少选择一个"));
+    assert!(
+        empty
+            .subview
+            .as_ref()
+            .unwrap()
+            .footer_actions
+            .iter()
+            .all(|a| a.disabled)
+    );
+    save(rows(&empty), &["primary", "updates"]);
+    let switching = step(&host, "categories primary,updates");
+    assert!(!activity(&switching).active);
+    let silent = |cmd| {
+        let batch = step(&host, cmd);
+        assert!(!batch.iter().any(|c| matches!(c, HostCommand::Alert(_))));
+        batch
+    };
+    // 连续两轮都没命中，整箱水位仍须推进，旧信稍后被移入分类也不能补弹。
+    assert!(!activity(&silent(" 7 18")).active);
+    step(&host, "push");
+    assert!(silent(" 7 20").is_empty());
+    step(&host, "tick");
+    assert!(activity(&silent("m19 7 20")).active);
+    step(&host, "tick");
+    let failed = silent("category");
+    let last = expanded(&activity(&failed).views);
+    assert!(has(&last, "分类过滤不可用") && has(&last, "普通邮件"));
+    step(&host, "tick");
+    step(&host, "categories primary,updates");
+    let batch = step(&host, "21 7 21");
+    assert!(
+        batch
+            .iter()
+            .any(|c| matches!(c, HostCommand::Alert(a) if &*a.channel == "code"))
+    );
+    let limited = edit("主要、动态", 2);
+    save(
+        rows(&limited),
+        &["primary", "social", "promotions", "updates", "forums"],
+    );
+    let reset = step(&host, "categories all");
+    assert!(reset.iter().any(|c| matches!(c, HostCommand::Dismiss(_))));
+    // 全选恢复普通收信，之前关闭的邮件仍保留本机已读。
+    let restored = silent("m10 7 21");
+    assert!(!activity(&restored).active);
+    assert!(has(&expanded(&activity(&restored).views), "普通邮件"));
+    drop(session);
+    assert_eq!(host.unload("mail"), UnloadResult::Exited);
+}
 
 #[test]
 fn testing_a_saved_account_reports_the_failure_without_changing_the_inbox() {
@@ -711,7 +827,7 @@ accounts = [
     { id="1", provider="163", email="a@163.com", password="s1" },
     { id="2", provider="126", email="b@126.com", password="s2" },
     { id="3", provider="exmail", email="c@example.org", password="s3" },
-    { id="4", provider="gmail", email="d@gmail.com", password="s4" },
+    { id="4", provider="gmail", email="d@gmail.com", password="s4", categories=["social"] },
     { id="5", provider="icloud", email="e@icloud.com", password="s5" },
     { id="6", provider="custom", email="f@example.org", username="alias", host="imap.example.org", port=9993, password="s6" },
     { id="7", provider="qq", email="g@qq.com", password="disabled", enabled=false },
@@ -727,9 +843,12 @@ accounts = [
             return slot == "s4" and "app pass" or "test"
         end
         local native = require "island.mail"
+        local category = "social"
         native.watch = nil
         native.open = function(opts)
             assert(expected[opts.host] == opts.user)
+            if opts.provider == "gmail" then assert(table.concat(opts.categories, ",") == category)
+            else assert(opts.categories == nil) end
             assert(opts.password == (opts.host == "imap.gmail.com" and "apppass" or "test"))
             assert(opts.port == (opts.user == "alias" and 9993 or 993))
             expected[opts.host] = nil
@@ -741,7 +860,13 @@ accounts = [
                     address="demo@example.org", subject="周末来信", body="正文" } }
             end }
         end
-        island.on("step", function() assert(not next(expected)); island.activity {id="receipt"} end)
+        island.on("step", function(command)
+            assert(not next(expected))
+            if command == "change" then
+                category, expected["imap.gmail.com"] = "forums", "d@gmail.com"
+            end
+            island.activity {id="receipt"}
+        end)
         "#,
     );
     if !appdata::isolated(&f.dir).unwrap() {
@@ -787,6 +912,13 @@ accounts = [
     click(&host, &list, "open:1:1:1");
     let detail = expanded(&activity(&step(&host, "read")).views);
     assert!(has(&detail, "a@163.com") && has(&detail, "收件人"));
+    // 修改 Gmail 分类只刷新该账号，保留正在阅读的另一个收件箱。
+    step(&host, "change");
+    let mut cfg = host.plugins()[0].settings.clone();
+    cfg["accounts"][3]["categories"] = toml::Value::Array(vec!["forums".into()]);
+    assert!(host.send("mail", PluginEvent::Settings(cfg)));
+    let detail = expanded(&activity(&step(&host, "changed")).views);
+    assert!(has(&detail, "a@163.com") && has(&detail, "收件人"));
     assert_eq!(host.unload("mail"), UnloadResult::Exited);
 }
 
@@ -815,6 +947,13 @@ accounts = [{{ id="a", provider="custom", email="test@example.org", host="127.0.
         end
         assert(select(2, m.open({host="https://example.org", user="test", password="test"})) == "invalid")
         assert(select(2, m.open({host="127.0.0.1", user="test", password="bad\r\ncommand"})) == "invalid")
+        for _, ids in ipairs({{}, "primary", {"unknown"}, {"updates","updates"}, {[2]="primary"},
+            {primary=true}, {"primary\"\r\nBAD"}, {"primary",false}}) do
+            assert(select(2, m.open({host="imap.gmail.com", user="test", password="test",
+                provider="gmail", categories=ids})) == "invalid")
+        end
+        assert(select(2, m.open({host="127.0.0.1", user="test", password="test",
+            provider="gmail", categories={"primary"}})) == "invalid")
         local open = m.open
         m.open = function(opts)
             m.open = open

@@ -9,8 +9,8 @@ use std::{
 };
 use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 
-// UIDVALIDITY、首次收信起点、已同步的最高 UID，另加预览内至多 12 个已读 UID。
-const MAX_FIELDS: usize = 3 + 12;
+// 保留原记录格式；五个收信分类各预留一窗，切换分类后仍能识别本机已读。
+const MAX_FIELDS: usize = 3 + crate::inbox::MAX_CATEGORIES * 12;
 const MAX_LEN: usize = MAX_FIELDS * 11 - 1;
 
 fn valid(data: &str) -> bool {

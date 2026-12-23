@@ -2,12 +2,13 @@
 ==IslandPlugin==
 @id          mail
 @name        邮箱
-@description 合并多个 IMAP 邮箱并通过 SMTP 发信、回复与转发，阅读时同步已读，可只显示未读与验证码，点按即可复制
-@version     0.1.18
+@description 合并多个 IMAP 邮箱，支持 Gmail 分类收信、未读与验证码过滤、一键复制验证码、同步已读及 SMTP 发信、回复与转发
+@version     0.1.19
 @author      NodeLane
 @api         1
 @min_host    0.4.7
 @icon        mail.store/icon.png
+@tags        消息 效率 邮箱 Gmail
 ==/IslandPlugin==
 
 ==Settings==
@@ -88,6 +89,14 @@ local providers = {
     gmail = {
         name = "Google · Gmail", imap = "imap.gmail.com", smtp = "smtp.gmail.com",
         smtp_port = 465, smtp_tls = "tls", note = "gmail.com", secret = "应用专用密码",
+        categories = {
+            { value = "primary", label = "主要" },
+            { value = "social", label = "社交" },
+            { value = "promotions", label = "推广" },
+            { value = "updates", label = "动态" },
+            { value = "forums", label = "论坛" },
+        },
+        category_hint = "验证码可能归入“动态”，需要接收时请一并勾选。",
         heading = "先在 Google 账号网站创建应用专用密码",
         steps = {
             "Google 账号需要已开启两步验证。",
@@ -126,6 +135,29 @@ for i, id in ipairs { "qq", "163", "126", "exmail", "outlook", "gmail", "icloud"
     if info.smtp then
         smtp_hosts[id] = { host = info.smtp, port = info.smtp_port, tls = info.smtp_tls }
     end
+end
+
+-- 省略分类表示全选。按服务商声明的顺序回显和比较，损坏的配置不能当作全选。
+local function category_selection(provider, values)
+    local info = providers[provider]
+    if not info or not info.categories then return end
+    local ids, labels, selected, count = {}, {}, {}, 0
+    if values ~= nil then
+        if type(values) ~= "table" then return {}, "请检查分类" end
+        for i, id in pairs(values) do
+            if type(i) ~= "number" or i < 1 or i > #values or i % 1 ~= 0 or type(id) ~= "string" then
+                return {}, "请检查分类"
+            end
+            selected[id], count = true, count + 1
+        end
+    end
+    for _, item in ipairs(info.categories) do
+        if values == nil or selected[item.value] then
+            ids[#ids + 1], labels[#labels + 1] = item.value, item.label
+        end
+    end
+    if values ~= nil and (#ids == 0 or #ids ~= count or count ~= #values) then return {}, "请检查分类" end
+    return ids, #ids == #info.categories and "全部分类" or table.concat(labels, "、")
 end
 
 -- 白底图标只用于插件列表。岛内按天气插件的 64×64 画布绘制透明信封。
@@ -177,6 +209,7 @@ local function options(a, password)
     local custom = a.provider == "custom"
     local host = custom and a.host or hosts[a.provider]
     return { host = host, port = custom and a.port or 993, user = login(a),
+        provider = a.provider, categories = a.categories,
         password = password_for(a, password), timeout_ms = 15000 }
 end
 
@@ -223,6 +256,7 @@ local errors = {
     proxy = "系统代理连接失败，请检查代理设置和端口限制",
     tls = "TLS 握手失败，请检查证书和端口", mailbox = "已登录，无法打开收件箱",
     mark_read = "无法同步已读，请检查邮箱权限",
+    category = "分类过滤不可用，请检查收信分类",
     protocol = "IMAP 响应异常", unavailable = "无法启动收信服务，请重载插件",
 }
 local function problem(err) return errors[err] or "连接中断，请重试" end
@@ -408,6 +442,7 @@ local function open_provider(provider)
     connect_gen = connect_gen + 1
     editor = {
         serial = connect_gen, provider = provider, email = "",
+        categories = category_selection(provider),
         imap_host = "", imap_port = 993, username = "",
         smtp_host = "", smtp_port = 465, smtp_tls = "tls",
         secret = nil, cleared = false, busy = false, error = nil, notice = nil, tested = false, from_chooser = true,
@@ -420,6 +455,7 @@ local function open_existing(a)
     local preset = smtp_hosts[a.provider]
     editor = {
         serial = connect_gen, existing = a, provider = a.provider or "custom", email = a.email or "",
+        categories = category_selection(a.provider, a.categories),
         imap_host = a.host or "", imap_port = tonumber(a.port) or 993, username = a.username or "",
         smtp_host = a.smtp_host or "", smtp_port = tonumber(a.smtp_port) or (preset and preset.port or 465),
         smtp_tls = a.smtp_tls or (preset and preset.tls or "tls"),
@@ -487,7 +523,9 @@ end
 local function edit_editor(key)
     return function(value, session)
         if not editor or editor.busy then return end
-        if key == "imap_port" or key == "smtp_port" then
+        if key == "categories" then
+            editor.categories = category_selection(editor.provider, value)
+        elseif key == "imap_port" or key == "smtp_port" then
             editor[key] = tonumber(value) or editor[key]
         else
             editor[key] = payload_text(value)
@@ -496,7 +534,7 @@ local function edit_editor(key)
         prefs_update(session)
     end
 end
-for _, key in ipairs { "email", "imap_host", "imap_port", "username", "smtp_host", "smtp_port", "smtp_tls" } do
+for _, key in ipairs { "email", "imap_host", "imap_port", "username", "smtp_host", "smtp_port", "smtp_tls", "categories" } do
     actions["edit_" .. key] = edit_editor(key)
 end
 
@@ -520,6 +558,7 @@ local function prepare_editor(ctx)
     if not editor then return nil, "请选择邮箱服务。" end
     local info = providers[editor.provider]
     if not info then return nil, "请选择邮箱服务。" end
+    if info.categories and #editor.categories == 0 then return nil, "请至少选择一个收信分类。" end
     local email = editor.existing and editor.existing.email or trim(editor.email)
     if not valid_email(email) then
         return nil, "请填写完整的邮箱地址，例如 name@example.com。"
@@ -564,6 +603,7 @@ local function prepare_editor(ctx)
     local account = editor.existing and copy_table(editor.existing) or {}
     account.id = account.id or ctx.new_id()
     account.provider = editor.provider
+    account.categories = info.categories and #editor.categories < #info.categories and editor.categories or nil
     account.email = email
     if account.enabled == nil then account.enabled = true end
     if type(account.password) ~= "string" or account.password == "" then
@@ -758,6 +798,8 @@ local function mail_tab()
         if type(a) == "table" and type(a.id) == "string" then
             local account = a
             local provider = provider_names[account.provider] or account.host or "请检查服务器"
+            local _, summary = category_selection(account.provider, account.categories)
+            if summary then provider = provider .. " · " .. summary end
             items[#items + 1] = island.prefs.entity_item {
                 id = account.id, title = account.email or "请检查邮箱地址", icon = "Mail",
                 subtitle = provider .. (account.provider == "custom" and account.host and (" · " .. account.host) or ""),
@@ -882,6 +924,20 @@ local function editor_view()
             or ("粘贴" .. (info.secret or "授权码")),
         disabled = busy, on_change = "edit_secret", on_clear = "clear_secret",
     }
+    if info.categories then
+        children[#children + 1] = island.prefs.multiselect {
+            id = "connect-categories-" .. serial, label = "收信分类", options = info.categories,
+            value = editor.categories, searchable = false, disabled = busy, on_change = "edit_categories",
+        }
+        children[#children + 1] = island.prefs.row {
+            title = "仅显示和提醒所选分类的邮件，全选则不限制分类。",
+            description = info.category_hint,
+        }
+        if #editor.categories == 0 then
+            children[#children + 1] = island.prefs.callout {
+                title = "请至少选择一个收信分类。", tone = "warning" }
+        end
+    end
     if editor.notice then
         children[#children + 1] = island.prefs.callout { id = "connect-notice", title = editor.notice, tone = "positive" }
     end
@@ -895,7 +951,7 @@ local function editor_view()
         title = (info.secret or "授权码") .. "加密保存在本机，只发往 " .. servers .. "。",
         description = "只读取新到的邮件，不改变已读状态。",
     }
-    local ready = not busy
+    local ready = not busy and (not info.categories or #editor.categories > 0)
     if ready then
         local email = editor.existing and editor.existing.email or trim(editor.email)
         if email == "" or not saved or (editor.provider == "custom" and trim(editor.imap_host) == "") then ready = false end
@@ -970,15 +1026,15 @@ end
 
 -- 沿用原记录的第三项保存最高 UID，旧版的静默水位也可作为起点。
 local function load_reads(box, rows)
-    local fields, seen = {}, {}
+    local fields = {}
+    box.seen = {}
     box.saved = mail.read_state(box.key)
     for n in (box.saved or ""):gmatch("%d+") do fields[#fields + 1] = tonumber(n) end
     if fields[1] == rows.validity then
         box.baseline, box.high = fields[2], fields[3]
-        for i = 4, #fields do seen[fields[i]] = true end
-        for _, row in ipairs(rows) do row.seen = seen[row.uid] end
+        for i = 4, #fields do box.seen[fields[i]] = true end
     else
-        box.baseline = rows[1] and rows[1].uid or 0
+        box.baseline = math.max(rows.high or 0, rows[1] and rows[1].uid or 0)
         box.high = box.baseline
     end
 end
@@ -988,7 +1044,10 @@ local function apply_reads(box)
     if not box.high then return end
     local quiet = island.settings.code_only
     local fields = { box.rows.validity, box.baseline, box.high }
-    local saved_seen = 0
+    -- 分类切换不清掉其他分类中已关闭的通知。每个分类最多预留一窗未读。
+    local categories = box.categories and providers[box.a.provider].categories
+    local limit = 12 * (categories and #categories or 1)
+    if not categories then box.seen = {} end
     for _, row in ipairs(box.rows) do
         -- 开启静默时把尚在排队的已读改为本地处理，旧快照回来也不再提交。
         if quiet then
@@ -997,10 +1056,13 @@ local function apply_reads(box)
             if not row.code or row.uid <= box.baseline then row.seen = true end
         end
         -- 只给服务器仍未读的邮件留本机记录，避免已读预览挤掉已关闭的通知。
-        if row.seen and (row.unread or row.pending) and saved_seen < 12 then
-            fields[#fields + 1] = row.uid
-            saved_seen = saved_seen + 1
-        end
+        box.seen[row.uid] = row.seen and (row.unread or row.pending) or nil
+    end
+    local uids = {}
+    for uid in pairs(box.seen) do uids[#uids + 1] = uid end
+    table.sort(uids, function(a, b) return a > b end)
+    for i, uid in ipairs(uids) do
+        if i <= limit then fields[#fields + 1] = uid else box.seen[uid] = nil end
     end
     local data = table.concat(fields, ":")
     -- 不覆盖无法读取的原记录；存盘失败仍可使用本轮的本机已读。
@@ -1480,7 +1542,7 @@ local function merge(box, rows)
     local same = box.rows.validity == rows.validity
     if not same then load_reads(box, rows) end
     local high = same and box.high
-    local top = box.high
+    local top = math.max(box.high, rows.high or 0)
     for i, row in ipairs(rows) do
         local old = same and known[row.uid]
         if old then
@@ -1491,6 +1553,7 @@ local function merge(box, rows)
             if old.unread ~= unread then old.unread, changed = unread, true end
             rows[i], known[row.uid] = old, nil
         else
+            row.seen = box.seen[row.uid]
             row.account = box.a
             row.key = box.a.id .. ":" .. rows.validity .. ":" .. row.uid
             changed = true
@@ -1502,8 +1565,9 @@ local function merge(box, rows)
         if current == old then current = nil end
         retract(old)
     end
+    local advanced = top ~= box.high
     box.high, box.rows = top, rows
-    if changed or not same then apply_reads(box) end
+    if changed or not same or advanced then apply_reads(box) end
     if fresh and flagged(fresh) then notify(fresh) end
     return changed, pending
 end
@@ -1555,7 +1619,7 @@ function start(box, manual, mark)
         box.key = table.concat({ a.id, opts.host, opts.port, opts.user }, "\0")
         box.session = session
         -- 独立的 IDLE 连接只负责推送“有新信”的唤醒，正文与已读仍走上面的主连接。
-        if mail.watch then box.watcher = mail.watch(opts) end
+        if mail.watch and not box.watcher then box.watcher = mail.watch(opts) end
     end
     box.loading = manual or not box.rows.validity
     await(box.session, function(result, err) receive(box, result, err) end)
@@ -1587,7 +1651,8 @@ local function configure(cfg)
     unread_only = cfg.unread_only
     for _, a in ipairs(cfg.accounts) do
         if type(a) == "table" and a.enabled ~= false and type(a.id) == "string" and type(a.email) == "string" then
-            active[#active + 1] = { a = a, rows = {} }
+            local ids = category_selection(a.provider, a.categories)
+            active[#active + 1] = { a = a, rows = {}, categories = ids and table.concat(ids, ",") }
             local old = boxes[#active]
             for _, key in ipairs { "id", "provider", "host", "port", "email", "username", "password" } do
                 if not old or old.a[key] ~= a[key] then changed = true; break end
@@ -1599,6 +1664,19 @@ local function configure(cfg)
         boxes = active
         refresh(true)
     else
+        -- 仅替换过滤范围发生变化的账号，撤回旧快照和提醒，保留整箱 IDLE 监听。
+        for i, box in ipairs(active) do
+            local old = boxes[i]
+            if old.categories ~= box.categories then
+                close(old.session)
+                for _, row in ipairs(old.rows) do
+                    if current == row then current = nil end
+                    retract(row)
+                end
+                box.watcher, boxes[i] = old.watcher, box
+                start(box, true)
+            end
+        end
         -- 只改提醒或间隔时保留连接、收信水位与当前详情，立即撤回普通邮件提醒。
         if timer then timer:cancel() end
         if cfg.code_only then
