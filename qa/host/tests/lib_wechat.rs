@@ -302,6 +302,9 @@ fn two_vms_and_plugin_host_unload_cleanly_within_budget() -> Result {
             r#"
         w = require "island.wechat"
         stop = assert(w.watch(function() end))
+        -- 来源已失效的通知必须在投递前失败，不能转交默认微信。
+        assert(not w.activate("session:4294967295:wxid_1"))
+        assert(not w.activate("flash:4294967295:1"))
     "#,
         )
         .exec()?;

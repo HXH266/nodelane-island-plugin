@@ -55,7 +55,7 @@ function M.watch(fn)
         added = {
           { id = "trip@chatroom", kind = "group", body = '"小林"邀请"小王"加入了群聊' },
           { id = "team@chatroom", kind = "group", body = '你邀请“小王”加入了群聊' },
-          { id = "骑行社", title = "骑行社", kind = "message", body = '"小林"通过扫描你分享的二维码加入群聊' },
+          { id = "session:123:骑行社", title = "骑行社", kind = "message", body = '"小林"通过扫描你分享的二维码加入群聊' },
         },
         updated = {
           { id = "ride@chatroom", kind = "group", muted = true, mention = true,
@@ -66,7 +66,7 @@ function M.watch(fn)
       listener {
         updated = {
           { id = "trip@chatroom", kind = "group", title = "旅行群", sender = "阿远", body = '"小林"邀请"小王"加入了群聊' },
-          { id = "骑行社", title = "骑行社", kind = "message", body = '怎么通过扫描二维码加入群聊？' },
+          { id = "session:123:骑行社", title = "骑行社", kind = "message", body = '怎么通过扫描二维码加入群聊？' },
         },
       }
     elseif cmd == "service_and_official" then
@@ -102,6 +102,12 @@ function M.watch(fn)
       }
     elseif cmd == "read_xiaolin" then
       listener { added = {}, updated = {}, removed = { "xiaolin" } }
+    elseif cmd == "dual" then
+      listener { added = {
+        { id = "session:123:小林", kind = "message", title = "小林", body = "账号一" },
+        { id = "session:456:小林", kind = "message", title = "小林", body = "账号二" },
+        { id = "flash:456:2", kind = "message", title = "微信", body = "有新消息" },
+      } }
     elseif cmd == "flash" then
       _G.__mock_time = "10:45"
       listener {
@@ -518,6 +524,26 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
     assert_eq!(cleared_inbox.id, inbox_id);
     assert!(!cleared_inbox.active);
 
+    // 双开同名会话不能覆盖；横幅和积压的激活都要带上原实例，兜底也不能变成无参打开。
+    let dual = step(&host, "dual");
+    let [
+        HostCommand::Alert(first),
+        HostCommand::Alert(second),
+        HostCommand::Alert(fallback),
+    ] = dual.as_slice()
+    else {
+        panic!("应收到两个实例的同名会话和闪烁提醒")
+    };
+    finish(&host, first, Activated(1));
+    expect_activity(&host, "opened:session:123:小林");
+    finish(&host, second, Timeout);
+    let list = expanded(&expect_activity(&host, "inbox").views);
+    click(&host, &list, "open:session:456:小林");
+    expect_activity(&host, "opened:session:456:小林");
+    assert!(!expect_activity(&host, "inbox").active);
+    finish(&host, fallback, Activated(2));
+    expect_activity(&host, "opened:flash:456:2");
+
     // 任务栏闪烁兜底只显示“有新消息”；读到真实会话后同一兜底项被真实消息替换。
     let flash = step(&host, "flash");
     assert_eq!(flash.len(), 1);
@@ -543,7 +569,7 @@ fn wechat_plugin_routes_uia_batches_previews_settings_and_activation() {
     let discussion = step(&host, "join_discussion");
     assert!(
         matches!(&discussion[..], [HostCommand::Alert(a), HostCommand::Alert(b)]
-        if &*a.id.id == "trip@chatroom" && &*b.id.id == "骑行社")
+        if &*a.id.id == "trip@chatroom" && &*b.id.id == "session:123:骑行社")
     );
     assert_eq!(host.unload("wechat"), UnloadResult::Exited);
 }

@@ -10,7 +10,10 @@ use std::{
     collections::HashMap,
     ffi::c_void,
     ptr,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -28,8 +31,8 @@ use windows::{
             },
             SystemInformation::GetLocalTime,
             Threading::{
-                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-                QueryFullProcessImageNameW,
+                AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+                PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
             },
             Variant::{VARIANT, VT_BOOL},
         },
@@ -45,14 +48,14 @@ use windows::{
                 UIA_NamePropertyId, UIA_ScrollItemPatternId, UIA_SelectionItemIsSelectedPropertyId,
                 UIA_SelectionItemPatternId,
             },
-            Shell::ShellExecuteW,
+            Shell::{NIN_SELECT, ShellExecuteW},
             WindowsAndMessaging::{
-                AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetClassNameW,
-                GetClientRect, GetForegroundWindow, GetWindowPlacement, GetWindowRect,
-                GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow,
-                IsWindowVisible, IsZoomed, OBJID_CLIENT, PostMessageW, SW_RESTORE, SW_SHOW,
-                SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WINDOWPLACEMENT,
-                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+                BringWindowToTop, EnumWindows, FindWindowExW, GetClassNameW, GetClientRect,
+                GetForegroundWindow, GetWindowPlacement, GetWindowRect, GetWindowTextW,
+                GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, OBJID_CLIENT,
+                PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_RESTORE, SW_SHOWNORMAL,
+                SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync, WINDOWPLACEMENT, WM_APP,
+                WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL,
             },
         },
     },
@@ -187,11 +190,6 @@ impl Monitor {
         self.main_window.is_some()
     }
 
-    pub fn in_front(&self) -> bool {
-        self.main_window
-            .is_some_and(|hwnd| self.is_target_foreground(hwnd))
-    }
-
     pub fn poll(
         &mut self,
         ctx: &UiaContext,
@@ -199,7 +197,7 @@ impl Monitor {
         flash_pid: Option<u32>,
     ) -> (Batch, bool) {
         // 允许附着关闭到系统托盘的主窗口，以便提前挂载进程级 SHOW/NAMECHANGE 钩子并保持会话检测。
-        let Some(hwnd) = self.ensure_main_window(ctx, now, true) else {
+        let Some(hwnd) = self.ensure_main_window(ctx, now, None) else {
             return (Batch::default(), false);
         };
         let rect_before = current_window_rect(hwnd);
@@ -249,64 +247,136 @@ impl Monitor {
 
         for item in batch.added.iter_mut().chain(batch.updated.iter_mut()) {
             item.avatar = self.avatars.get(&item.id);
+            // UIA 和头像缓存使用原始会话键；对外的提醒、更新与撤回须区分不同微信进程。
+            item.id = format!("session:{}:{}", self.main_pid, item.id);
+        }
+        for id in &mut batch.removed {
+            *id = format!("session:{}:{id}", self.main_pid);
         }
         (batch, need_retry)
     }
 
-    pub fn activate_with(
-        &mut self,
-        ctx: &UiaContext,
-        session_key: &str,
-        protocol_launched: bool,
-    ) -> bool {
-        let now = Instant::now();
-        let Some(hwnd) = self.ensure_main_window(ctx, now, false) else {
-            return false;
+    pub fn activate(&mut self, ctx: &UiaContext, pid: u32, session_key: &str) -> bool {
+        // 闪烁可能来自另一实例。临时查找它的主窗，不能切走当前监听或复用另一账号的列表。
+        let mut other;
+        let target = if self.main_pid == pid {
+            self
+        } else {
+            other = Self::new(self.filter);
+            other.stop.clone_from(&self.stop);
+            &mut other
         };
-        if self.main_pid != 0 {
-            // SAFETY: 将当前进程持有的前台激活权授予微信进程，便于目标窗口直接置前。
-            let _ = unsafe { AllowSetForegroundWindow(self.main_pid) };
+        let Some(hwnd) = target.ensure_main_window(ctx, Instant::now(), Some(pid)) else {
+            // 部分版本收起到托盘时会销毁主窗口，只能由该实例的托盘回调重建。
+            return target.main_window.is_none() && !target.cancelled() && restore_from_tray(pid);
+        };
+        target.activate_window(ctx, hwnd, session_key)
+    }
+
+    fn activate_window(&mut self, ctx: &UiaContext, hwnd: HWND, session_key: &str) -> bool {
+        if self.cancelled() {
+            return false;
         }
         if !session_key.is_empty()
             && let Some(chat_hwnd) = self.find_open_standalone_session(ctx, hwnd, session_key)
-            && wake_window(chat_hwnd)
         {
             // 目标会话已作为独立小窗存在时，仅置前该独立聊天窗，不再同时唤醒主窗口。
+            if !self.wake_window(chat_hwnd) {
+                return false;
+            }
             self.detector.clear_active(session_key);
             return true;
         }
         let was_restored = unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() };
-        let mut woken = if !was_restored {
-            true
-        } else if protocol_launched {
-            // weixin:// 让微信自己恢复主窗口和会话页；直接 ShowWindow 托盘隐藏的 Qt 窗口只会得到未构建控件的残留窗口。
-            wait_window_ready(hwnd, Duration::from_millis(1500))
-        } else {
-            false
-        };
-        if !woken {
-            woken = wake_window(hwnd);
-        }
-        if !woken {
-            self.reset_window();
+        // 可见窗口也可能被其他实例遮挡，仍需明确置前。
+        if !self.wake_window(hwnd) {
             return false;
         }
         if !session_key.is_empty() {
-            let _ = self.try_select_visible_session(
-                ctx,
-                hwnd,
-                session_key,
-                was_restored || protocol_launched,
-            );
+            let _ = self.try_select_visible_session(ctx, hwnd, session_key, was_restored);
             self.detector.clear_active(session_key);
         }
         true
+    }
+
+    fn cancelled(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|s| s.load(Ordering::Relaxed))
+    }
+
+    fn wake_window(&self, hwnd: HWND) -> bool {
+        if self.cancelled()
+            || window_pid(hwnd) != self.main_pid
+            || unsafe { IsHungAppWindow(hwnd).as_bool() }
+        {
+            return false;
+        }
+        // 托盘隐藏的 Qt 窗口直接 ShowWindow 会白屏；最小化则可异步还原，最大化不改尺寸。
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                if !restore_from_tray(self.main_pid) {
+                    return false;
+                }
+            } else if IsIconic(hwnd).as_bool() && !ShowWindowAsync(hwnd, SW_RESTORE).as_bool() {
+                return false;
+            }
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                if self.cancelled()
+                    || window_pid(hwnd) != self.main_pid
+                    || Instant::now() >= deadline
+                {
+                    return false;
+                }
+                sleep(Duration::from_millis(40));
+            }
+            if self.cancelled() || window_pid(hwnd) != self.main_pid {
+                return false;
+            }
+            let previous = GetForegroundWindow();
+            if previous == hwnd {
+                return true;
+            }
+            let _ = SetForegroundWindow(hwnd);
+            // 跨线程激活是异步的。等微信处理过本次请求，再判断是否需要重试。
+            if GetForegroundWindow() != hwnd && !window_responds(hwnd) {
+                return false;
+            }
+            if GetForegroundWindow() == hwnd {
+                return true;
+            }
+            // 岛的点击不获取焦点。系统拒绝首次置前时，仅在原前台未切换的情况下补试一次。
+            if previous.is_invalid()
+                || !window_responds(previous)
+                || self.cancelled()
+                || GetForegroundWindow() != previous
+                || window_pid(hwnd) != self.main_pid
+            {
+                return false;
+            }
+            let worker = GetCurrentThreadId();
+            let foreground = GetWindowThreadProcessId(previous, None);
+            if foreground == 0
+                || foreground == worker
+                || !AttachThreadInput(worker, foreground, true).as_bool()
+            {
+                return false;
+            }
+            // 只在提升窗口层级期间共享前台输入队列，等待确认和 UIA 操作前必须解绑。
+            let _ = BringWindowToTop(hwnd);
+            let _ = AttachThreadInput(worker, foreground, false);
+            GetForegroundWindow() == hwnd
+                || (window_responds(hwnd) && GetForegroundWindow() == hwnd)
+        }
     }
 
     fn reset_window(&mut self) {
         self.main_window = None;
         self.main_pid = 0;
         self.session_list = None;
+        self.detector = SessionDetector::new();
+        self.avatars = AvatarCache::default();
     }
 
     fn session_pair(
@@ -339,11 +409,7 @@ impl Monitor {
             return true;
         }
         match self.filter {
-            TargetFilter::Weixin => {
-                let mut fg_pid = 0;
-                unsafe { GetWindowThreadProcessId(fg, Some(&mut fg_pid)) };
-                fg_pid != 0 && fg_pid == self.main_pid
-            }
+            TargetFilter::Weixin => window_pid(fg) == self.main_pid,
             #[cfg(test)]
             TargetFilter::Window(target) => fg == target,
         }
@@ -353,11 +419,11 @@ impl Monitor {
         &mut self,
         ctx: &UiaContext,
         now: Instant,
-        respect_cooldown: bool,
+        target_pid: Option<u32>,
     ) -> Option<HWND> {
         if let Some(hwnd) = self.main_window {
-            // SAFETY: 校验缓存窗口句柄是否仍然存活。
-            if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            // HWND 销毁后可能被其他进程复用，不能仅检查 IsWindow。
+            if window_pid(hwnd) == self.main_pid {
                 // 切页可能复用窗口；采样和点击直达都不能访问已挂起的窗口或朋友圈。
                 if unsafe { IsHungAppWindow(hwnd).as_bool() } || is_moments_window(hwnd) {
                     self.session_list = None;
@@ -368,7 +434,7 @@ impl Monitor {
             self.reset_window();
         }
 
-        if respect_cooldown
+        if target_pid.is_none()
             && self
                 .last_search
                 .is_some_and(|t| now.saturating_duration_since(t) < WINDOW_SEARCH_COOLDOWN)
@@ -380,9 +446,8 @@ impl Monitor {
         match self.filter {
             #[cfg(test)]
             TargetFilter::Window(hwnd) => {
-                if unsafe { IsWindow(Some(hwnd)).as_bool() } {
-                    let mut pid = 0;
-                    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+                let pid = window_pid(hwnd);
+                if pid != 0 && target_pid.is_none_or(|wanted| wanted == pid) {
                     self.main_window = Some(hwnd);
                     self.main_pid = pid;
                     return Some(hwnd);
@@ -390,7 +455,7 @@ impl Monitor {
                 None
             }
             TargetFilter::Weixin => {
-                let (hwnd, pid, list) = discover_weixin_main_window(ctx)?;
+                let (hwnd, pid, list) = discover_weixin_main_window(ctx, target_pid)?;
                 self.main_window = Some(hwnd);
                 self.main_pid = pid;
                 self.session_list = list;
@@ -461,6 +526,13 @@ impl Monitor {
                 Duration::ZERO
             };
         loop {
+            // 恢复后等列表绘制期间若已切走，不在后台点开会话并误标已读。
+            if self.cancelled()
+                || window_pid(hwnd) != self.main_pid
+                || unsafe { GetForegroundWindow() != hwnd }
+            {
+                return false;
+            }
             // SAFETY: 只查询目标窗口的可见与最小化状态；最小化窗口收不到行点击。
             let drawable = unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
             if drawable && let Some((list, items)) = self.session_pair(ctx, hwnd, strict) {
@@ -482,7 +554,9 @@ impl Monitor {
                         return true;
                     }
                     let item_rect = unsafe { item.CachedBoundingRectangle() }.unwrap_or_default();
-                    if click_session_cell_client(hwnd, list_rect, item_rect) {
+                    if window_pid(hwnd) == self.main_pid
+                        && click_session_cell_client(hwnd, list_rect, item_rect)
+                    {
                         return true;
                     }
                     break;
@@ -496,21 +570,23 @@ impl Monitor {
     }
 }
 
-fn wait_window_ready(hwnd: HWND, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        // SAFETY: 仅查询窗口可见与最小化状态。
-        if unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        sleep(Duration::from_millis(40));
-    }
+fn window_responds(hwnd: HWND) -> bool {
+    // 用有时限的空消息确认窗口能处理输入，避免与无响应的线程共享输入队列。
+    let flags = SMTO_ABORTIFHUNG | SMTO_BLOCK;
+    unsafe { SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), flags, 100, None).0 != 0 }
 }
 
-/// 通过微信自己注册的 `weixin://` 协议恢复/置前主窗口；不直接改写托盘隐藏窗口的显示状态。
+pub(crate) fn window_pid(hwnd: HWND) -> u32 {
+    if hwnd.is_invalid() {
+        return 0;
+    }
+    let mut pid = 0;
+    // SAFETY: 无效或已销毁的窗口返回 0。
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
+}
+
+/// 无来源且尚未附着时，允许用户手动启动默认微信。
 pub fn open_weixin_uri() -> bool {
     // SAFETY: 固定常量地址与操作名均为 NUL 结尾的静态宽字符串。
     let result =
@@ -556,7 +632,10 @@ fn click_session_cell_client(hwnd: HWND, list_rect: RECT, item_rect: RECT) -> bo
     // SAFETY: 工作线程已启用 Per-Monitor-V2 DPI 感知，与 UIA 物理屏幕坐标一致；
     // 以 PostMessage 异步投递客户区点击消息，不像 SendMessage 那样阻塞自身或目标窗口。
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        if GetForegroundWindow() != hwnd
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+        {
             return false;
         }
         if !ScreenToClient(hwnd, &mut pt).as_bool() {
@@ -581,32 +660,27 @@ fn click_session_cell_client(hwnd: HWND, list_rect: RECT, item_rect: RECT) -> bo
     }
 }
 
-fn wake_window(hwnd: HWND) -> bool {
-    // SAFETY: 激活前先确认窗口句柄存活。不向已最大化且非最小化窗口发 SW_RESTORE；
-    // 不挂接目标/前台线程输入队列，避免目标繁忙时拖住或冻结其输入队列。
-    unsafe {
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return false;
-        }
-        let mut target_pid = 0;
-        let _ = GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
-        if target_pid != 0 {
-            let _ = AllowSetForegroundWindow(target_pid);
-        }
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        } else if !IsWindowVisible(hwnd).as_bool() {
-            let cmd = if IsZoomed(hwnd).as_bool() {
-                SW_SHOWMAXIMIZED
-            } else {
-                SW_SHOW
+fn restore_from_tray(pid: u32) -> bool {
+    // 微信 4.2.1.57 自定义了托盘回调，给它发原生 Qt 消息会投递成功但被忽略。
+    // shortcut: 仅支持这两种托盘消息窗，客户端更换回调时需重新核对。
+    for (title, callback) in [
+        (w!("WxTrayIconMessageWindow"), WM_APP + 901),
+        (w!("QTrayIconMessageWindow"), WM_APP + 101),
+    ] {
+        let mut last = None;
+        while let Ok(tray) = unsafe { FindWindowExW(None, last, None, title) } {
+            last = Some(tray);
+            if window_pid(tray) != pid || unsafe { IsWindowVisible(tray).as_bool() } {
+                continue;
+            }
+            // Qt 收到双击后会忽略紧随的 NIN_SELECT，补上它以免吞掉用户下次单击。
+            let post = |event: u32| unsafe {
+                PostMessageW(Some(tray), callback, WPARAM(0), LPARAM(event as isize)).is_ok()
             };
-            let _ = ShowWindow(hwnd, cmd);
+            return post(WM_LBUTTONDBLCLK) && post(NIN_SELECT);
         }
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
-        IsWindow(Some(hwnd)).as_bool()
     }
+    false
 }
 
 fn list_peer_windows(pid: u32, main_hwnd: HWND, qt_only: bool) -> Vec<HWND> {
@@ -634,9 +708,7 @@ fn list_peer_windows(pid: u32, main_hwnd: HWND, qt_only: bool) -> Vec<HWND> {
         if scan.qt_only && !window_looks_like_qt_or_mmui(hwnd) {
             return BOOL(1);
         }
-        let mut win_pid = 0;
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut win_pid)) };
-        if win_pid == scan.pid && !is_window_cloaked(hwnd) {
+        if window_pid(hwnd) == scan.pid && !is_window_cloaked(hwnd) {
             scan.windows.push(hwnd);
         }
         BOOL(1)
@@ -844,8 +916,10 @@ fn contains_ascii_ignore_case_u16(haystack: &[u16], needle: &[u8]) -> bool {
 
 fn discover_weixin_main_window(
     ctx: &UiaContext,
+    target_pid: Option<u32>,
 ) -> Option<(HWND, u32, Option<IUIAutomationElement>)> {
     struct ScanContext {
+        target_pid: Option<u32>,
         pids: HashMap<u32, bool>,
         candidates: Vec<(HWND, u32)>,
     }
@@ -856,9 +930,9 @@ fn discover_weixin_main_window(
         if !window_looks_like_qt_or_mmui(hwnd) {
             return BOOL(1);
         }
-        let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        let pid = window_pid(hwnd);
         if pid != 0
+            && scan.target_pid.is_none_or(|wanted| pid == wanted)
             && *scan
                 .pids
                 .entry(pid)
@@ -870,6 +944,7 @@ fn discover_weixin_main_window(
     }
 
     let mut scan = ScanContext {
+        target_pid,
         pids: HashMap::new(),
         candidates: Vec::new(),
     };
@@ -1039,6 +1114,16 @@ mod tests {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        // 按微信 4.2.1.57 和原生 Qt 各自注册的回调验收，消息投递成功不代表窗口会处理。
+        if lparam.0 == WM_LBUTTONDBLCLK as isize
+            && matches!(
+                (msg, window_title(hwnd).as_str()),
+                (0x8385, "WxTrayIconMessageWindow") | (0x8065, "QTrayIconMessageWindow")
+            )
+            && let Ok(main) = unsafe { GetWindow(hwnd, GW_OWNER) }
+        {
+            let _ = unsafe { ShowWindow(main, SW_SHOW) };
+        }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
@@ -1066,6 +1151,21 @@ mod tests {
                     640,
                     480,
                     None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                let tray = CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    class_name,
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(shell),
                     None,
                     None,
                     None,
@@ -1118,7 +1218,23 @@ mod tests {
                     Some(LPARAM(row1.as_ptr() as isize)),
                 );
 
-                tx.send((shell.0 as usize, list.0 as usize, label.0 as usize))
+                // 异步还原需要窗口所属线程持续处理消息，独立聊天窗也由 UI 线程持有。
+                let standalone = CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    class_name,
+                    w!("小林"),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_MINIMIZE,
+                    -3000,
+                    -3000,
+                    420,
+                    360,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                tx.send([shell, list, label, standalone, tray].map(|h| h.0 as usize))
                     .unwrap();
 
                 let mut msg = MSG::default();
@@ -1128,15 +1244,13 @@ mod tests {
                     }
                     DispatchMessageW(&msg);
                 }
+                DestroyWindow(standalone).unwrap();
                 DestroyWindow(list).unwrap();
                 DestroyWindow(shell).unwrap();
             }
         });
 
-        let (shell_raw, list_raw, label_raw) = rx.recv().unwrap();
-        let shell = HWND(shell_raw as _);
-        let list = HWND(list_raw as _);
-        let label = HWND(label_raw as _);
+        let [shell, list, label, standalone, tray] = rx.recv().unwrap().map(|h| HWND(h as _));
 
         let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let _apt = Apartment::new().unwrap();
@@ -1179,48 +1293,50 @@ mod tests {
         unsafe { SetWindowTextW(shell, w!("SyntheticWeixinShell")).unwrap() };
         let (b1, _) = monitor.poll(&ctx, t0 + Duration::from_secs(1), None);
         assert_eq!(b1.added.len(), 1);
-        assert_eq!(b1.added[0].id, "小林");
+        let pid = std::process::id();
+        assert_eq!(b1.added[0].id, format!("session:{pid}:小林"));
         assert_eq!(b1.added[0].body, "明天一起去骑车吗？");
         assert_eq!(b1.added[0].unread, 2);
 
-        let standalone = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("IslandWechatTestShell"),
-                w!("小林"),
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_MINIMIZE,
-                -3000,
-                -3000,
-                420,
-                360,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap()
-        };
         unsafe {
             let _ = ShowWindow(shell, SW_MINIMIZE);
         }
         assert!(unsafe { IsIconic(shell).as_bool() });
         assert!(unsafe { IsIconic(standalone).as_bool() });
+        // 来源已退出时，不能把当前实例的同名会话或主窗口当作替代。
+        assert!(!monitor.activate(&ctx, u32::MAX, "小林"));
+        assert!(!monitor.activate(&ctx, u32::MAX, ""));
+        assert_eq!(monitor.attached_pid(), pid);
+        assert!(unsafe { IsIconic(shell).as_bool() && IsIconic(standalone).as_bool() });
         // 独立聊天窗存在时，仅唤醒目标独立聊天窗，主窗口保持最小化不双开。
-        assert!(monitor.activate_with(&ctx, "小林", false));
+        assert!(monitor.activate(&ctx, pid, "小林"));
         assert!(unsafe { IsIconic(shell).as_bool() });
         assert!(unsafe { !IsIconic(standalone).as_bool() });
-        unsafe {
-            DestroyWindow(standalone).unwrap();
-        }
-
-        // 无独立聊天窗时，原地选中列表项并仅唤醒主窗口。
-        assert!(monitor.activate_with(&ctx, "周末骑行群", false));
+        // 目标会话没有独立聊天窗时，原地选中列表项并仅唤醒主窗口。
+        assert!(monitor.activate(&ctx, pid, "周末骑行群"));
         assert!(unsafe { !IsIconic(shell).as_bool() });
         let selected =
             unsafe { SendMessageW(list, LB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))) };
         assert_eq!(selected.0, 1);
 
-        assert!(monitor.activate_with(&ctx, "已滚出首屏的联系人", false));
+        // 两窗都已显示且未最小化时，一次点击就应切换到目标窗口，不能只检查可见性。
+        assert!(monitor.activate(&ctx, pid, "小林"));
+        assert_eq!(unsafe { GetForegroundWindow() }, standalone);
+        assert!(monitor.activate(&ctx, pid, ""));
+        assert_eq!(unsafe { GetForegroundWindow() }, shell);
+
+        assert!(monitor.activate(&ctx, pid, "已滚出首屏的联系人"));
+
+        for title in [w!("WxTrayIconMessageWindow"), w!("QTrayIconMessageWindow")] {
+            unsafe {
+                SetWindowTextW(tray, title).unwrap();
+                let _ = ShowWindow(shell, SW_HIDE);
+            }
+            assert!(!monitor.activate(&ctx, u32::MAX, ""));
+            assert!(unsafe { !IsWindowVisible(shell).as_bool() });
+            assert!(monitor.activate(&ctx, pid, ""), "{}", window_title(tray));
+            assert!(unsafe { IsWindowVisible(shell).as_bool() });
+        }
 
         unsafe {
             PostMessageW(Some(shell), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();

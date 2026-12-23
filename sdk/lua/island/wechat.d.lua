@@ -3,7 +3,7 @@
 ---@alias WeChatSessionKind "message"|"group"|"service"|"official"
 
 ---@class WeChatMessage
----@field id string # 稳定会话标识（优先取自 UIA AutomationId 的 session_item_ 后缀）；任务栏闪烁兜底项为 `flash:<pid>:<序号>`。
+---@field id string # 含来源进程的标识：`session:<pid>:<会话键>` 或 `flash:<pid>:<序号>`。点击时原样传给 activate。
 ---@field kind WeChatSessionKind # 会话类别：好友与普通会话、群消息、服务号或公众号/订阅号。
 ---@field title string # 会话显示名称。
 ---@field sender? string # 群聊或聚合行中解析出的发言人或账号名称。
@@ -31,11 +31,10 @@ local wechat = {}
 function wechat.watch(callback) end
 
 ---唤醒并直达微信 4.x 目标会话（单次点击只置前一个窗口，不移动系统鼠标光标）：
----通过 `weixin://` 协议让微信自身恢复主窗口（托盘隐藏的窗口无法通过 UI Automation 读取会话列表），
----省略 `id` 时仅置前微信主窗口；传入 `id` 时，若目标会话已作为独立聊天小窗打开则仅置前该小窗，
----否则在主窗口恢复后于左侧首屏可见列表中切到该会话（已滚出首屏则仅唤醒主窗口）。
----@param id? string # 可选的非空 `WeChatMessage.id` 会话标识；省略时仅唤醒微信主窗口。
----@return boolean ok # 已通过协议唤起并提交唤醒/直达请求时返回 true；监听未运行或无法投递请求时返回 false。会话定位异步完成。
+---提醒只唤醒来源进程。`flash:` 只打开主窗口；普通会话优先置前已有的独立聊天窗，
+---否则在主窗口的可见列表中切换会话。来源退出时不会改开其他微信。
+---@param id? string # 原样传入非空 WeChatMessage.id；省略时打开当前监听的主窗口，尚未附着时启动默认微信。
+---@return boolean ok # 已提交异步请求或发起手动启动时返回 true；监听未运行、来源无效或投递失败时返回 false。
 function wechat.activate(id) end
 
 return wechat
