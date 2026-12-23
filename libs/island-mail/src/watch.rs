@@ -182,7 +182,7 @@ fn watch_once(
                 session
                     .noop()
                     .map_err(|error| inbox::error(error, "network"))?;
-                // 有些服务器（QQ、163 的只读会话）在 IDLE 中不推送；每轮 NoOp 后主动让插件做一次 UID 搜索。
+                // 有些服务器（QQ、163 的只读会话）在 IDLE 中不推送；每轮 NOOP 后主动刷新收件箱。
                 signal(changed, post, plugin);
             }
         }

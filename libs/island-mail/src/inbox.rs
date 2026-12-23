@@ -1,5 +1,6 @@
 use crate::message::{self, Message};
 use imap::{Client, Error, Session, types::Flag};
+use mail_parser::{DateTime, MONTH};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -102,12 +103,17 @@ pub fn sync<T: Read + Write>(
     session: &mut Session<T>,
     previous: &Inbox,
     request: Request,
+    now: i64,
 ) -> Result<Inbox, &'static str> {
+    let cutoff = now - 3 * 86400;
     // 只允许标记本会话刚展示过的未读邮件。测试、轮询和过期请求一律只读。
     let mark = match request {
         Request::MarkRead { validity, uid }
             if previous.validity == validity
-                && previous.rows.iter().any(|r| r.uid == uid && r.unread) =>
+                && previous
+                    .rows
+                    .iter()
+                    .any(|r| r.uid == uid && r.unread && r.time >= cutoff) =>
         {
             Some(uid)
         }
@@ -165,22 +171,20 @@ pub fn sync<T: Read + Write>(
             return Err("protocol");
         }
     }
-    // 旧未读可能落在末尾 12 封之外；补查最近 12 个 UNSEEN UID，和末尾窗口合并后由插件按水位显示。
-    let unseen: Vec<u32> = match session.uid_search("UNSEEN") {
-        Ok(found) => {
-            let mut values: Vec<u32> = found.into_iter().collect();
-            values.sort_unstable_by(|a, b| b.cmp(a));
-            values.truncate(12);
-            values
-        }
-        Err(_) => Vec::new(),
-    };
-    let extra: Vec<String> = unseen
-        .iter()
-        .filter(|uid| !meta.contains_key(uid))
-        .map(|uid| uid.to_string())
-        .collect();
-    if !extra.is_empty() {
+    if first > 1 {
+        // SINCE 忽略时分秒和时区，给西半球日期留出偏移；两路结果在下载正文前统一精确截断。
+        let date = DateTime::from_timestamp(cutoff - 12 * 3600);
+        let month = MONTH[date.month as usize - 1];
+        let query = format!("UNSEEN SINCE {}-{month}-{} UNDELETED", date.day, date.year);
+        let mut unseen: Vec<_> = session
+            .uid_search(query)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        unseen.sort_unstable_by(|a, b| b.cmp(a));
+        unseen.truncate(12);
+        unseen.retain(|uid| *uid != 0 && !meta.contains_key(uid));
+        let extra: Vec<_> = unseen.iter().map(u32::to_string).collect();
         let fetched = session
             .uid_fetch(extra.join(","), "(UID FLAGS INTERNALDATE)")
             .map_err(|e| error(e, "protocol"))?;
@@ -198,41 +202,32 @@ pub fn sync<T: Read + Write>(
                     f.internal_date().map_or(0, |date| date.timestamp()),
                 ),
             );
-            if meta.len() > 24 {
-                return Err("protocol");
-            }
         }
     }
-    let mut keep: Vec<u32> = meta.keys().copied().collect();
-    keep.sort_unstable_by(|a, b| b.cmp(a));
-    keep.truncate(24);
-    let missing: Vec<String> = keep
-        .iter()
-        .filter(|uid| {
-            previous
-                .rows
-                .iter()
-                .all(|row| !(validity == previous.validity && row.uid == **uid))
-        })
-        .map(|uid| uid.to_string())
+    // 缺少 INTERNALDATE 时无法确认时效，也不取正文。相同有效期内只取新增的 UID。
+    meta.retain(|_, (_, time)| *time >= cutoff);
+    let cached = |uid| {
+        previous
+            .rows
+            .iter()
+            .find(|row| validity == previous.validity && row.uid == uid)
+    };
+    let missing: Vec<_> = meta
+        .keys()
+        .rev()
+        .filter(|&&uid| cached(uid).is_none())
+        .map(u32::to_string)
         .collect();
     // imap 对空 UID 集直接返回空结果。可写会话也只用 PEEK，避免误读其他邮件。
     let bodies = session
         .uid_fetch(missing.join(","), "(UID RFC822.SIZE BODY.PEEK[]<0.65536>)")
         .map_err(|e| error(e, "protocol"))?;
-    for uid in keep {
-        let Some(&(unread, time)) = meta.get(&uid) else {
-            continue;
-        };
+    for (uid, (unread, time)) in meta.into_iter().rev() {
         // 部分服务器会接受 STORE 却忽略标记，以随后查到的 FLAGS 为准。
         if mark == Some(uid) && unread {
             return Err("mark_read");
         }
-        let cached = previous
-            .rows
-            .iter()
-            .find(|row| validity == previous.validity && row.uid == uid);
-        let message = if let Some(row) = cached {
+        let message = if let Some(row) = cached(uid) {
             row.message.clone()
         } else {
             let data = bodies
@@ -260,6 +255,8 @@ pub fn sync<T: Read + Write>(
 mod tests {
     use super::*;
     use std::io;
+
+    const NOW: i64 = 1_796_955_825; // 2026-12-11 10:23:45 +0800
 
     struct Transcript<'a>(&'a [u8], &'a mut Vec<u8>);
     impl Read for Transcript<'_> {
@@ -290,11 +287,7 @@ mod tests {
         let mut out = Vec::new();
         let mut reply = String::from("* OK ready\r\na1 OK login\r\n* ID NIL\r\na2 OK id\r\n");
         let mut tag = 3;
-        for (epoch, seen, search, body) in [
-            (20, "", "* SEARCH 19\r\n", "001234"),
-            (20, "\\Seen", "* SEARCH\r\n", ""),
-            (21, "", "* SEARCH 19\r\n", "219876"),
-        ] {
+        for (epoch, seen, body) in [(20, "", "001234"), (20, "\\Seen", ""), (21, "", "219876")] {
             reply.push_str(&format!(
                 "* 1 EXISTS\r\n* OK [UIDVALIDITY {epoch}] valid\r\na{tag} OK [READ-ONLY] examined\r\n"
             ));
@@ -302,8 +295,6 @@ mod tests {
             reply.push_str(&format!(
                 "* 1 FETCH (UID 19 FLAGS ({seen}) INTERNALDATE \"11-Dec-2026 10:23:45 +0800\")\r\na{tag} OK fetched\r\n"
             ));
-            tag += 1;
-            reply.push_str(&format!("{search}a{tag} OK searched\r\n"));
             tag += 1;
             if !body.is_empty() {
                 let mail = format!("Subject: OTP: {body}\r\n\r\ncontent");
@@ -316,19 +307,19 @@ mod tests {
         }
         let stream = Transcript(reply.as_bytes(), &mut out);
         let mut session = login(stream, account("imap.163.com")).unwrap();
-        let first = sync(&mut session, &Inbox::default(), Request::Refresh).unwrap();
+        let first = sync(&mut session, &Inbox::default(), Request::Refresh, NOW).unwrap();
         assert_eq!(first.rows[0].message.code.as_deref(), Some("001234"));
         assert!(first.rows[0].unread && first.rows[0].time > 0);
-        let second = sync(&mut session, &first, Request::Refresh).unwrap();
+        let second = sync(&mut session, &first, Request::Refresh, NOW).unwrap();
         assert!(!second.rows[0].unread);
         assert!(Arc::ptr_eq(&first.rows[0].message, &second.rows[0].message));
-        let third = sync(&mut session, &second, Request::Refresh).unwrap();
+        let third = sync(&mut session, &second, Request::Refresh, NOW).unwrap();
         assert_eq!(third.rows[0].message.code.as_deref(), Some("219876"));
         drop(session);
         let commands = String::from_utf8(out).unwrap();
         assert!(commands.contains("a2 ID ("));
         assert_eq!(commands.matches("EXAMINE \"INBOX\"").count(), 3);
-        assert_eq!(commands.matches("UID SEARCH UNSEEN").count(), 3);
+        assert!(!commands.contains("SEARCH"));
         assert!(!commands.contains("STORE"));
         assert_eq!(
             commands
@@ -339,16 +330,19 @@ mod tests {
     }
 
     #[test]
-    fn fetches_unseen_mail_outside_the_recent_window() {
+    fn only_downloads_the_last_72_hours_including_unseen_outside_the_tail() {
         let mut out = Vec::new();
         let mail20 = "Subject: newer\r\n\r\nbody20";
         let mail5 = "Subject: older\r\n\r\nbody5";
         let reply = format!(
             "* OK ready\r\na1 OK login\r\n\
             * 20 EXISTS\r\n* OK [UIDVALIDITY 7] valid\r\na2 OK [READ-ONLY] examined\r\n\
+            * 18 FETCH (UID 18 FLAGS ())\r\n\
+            * 19 FETCH (UID 19 FLAGS () INTERNALDATE \"11-Dec-2021 10:23:45 +0800\")\r\n\
             * 20 FETCH (UID 20 FLAGS () INTERNALDATE \"11-Dec-2026 10:23:45 +0800\")\r\na3 OK fetched\r\n\
-            * SEARCH 5 20\r\na4 OK searched\r\n\
-            * 1 FETCH (UID 5 FLAGS () INTERNALDATE \"11-Dec-2026 09:00:00 +0800\")\r\na5 OK fetched\r\n\
+            * SEARCH 4 5 20\r\na4 OK searched\r\n\
+            * 4 FETCH (UID 4 FLAGS () INTERNALDATE \"08-Dec-2026 10:23:44 +0800\")\r\n\
+            * 5 FETCH (UID 5 FLAGS () INTERNALDATE \"07-Dec-2026 18:23:45 -0800\")\r\na5 OK fetched\r\n\
             * 20 FETCH (UID 20 RFC822.SIZE {s20} BODY[]<0> {{{s20}}}\r\n{mail20})\r\n\
             * 1 FETCH (UID 5 RFC822.SIZE {s5} BODY[]<0> {{{s5}}}\r\n{mail5})\r\na6 OK fetched\r\n",
             s20 = mail20.len(),
@@ -359,7 +353,7 @@ mod tests {
             account("imap.qq.com"),
         )
         .unwrap();
-        let inbox = sync(&mut session, &Inbox::default(), Request::Refresh).unwrap();
+        let inbox = sync(&mut session, &Inbox::default(), Request::Refresh, NOW).unwrap();
         assert_eq!(
             inbox.rows.iter().map(|row| row.uid).collect::<Vec<_>>(),
             [20, 5]
@@ -369,8 +363,8 @@ mod tests {
         assert_eq!(inbox.rows[1].message.subject, "older");
         drop(session);
         let commands = String::from_utf8(out).unwrap();
-        assert_eq!(commands.matches("UID SEARCH UNSEEN").count(), 1);
-        assert!(commands.contains("UID FETCH 5 (UID FLAGS INTERNALDATE)"));
+        assert!(commands.contains("UID SEARCH UNSEEN SINCE 7-Dec-2026 UNDELETED"));
+        assert!(commands.contains("UID FETCH 5,4 (UID FLAGS INTERNALDATE)"));
         assert!(commands.contains("UID FETCH 20,5 (UID RFC822.SIZE BODY.PEEK[]<0.65536>)"));
     }
 
@@ -381,16 +375,15 @@ mod tests {
         let reply = format!(
             "* OK ready\r\na1 OK login\r\n\
             * 1 EXISTS\r\n* OK [UIDVALIDITY 7] epoch\r\n* OK [PERMANENTFLAGS (\\seen \\Flagged)] flags\r\na2 OK [READ-WRITE] selected\r\n\
-            a3 OK stored\r\n* 1 FETCH (UID 19 FLAGS (\\SEEN \\Flagged))\r\na4 OK fetched\r\n\
-            * SEARCH\r\na5 OK searched\r\n\
-            * 1 EXISTS\r\n* OK [UIDVALIDITY 7] epoch\r\na6 OK [READ-ONLY] selected\r\n\
-            * 1 EXISTS\r\n* OK [UIDVALIDITY 7] epoch\r\na7 OK [READ-WRITE] selected\r\n\
-            a8 OK ignored\r\n* 1 FETCH (UID 19 FLAGS ())\r\na9 OK fetched\r\n\
-            * SEARCH 19\r\na10 OK searched\r\n\
-            * 1 EXISTS\r\n* OK [UIDVALIDITY 8] changed\r\na11 OK [READ-WRITE] selected\r\n\
-            * 1 FETCH (UID 19 FLAGS ())\r\na12 OK fetched\r\n\
-            * SEARCH 19\r\na13 OK searched\r\n\
-            * 1 FETCH (UID 19 RFC822.SIZE {} BODY[]<0> {{{}}}\r\n{mail})\r\na14 OK fetched\r\n",
+            a3 OK stored\r\n* 1 FETCH (UID 19 FLAGS (\\SEEN \\Flagged) INTERNALDATE \"11-Dec-2026 10:23:45 +0800\")\r\na4 OK fetched\r\n\
+            * 1 EXISTS\r\n* OK [UIDVALIDITY 7] epoch\r\na5 OK [READ-ONLY] selected\r\n\
+            * 1 EXISTS\r\n* OK [UIDVALIDITY 7] epoch\r\na6 OK [READ-WRITE] selected\r\n\
+            a7 OK ignored\r\n* 1 FETCH (UID 19 FLAGS () INTERNALDATE \"11-Dec-2026 10:23:45 +0800\")\r\na8 OK fetched\r\n\
+            * 1 EXISTS\r\n* OK [UIDVALIDITY 8] changed\r\na9 OK [READ-WRITE] selected\r\n\
+            * 1 FETCH (UID 19 FLAGS () INTERNALDATE \"11-Dec-2026 10:23:45 +0800\")\r\na10 OK fetched\r\n\
+            * 1 FETCH (UID 19 RFC822.SIZE {} BODY[]<0> {{{}}}\r\n{mail})\r\na11 OK fetched\r\n\
+            * 1 EXISTS\r\n* OK [UIDVALIDITY 7] epoch\r\na12 OK [READ-ONLY] examined\r\n\
+            * 1 FETCH (UID 19 FLAGS () INTERNALDATE \"11-Dec-2026 10:23:45 +0800\")\r\na13 OK fetched\r\n",
             mail.len(),
             mail.len()
         );
@@ -404,7 +397,7 @@ mod tests {
             rows: vec![Row {
                 uid: 19,
                 unread: true,
-                time: 0,
+                time: NOW,
                 message: Arc::default(),
             }],
         };
@@ -412,19 +405,22 @@ mod tests {
             validity: 7,
             uid: 19,
         };
-        let mut mark = || sync(&mut session, &previous, request);
+        let mut mark = || sync(&mut session, &previous, request, NOW);
         assert!(!mark().unwrap().rows[0].unread);
         for reason in ["只读邮箱", "写入后仍未读"] {
             assert_eq!(mark().err(), Some("mark_read"), "{reason}");
         }
         assert_eq!(mark().unwrap().validity, 8);
+        let expired = sync(&mut session, &previous, request, NOW + 72 * 3600 + 1).unwrap();
+        assert!(expired.rows.is_empty());
         drop(session);
         let commands = String::from_utf8(out).unwrap();
         assert_eq!(commands.matches("UID STORE").count(), 2);
-        for tag in ["a3", "a8"] {
+        for tag in ["a3", "a7"] {
             assert!(commands.contains(&format!(r"{tag} UID STORE 19 +FLAGS.SILENT (\Seen)")));
         }
-        assert_eq!(commands.matches("UID SEARCH UNSEEN").count(), 3);
+        assert!(commands.contains("a12 EXAMINE \"INBOX\""));
+        assert_eq!(commands.matches("BODY.PEEK").count(), 1);
     }
 
     #[test]
@@ -436,10 +432,10 @@ mod tests {
         let reply = b"* OK ready\r\na1 OK login\r\na2 NO private detail\r\n* 9 EXISTS\r\n* OK [UIDVALIDITY 7] valid\r\na3 OK examined\r\n";
         let mut session = login(Transcript(reply, &mut out), qq()).unwrap();
         assert_eq!(
-            sync(&mut session, &Inbox::default(), Request::Test).err(),
+            sync(&mut session, &Inbox::default(), Request::Test, NOW).err(),
             Some("mailbox")
         );
-        let inbox = sync(&mut session, &Inbox::default(), Request::Test).unwrap();
+        let inbox = sync(&mut session, &Inbox::default(), Request::Test, NOW).unwrap();
         assert!(inbox.validity == 7 && inbox.rows.is_empty());
         drop(session);
         assert!(!String::from_utf8(out).unwrap().contains("FETCH"));

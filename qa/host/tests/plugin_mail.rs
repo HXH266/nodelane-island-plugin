@@ -25,7 +25,7 @@ use island_core::{
     layout::{Identity, Layout, NodeId, Paint},
     prefs::{ActionId, PrefsNode, SettingValue},
     stage::{StageEvent, TextEdit},
-    view::{Color, EditorEvent, Rect},
+    view::{Color, EditorEvent, Rect, SymbolId},
 };
 use island_script::{PluginEvent, PluginHost, UnloadResult, package};
 use prefs::page;
@@ -128,6 +128,13 @@ fn inbox_view(s: &ActivitySnapshot, logo: Option<u64>, unread: bool) -> Layout {
 
 fn circle_rect(view: &Layout, key: &str) -> Rect {
     let button = button(view, key);
+    if key.starts_with("dismiss:") {
+        assert!(
+            matches!(&button.paint, Paint::Button(b) if b.accessible_name.as_deref() == Some("关闭邮件通知"))
+        );
+        assert!(view.primitives.iter().any(|p| p.parent_button.as_ref() == Some(&button.id)
+            && matches!(&p.paint, Paint::Symbol(s) if Some(s.id) == SymbolId::parse("Dismiss"))));
+    }
     assert_eq!(
         (button.rect.width, button.rect.height, button.radius),
         (36., 36., 18.),
@@ -182,7 +189,7 @@ fn blank_install_previews_and_custom_account_store_only_a_slot() {
     let f = Fixture::new();
     let dir = f.dir.join("plugins/mail");
     fs::create_dir(&dir).unwrap();
-    let bytes = fs::read("../../packages/mail-0.1.17.island").unwrap();
+    let bytes = fs::read("../../packages/mail-0.1.18.island").unwrap();
     let verified = package::verify_package(&bytes).unwrap();
     package::extract(&bytes, &verified, &dir).unwrap();
     let source = fs::read_to_string(dir.join("init.lua")).unwrap();
@@ -335,7 +342,7 @@ island.on("step", function(command)
     elseif command == "copied" then assert(copied == "012345" and pending == "11 7")
     elseif command == "local copy" then assert(copied == "012345" and not pending)
     elseif command == "writing" then assert(pending == "10 7")
-    elseif command == "writing after delete" then assert(pending == "12 7")
+    elseif command == "writing after dismiss" then assert(pending == "12 7")
     elseif command == "idle" then assert(not pending)
     elseif command == "refreshing" then assert(pending == true)
     elseif command == "receipt" then
@@ -417,7 +424,7 @@ fn reading_during_refresh_survives_collapse_and_reopen_or_reports_denial() {
     assert!(has_code(&header));
     assert!(has(&header, "demo@example.org") && has(&header, "alias@qq.com"));
     let forward = button(&header, "forward:a:7:10").rect;
-    let delete = circle_rect(&header, "delete:a:7:10");
+    let dismiss = circle_rect(&header, "dismiss:a:7:10");
     let body = header
         .primitives
         .iter()
@@ -425,9 +432,9 @@ fn reading_during_refresh_survives_collapse_and_reopen_or_reports_denial() {
         .unwrap();
     let back = button(&header, "back").rect;
     assert_eq!(back.x, body.rect.x);
-    assert_eq!(delete.y, back.y);
-    assert_eq!(delete.right(), body.rect.right());
-    assert!(delete.x > forward.right() && delete.y < forward.y);
+    assert_eq!(dismiss.y, back.y);
+    assert_eq!(dismiss.right(), body.rect.right());
+    assert!(dismiss.x > forward.right() && dismiss.y < forward.y);
     let title = text_rect(&header, "登录");
     let logo = logo_rect(&header);
     assert!(back.right() < title.x && back.bottom() < logo.y && logo.right() <= back.right());
@@ -618,15 +625,17 @@ fn code_only_silences_ordinary_mail_and_keeps_reads_local_across_restarts() {
     assert_eq!(host.unload("mail"), UnloadResult::Exited);
     drop(host);
 
-    // 重启时不能把普通模式的新未读吞掉，也不能再弹一次。
+    // 重启首轮漏掉最高 UID，稍后补回时仍应显示未读，但不能再弹一次。
     let mut host = f.start();
+    assert!(!activity(&step(&host, "m14 7")).active);
+    step(&host, "tick");
     let restored = step(&host, "m15,m14 7");
     assert!(activity(&restored).active && !alerts(&restored, "newmail"));
     assert_eq!(host.unload("mail"), UnloadResult::Exited);
 }
 
 #[test]
-fn unread_only_and_deleting_a_notification_only_change_the_local_view() {
+fn unread_only_and_dismissing_a_notification_only_change_the_local_view() {
     let f = files(
         r#"[plugins.mail.settings]
 accounts = [{ id = "a", provider = "qq", email = "test@qq.com", password = "slot" }]
@@ -643,7 +652,7 @@ accounts = [{ id = "a", provider = "qq", email = "test@qq.com", password = "slot
     let fresh = step(&host, "11 7");
     let list = inbox_view(activity(&fresh), Some(logo_hash("qq")), true);
     assert!(has_code(&list));
-    click(&host, &list, "delete:a:7:11");
+    click(&host, &list, "dismiss:a:7:11");
     let after = step(&host, "idle");
     assert!(
         after
@@ -655,6 +664,10 @@ accounts = [{ id = "a", provider = "qq", email = "test@qq.com", password = "slot
     assert!(!has_code(&hidden));
     step(&host, "tick");
     assert!(step(&host, "11 7").is_empty());
+    assert_eq!(host.unload("mail"), UnloadResult::Exited);
+    drop(host);
+    let mut host = f.start();
+    assert!(!activity(&step(&host, "11 7")).active);
     let mut cfg = host.plugins()[0].settings.clone();
     cfg.insert("unread_only".into(), false.into());
     assert!(host.send("mail", PluginEvent::Settings(cfg)));
@@ -662,7 +675,7 @@ accounts = [{ id = "a", provider = "qq", email = "test@qq.com", password = "slot
     let view = inbox_view(activity(&shown), Some(logo_hash("qq")), false);
     assert!(has_code(&view));
 
-    // 刷新占用连接时先阅读再删除，删除不能取消已排队的阅读同步。
+    // 刷新占用连接时先阅读再关闭通知，不能取消已排队的阅读同步。
     step(&host, "tick");
     let fresh = step(&host, "w12 7");
     let banner = fresh
@@ -676,15 +689,15 @@ accounts = [{ id = "a", provider = "qq", email = "test@qq.com", password = "slot
     step(&host, "tick");
     click(&host, &expanded(&activity(&fresh).views), "open:a:7:12");
     let detail = expanded(&activity(&step(&host, "refreshing")).views);
-    let delete = circle_rect(&detail, "delete:a:7:12");
+    let dismiss = circle_rect(&detail, "dismiss:a:7:12");
     let copy = button(&detail, "copy:a:7:12").rect;
     assert!(has(&detail, "WWWWWWW1"));
-    assert!(copy.right() <= delete.x && copy.width >= 115.);
-    click(&host, &detail, "delete:a:7:12");
+    assert!(copy.right() <= dismiss.x && copy.width >= 115.);
+    click(&host, &detail, "dismiss:a:7:12");
     let hidden = step(&host, "refreshing");
     assert!(!has(&expanded(&activity(&hidden).views), "WWWWWWW1"));
     step(&host, "w12 7");
-    step(&host, "writing after delete");
+    step(&host, "writing after dismiss");
     step(&host, "w12 7");
     assert_eq!(host.unload("mail"), UnloadResult::Exited);
 }
@@ -748,7 +761,7 @@ accounts = [
     let toolbar = ["next", "compose", "refresh", "settings"].map(|key| circle_rect(&list, key));
     assert_eq!(
         toolbar[3].right(),
-        circle_rect(&list, "delete:1:1:1").right()
+        circle_rect(&list, "dismiss:1:1:1").right()
     );
     let gap = toolbar[3].x - toolbar[2].right();
     assert!(gap > 0.);
@@ -1484,7 +1497,7 @@ fn island_new_mail_sends_from_the_activity() {
     step(&host, "tick");
     assert_eq!(
         circle_rect(&home, "settings").right(),
-        circle_rect(&home, "delete:a:7:10").right()
+        circle_rect(&home, "dismiss:a:7:10").right()
     );
     circle_rect(&home, "compose");
     click(&host, &home, "compose");

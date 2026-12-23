@@ -34,12 +34,12 @@
 
 ## 阅读和复制
 
-- 后台为每个邮箱另开一条只读 INBOX 的 IMAP IDLE 监听连接：服务器支持推送时，新信件到达立即触发收信；监听每 60 秒结束 IDLE 并发送 NOOP/触发一次 UID 搜索，兼顾 QQ、163 等只读会话不推送的情况。另每 30 秒（可调至 10–600 秒）兜底收信，也可在岛上点刷新。登录失败后等手动刷新或重新配置再试。
-- 首次同步或启动时，收件箱里已有的未读邮件会按服务器 `\Unseen` 状态显示在列表中并计入红点，但不弹提醒、也不会批量改动邮箱。插件记住首次接入起点与已读水位；之后新到的未读邮件才按渠道提醒，重启后离线期间的新未读会亮红点、不补弹。邮箱重建、UID 有效期变化时重新建立起点。
-- 同步同时读取末尾 12 封邮件和服务器最近 12 封 `UNSEEN` 邮件（最多 24 封），窗口外的旧未读也能被取回。
-- 默认开启**只显示未读**。打开邮件、成功复制验证码或删除通知后，该邮件从未读列表隐藏。关闭后显示最近 12 封邮件（含已读）及窗口外最近未读。
+- 每个邮箱通过只读 IMAP IDLE 监听新邮件，收到推送立即刷新，60 秒无推送也会刷新。另每 30 秒（可调至 10–600 秒）兜底收信，也可在岛上点刷新。登录失败后等手动刷新或重新配置再试。
+- 从 0.1.18 起，每个账号只预览**最近 3 天（滚动 72 小时）**的邮件。检查收件箱末尾 12 封，再补查最近 12 封未读，合并去重。以服务器收信时间 `INTERNALDATE` 为准，过期或时间缺失的邮件不下载正文、不亮红点、不修改已读状态。
+- 首次同步或重启时，近 3 天的未读邮件会亮红点，但不补弹提醒。插件记住每个账号已同步的最高 UID，之后只提醒新到的未读邮件。收件箱的 UID 有效期变化时重新建立起点。
+- 默认开启**只显示未读**。打开邮件、成功复制验证码或关闭通知后，该邮件从未读列表隐藏。关闭此选项后也显示预览范围内的已读邮件。
 - 在「收信」开启**只显示验证码**（默认关闭），普通邮件不显示也不弹窗，在本机自动视为已读，不亮红点；收件箱只保留带验证码的邮件。新验证码仍会提醒。开启期间，打开邮件、成功复制验证码都只在本机标为已读，不改动服务器。关闭后不补报已静默的邮件，普通邮件恢复显示。
-- 在收件箱列表或详情点垃圾桶图标会撤回通知并在本机标为已读、隐藏该邮件。切换到全部邮件后可重新查看。这个操作不删除服务器邮件，也不发起或取消已读同步；此前打开详情触发的同步会继续。在「邮箱账号」列表点账号右侧的删除按钮可移除账号、设置与已保存的授权码。
+- 在收件箱列表或详情点 **×** 关闭通知，邮件只在本机标为已读并隐藏，切换到全部邮件后可重新查看。关闭通知不删除服务器邮件，也不发起或取消已读同步；此前打开详情触发的同步会继续。在「邮箱账号」列表点账号右侧的删除按钮可移除账号、设置与已保存的授权码。
 - 插件列表使用白底邮箱图标。灵动岛上，未添加账号、查看合并收件箱或使用自定义邮箱时显示透明底信封。其他邮箱显示服务商标志，网易 163 和 126 共用网易标志。
 - 红点表示当前视图有本机未读的邮件。多账号时点右箭头切换。列表最多显示 16 封，合并视图按收信时间排序。
 - 展开收件箱，滚轮翻页，点邮件阅读正文，点返回回到列表。主题、时间和收发地址固定在顶部。收件人优先显示单个 `To` 地址，群发或缺失时显示收信账号。
@@ -63,12 +63,12 @@
 先监听 `island.mail.ready`，再调用 `mail.open { host, port, user, password, timeout_ms }`。`port` 可省略，每轮总时限 `timeout_ms` 默认为 10000 毫秒。`mail.test` 参数相同，只验证登录和 `EXAMINE INBOX`，成功时返回空列表和 `validity`，不下载邮件。`mail.send(options, message)` 启动一次性 SMTP 发信任务，成功返回任务句柄；`options` 为 `{ host, port?, tls?, user, password, timeout_ms? }`（`tls` 默认 `"tls"` 直接 TLS，可设 `"starttls"`，`port` 默认 465），`message` 为 `{ from, to, cc?, bcc?, subject?, body?, in_reply_to?, references? }`。参数、地址、头部或正文无效时同步返回 `nil, "invalid"`。
 
 - 两个入口返回会话，启动失败返回 `nil, "invalid" | "unavailable"`。事件不含邮件和凭据。收到事件后检查等待中的各会话，并用一次定时器兜底以免事件丢失。
-- `session:poll()` 未完成时无返回值；完成后取走一次结果。成功返回按 UID 降序排列的数组，附 `validity`。每封含 `uid`、`unread`、`time`（Unix 秒或 `0`）、`sender`、`address`、`recipient`（单个收件地址，否则为空串）、`subject`、`body` 和可选 `code` 字符串；可选 `reply_to`、`message_id`（含尖括号）、`references`（空格分隔的 Message-ID）以及 `to`、`cc` 地址数组（各最多 20 个）。失败返回 `nil` 和 `network`（网络）、`proxy`（系统代理查询或隧道失败）、`tls`（握手）、`timeout`（超时）、`auth`（登录被拒）、`mailbox`（收件箱被拒）、`mark_read`（已读写入被拒或未生效）、`protocol`（协议异常）、`unavailable`（运行环境不可用）或 `closed`（已关闭），关闭会话后才能重新连接。
+- `session:poll()` 未完成时无返回值；完成后取走一次结果。成功返回按 UID 降序排列的数组，附 `validity`。每封含 `uid`、`unread`、`time`（服务器收信时间，Unix 秒）、`sender`、`address`、`recipient`（单个收件地址，否则为空串）、`subject`、`body` 和可选 `code` 字符串；可选 `reply_to`、`message_id`（含尖括号）、`references`（空格分隔的 Message-ID）以及 `to`、`cc` 地址数组（各最多 20 个）。失败返回 `nil` 和 `network`（网络）、`proxy`（系统代理查询或隧道失败）、`tls`（握手）、`timeout`（超时）、`auth`（登录被拒）、`mailbox`（收件箱被拒）、`mark_read`（已读写入被拒或未生效）、`protocol`（协议异常）、`unavailable`（运行环境不可用）或 `closed`（已关闭），关闭会话后才能重新连接。
 - `mail.send` 返回的 `IslandMailSendJob` 提供 `job:poll()` 和 `job:close()`。`poll` 未完成时无返回值，成功返回 `true`，失败返回 `nil` 和 `network`、`proxy`、`tls`、`timeout`、`auth`、`sender`、`recipient`、`rejected`、`protocol`、`unavailable` 或 `closed`。结果取走后关闭任务，卸载前也须关闭。SMTP 支持 AUTH PLAIN 和 AUTH LOGIN，仅通过 TLS 或完成 STARTTLS 后发送凭据。邮件对象使用固定 `Date`、`Message-ID`、`From`、`To`、可选 `Cc`、`Subject`、可选 `In-Reply-To`/`References`、`MIME-Version` 与 UTF-8 Base64 正文；拒绝含换行、控制字符或非 ASCII 的发件/收件地址，避免邮件头注入和只走 ASCII SMTP 时产生地址歧义。
 - `session:refresh()` 在上次收信成功并取走结果后复用 TLS 连接。返回 `true`，或 `nil, "busy" | "closed"`。按 UID 有效期和 UID 复用正文，只下载缺失的部分。
 - `mail.watch(options)` 使用与 `mail.open` 相同的账号参数启动独立只读 IDLE 监听线程，成功返回 `IslandMailWatcher`，参数或运行环境无效时返回 `nil, "invalid" | "unavailable"`。`watcher:poll()` 在收到 `island.mail.ready` 后取是否有新信或断线重连变化，无变化返回空；`watcher:close()` 取消并回收线程，可重复调用。服务器不支持 IDLE 时监听线程自动结束，不影响主收信会话；监听和主连接各自使用独立 TLS 连接。
 - `session:mark_read(validity, uid)` 只接受两个非零 32 位无符号整数。返回同 `refresh`，参数不合法时返回 `nil, "invalid"`。仅对当前快照内的未读邮件，在 `SELECT INBOX` 后再次核对 UID 有效期，再通过 `UID STORE` 追加 `\Seen`，不覆盖其他标志。过期请求只刷新。用 `poll` 取回最新收件箱。
-- `mail.read_state(key[, data])` 读写本机已读记录，不连接服务器。`key` 是由账号 ID、服务器、端口和登录名组成的 1–1024 字节键，不含凭据。记录保存在 `%LOCALAPPDATA%\Island\state\mail`，文件名为键的 SHA-256 摘要。`data` 用冒号分隔 UID 有效期、首次接入起点、静默模式下的普通邮件水位和预览内至多 12 个本机已读的 UID，均为 32 位无符号整数。省略时读取，首次读取返回空串。成功返回记录，失败返回 `nil, "invalid" | "unavailable"`。文件不可用时插件仅在内存中维护已读状态。
+- `mail.read_state(key[, data])` 读写本机已读记录，不连接服务器。`key` 是由账号 ID、服务器、端口和登录名组成的 1–1024 字节键，不含凭据。记录保存在 `%LOCALAPPDATA%\Island\state\mail`，文件名为键的 SHA-256 摘要。`data` 用冒号分隔 UID 有效期、首次接入起点、已同步的最高 UID 和预览内至多 12 个本机已读的 UID，均为 32 位无符号整数。省略时读取，首次读取返回空串。成功返回记录，失败返回 `nil, "invalid" | "unavailable"`。文件不可用时插件仅在内存中维护已读状态。
 - 取消、测试结束、切换账号和卸载时调用 `session:close()`，会停止并回收线程，可重复调用；监听句柄同时调用 `watcher:close()`。
 
 [随包模块](index.md) · [插件开发契约](../guide/api.md)
