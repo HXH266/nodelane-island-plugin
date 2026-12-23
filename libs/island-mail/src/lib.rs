@@ -20,7 +20,7 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 use watch::Watcher;
 
@@ -62,7 +62,8 @@ impl Worker {
                     let mut session = inbox::login(stream, account)?;
                     let mut last = Arc::<Inbox>::default();
                     loop {
-                        last = Arc::new(inbox::sync(&mut session, &last, request)?);
+                        let now = UNIX_EPOCH.elapsed().map_err(|_| "unavailable")?.as_secs();
+                        last = Arc::new(inbox::sync(&mut session, &last, request, now as i64)?);
                         deliver(Ok(last.clone()));
                         if matches!(request, Request::Test) {
                             return Ok(());

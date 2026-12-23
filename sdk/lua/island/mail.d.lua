@@ -10,7 +10,7 @@
 ---@class IslandMailMessage
 ---@field uid integer
 ---@field unread boolean # 邮箱服务器的未读标志，不含本机静默与已读状态。
----@field time integer # INTERNALDATE 的 Unix 秒，缺失时为 0。
+---@field time integer # INTERNALDATE 的 Unix 秒，缺失或早于最近 72 小时的邮件不进入预览。
 ---@field sender string
 ---@field address string
 ---@field reply_to? string # Reply-To 首个地址；缺失时省略。
@@ -93,7 +93,7 @@ local mail = {}
 function mail.open(options) end
 
 ---启动只读 INBOX 的 IMAP IDLE 监听连接。服务器支持推送时新信件到达会触发 island.mail.ready；
----不支持 IDLE 时线程自动退出，不返回错误。每 60 秒无推送时也唤醒一次以触发 UID 搜索兜底。
+---不支持 IDLE 时线程自动退出，不返回错误。每 60 秒无推送时也唤醒一次以刷新收件箱。
 ---@param options IslandMailOptions
 ---@return IslandMailWatcher? watcher, "invalid"|"unavailable"|nil err
 function mail.watch(options) end
@@ -111,7 +111,7 @@ function mail.send(options, message) end
 
 ---读写本机已读记录。省略 data 时读取，首次读取返回空串。不会修改 IMAP 标志。
 ---@param key string # 账号标识、服务器、端口和登录名组成的稳定键，不含授权码。
----@param data? string # 冒号分隔的 UIDVALIDITY、首次接入起点、静默模式下的普通邮件水位和至多 12 个本机已读 UID。
+---@param data? string # 冒号分隔的 UIDVALIDITY、首次接入起点、已同步的最高 UID 和至多 12 个本机已读 UID。
 ---@return string? data, "invalid"|"unavailable"|nil err
 function mail.read_state(key, data) end
 
