@@ -5,7 +5,7 @@ use crate::{
     parser::SessionKind,
     uia::{
         Apartment, Monitor, TargetFilter, UiaContext, is_moments_window, is_weixin_process,
-        open_weixin_uri, window_looks_like_qt_or_mmui,
+        open_weixin_uri, window_looks_like_qt_or_mmui, window_pid,
     },
 };
 use std::{
@@ -48,7 +48,7 @@ const CLASS_NAME: windows::core::PCWSTR = w!("IslandWeChatFlash");
 #[derive(Default)]
 struct Shared {
     pending: Batch,
-    activation: Option<(String, bool)>,
+    activation: Option<(u32, String)>,
     dirty: bool,
     flash: Option<u32>,
     notified: bool,
@@ -85,9 +85,7 @@ unsafe extern "system" fn shell_proc(
         if window.is_invalid() {
             return;
         }
-        let mut pid = 0;
-        // SAFETY: 只读取闪光窗口所属进程号，再用现有进程路径校验是否微信。
-        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        let pid = window_pid(window);
         // 朋友圈与聊天窗口同属微信进程，不能用朋友圈的闪烁确认私聊或生成兜底提醒。
         if pid == 0 || !is_weixin_process(pid) || is_moments_window(window) {
             return;
@@ -219,10 +217,7 @@ unsafe extern "system" fn on_win_event(
                     return;
                 }
             } else {
-                let mut fg_pid = 0;
-                // SAFETY: 仅查询新前台窗口所属进程号，只在切入或切离微信时才唤醒采样。
-                unsafe { GetWindowThreadProcessId(window, Some(&mut fg_pid)) };
-                let is_wx = fg_pid == attached_pid;
+                let is_wx = window_pid(window) == attached_pid;
                 let was_wx = target.was_wechat_fg.swap(is_wx, Ordering::Relaxed);
                 if !is_wx && !was_wx {
                     return;
@@ -286,7 +281,23 @@ pub struct Worker {
     thread: Option<JoinHandle<()>>,
     thread_id: u32,
     shared: Arc<Mutex<Shared>>,
+    pid: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
+}
+
+fn activation_target(id: &str, attached_pid: u32) -> Option<(u32, &str)> {
+    // 旧版裸会话键只指向当前监听实例。带来源的标识即使损坏也不能退回默认微信。
+    let (pid, key) = if let Some(rest) = id.strip_prefix("session:") {
+        let (pid, key) = rest.split_once(':')?;
+        (pid.parse().ok()?, (!key.is_empty()).then_some(key)?)
+    } else if let Some(rest) = id.strip_prefix("flash:") {
+        let (pid, seq) = rest.split_once(':')?;
+        seq.parse::<u64>().ok()?;
+        (pid.parse().ok()?, "")
+    } else {
+        (attached_pid, id)
+    };
+    (pid != 0).then_some((pid, key))
 }
 
 impl Worker {
@@ -295,11 +306,13 @@ impl Worker {
         let stop = Arc::new(AtomicBool::new(false));
         let slot = shared.clone();
         let running = stop.clone();
+        let pid = Arc::new(AtomicU32::new(0));
+        let pid_atom = pid.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let handle = thread::Builder::new()
             .name("island.wechat".into())
             .spawn(move || {
-                let _ = run_loop(slot, running, ready_tx, notify);
+                let _ = run_loop(slot, running, pid_atom, ready_tx, notify);
             })
             .ok()?;
         let Ok(thread_id) = ready_rx.recv() else {
@@ -310,6 +323,7 @@ impl Worker {
             thread: Some(handle),
             thread_id,
             shared,
+            pid,
             stop,
         })
     }
@@ -320,22 +334,29 @@ impl Worker {
         (!shared.pending.is_empty()).then(|| std::mem::take(&mut shared.pending))
     }
 
-    pub fn activate(&self, session_key: String) -> bool {
-        // 点击回调内先同步走 weixin:// 协议唤起微信（保留前台激活权，并让微信自身恢复托盘窗口）；
-        // 会话定位交给工作线程异步完成，避免插件消息泵等待 UIA。
+    pub fn activate(&self, id: String) -> bool {
         if self.shared.lock().unwrap().closed {
             return false;
         }
-        let launched = open_weixin_uri();
-        {
-            let mut shared = self.shared.lock().unwrap();
-            if shared.closed {
-                return false;
-            }
-            shared.activation = Some((session_key, launched));
+        let attached = self.pid.load(Ordering::Relaxed);
+        // 只有空收件箱的「打开微信」且尚未附着时才允许启动系统默认客户端。
+        if id.is_empty() && attached == 0 {
+            return open_weixin_uri();
         }
-        let woken = wake(self.thread_id);
-        launched || woken
+        let Some((pid, key)) = activation_target(&id, attached) else {
+            return false;
+        };
+        if !is_weixin_process(pid) {
+            return false;
+        }
+        // 点击回调只向来源进程授予前台权限，窗口查找和 UIA 仍在工作线程执行。
+        let _ = unsafe { AllowSetForegroundWindow(pid) };
+        let mut shared = self.shared.lock().unwrap();
+        if shared.closed || !wake(self.thread_id) {
+            return false;
+        }
+        shared.activation = Some((pid, key.to_owned()));
+        true
     }
 
     pub fn stop(&mut self) {
@@ -357,6 +378,7 @@ impl Drop for Worker {
 fn run_loop(
     slot: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
+    pid_atom: Arc<AtomicU32>,
     ready: mpsc::SyncSender<u32>,
     notify: impl Fn(),
 ) -> Option<()> {
@@ -366,7 +388,6 @@ fn run_loop(
     }
     let _apartment = Apartment::new().ok()?;
     let ctx = UiaContext::new().ok()?;
-    let pid_atom = Arc::new(AtomicU32::new(0));
     let _ = HOOK.with(|cell| {
         cell.set(HookTarget {
             slot: slot.clone(),
@@ -393,7 +414,7 @@ fn run_loop(
     let mut flash_pending: Option<FlashPending> = None;
     let mut flash_reads: Vec<Instant> = Vec::new();
     let mut shown_flash: Vec<(u32, String)> = Vec::new();
-    let mut told_at: Option<Instant> = None;
+    let mut told_at: Option<(u32, Instant)> = None;
     let mut flash_sequence: u64 = 0;
     let _shell = ShellHook::new(&slot);
 
@@ -453,8 +474,8 @@ fn run_loop(
         }
 
         let mut woke_window = false;
-        if let Some((key, launched)) = activation {
-            let ok = monitor.activate_with(&ctx, &key, launched);
+        if let Some((pid, key)) = activation {
+            let ok = monitor.activate(&ctx, pid, &key);
             let pid = monitor.attached_pid();
             pid_atom.store(pid, Ordering::Relaxed);
             ProcessHooks::sync(&mut proc_hooks, pid);
@@ -515,12 +536,13 @@ fn run_loop(
             ProcessHooks::sync(&mut proc_hooks, pid);
             let had_content = !batch.added.is_empty() || !batch.updated.is_empty();
             if had_content {
-                told_at = Some(Instant::now());
-                for (_, id) in shown_flash.drain(..) {
-                    if !batch.removed.iter().any(|removed| removed == &id) {
-                        batch.removed.push(id);
-                    }
+                // 双开时，A 的真实消息不能撤回或压掉 B 的闪烁提醒。
+                told_at = Some((pid, Instant::now()));
+                for (_, id) in shown_flash.extract_if(.., |(source, _)| *source == pid) {
+                    batch.removed.push(id);
                 }
+            }
+            if had_content && flash_pending.as_ref().is_some_and(|p| p.pid == pid) {
                 flash_pending = None;
                 flash_reads.clear();
                 disarm_thread_timer(&mut flash_timer);
@@ -528,11 +550,11 @@ fn run_loop(
                 let now = Instant::now();
                 flash_reads.retain(|due| *due > now);
                 if now >= pending.deadline {
-                    let recently_told = told_at.is_some_and(|told| {
-                        told >= pending.started
-                            || pending.started.saturating_duration_since(told) <= FLASH_SPAN
+                    let recently_told = told_at.is_some_and(|(source, told)| {
+                        source == pending.pid
+                            && pending.started.saturating_duration_since(told) <= FLASH_SPAN
                     });
-                    if !monitor.in_front() && !recently_told {
+                    if !is_wechat_foreground(pending.pid) && !recently_told {
                         batch.added.push(MessageItem {
                             id: pending.id.clone(),
                             kind: SessionKind::Message,
@@ -609,14 +631,7 @@ fn remaining_ms(deadline: Instant, now: Instant) -> u32 {
 }
 
 fn is_wechat_foreground(pid: u32) -> bool {
-    let foreground = unsafe { GetForegroundWindow() };
-    if foreground.is_invalid() {
-        return false;
-    }
-    let mut current = 0;
-    // SAFETY: 只读取前台窗口所属进程号。
-    unsafe { GetWindowThreadProcessId(foreground, Some(&mut current)) };
-    current == pid
+    window_pid(unsafe { GetForegroundWindow() }) == pid
 }
 
 fn arm_thread_timer(slot: &mut usize, delay_ms: u32) {
@@ -632,5 +647,24 @@ fn disarm_thread_timer(slot: &mut usize) {
             let _ = KillTimer(None, *slot);
         }
         *slot = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::activation_target;
+
+    #[test]
+    fn activation_uses_the_notifying_instance_even_after_reattach() {
+        assert_eq!(
+            activation_target("session:123:群:一", 456),
+            Some((123, "群:一"))
+        );
+        assert_eq!(activation_target("flash:123:1", 456), Some((123, "")));
+        assert_eq!(activation_target("wxid_1", 456), Some((456, "wxid_1")));
+        assert_eq!(activation_target("", 456), Some((456, "")));
+        for bad in ["session:0:x", "session:123:", "flash:bad:1", "flash:123"] {
+            assert_eq!(activation_target(bad, 456), None);
+        }
     }
 }

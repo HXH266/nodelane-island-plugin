@@ -3,7 +3,7 @@
 @id          wechat
 @name        微信消息
 @description 通过 UI Automation 读取微信 4.x 会话未读消息，分类提醒并支持点按直达或唤醒微信
-@version     0.1.20
+@version     0.1.23
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -116,11 +116,8 @@ local function format_row(item)
   local activate = item.activate
   if activate == nil and item.id then
     local target = item.id
-    if target:sub(1, 6) == "flash:" then
-      activate = function() return wechat.activate() end
-    else
-      activate = function() return wechat.activate(target) end
-    end
+    -- 闪烁兜底也要回传完整标识，双开时才能唤醒发出提醒的实例。
+    activate = function() return wechat.activate(target) end
   end
 
   return {
@@ -310,7 +307,8 @@ end
 
 local function is_group_join(item)
   -- 4.2.1 的会话 ID 可能只是显示名，群名不带“群”时会归到普通会话。
-  if item.kind ~= "group" and not (item.kind == "message" and item.id == item.title) then return false end
+  local key = item.id:match("^session:%d+:(.*)$") or item.id
+  if item.kind ~= "group" and not (item.kind == "message" and key == item.title) then return false end
   -- 只匹配无发言人的完整系统摘要，群成员转述或讨论入群仍正常提醒。
   if item.sender or not item.body or not item.body:find("加入", 1, true) then return false end
   local text = item.body:gsub("“", '"'):gsub("”", '"'):gsub("%s+", "")
