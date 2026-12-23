@@ -68,6 +68,11 @@ island.after = function(ms, fn)
     delay = ms / 1000
     return { cancel = register("tick", fn) }
 end
+local rotation_ms
+island.every = function(ms, fn)
+    rotation_ms = ms
+    return { cancel = register("rotate", fn) }
+end
 local function take(key)
     local fn = assert(pending[key], key)
     pending[key] = nil
@@ -105,6 +110,8 @@ end
 island.on("step", function(input)
     local cmd, arg = input:match("^(%S+)%s*(.*)$")
     if cmd == "tick" then now = tonumber(arg) or now + delay; take("tick")()
+    elseif cmd == "rotation" then assert((pending.rotate and rotation_ms or 0) == tonumber(arg))
+    elseif cmd == "rotate" then assert(pending.rotate)()
     elseif cmd == "delay" then assert(delay == tonumber(arg))
     elseif cmd == "expect" then assert(urls[#urls] == arg, urls[#urls])
     elseif cmd == "expect_sina" then assert(pending.sina and urls.sina == arg, tostring(urls.sina))
@@ -327,13 +334,32 @@ fn quotes_selection_minute_cancellation_and_unload() {
     assert!(has(&compact, "平安银行") && has(&compact, "+1.00%"));
     step(&host, "expect sz000001,sh510300,sh000001,bj920001");
     present(&host, Some(Presentation::Expanded));
-    // 首屏九宫格热力砖块一次容纳最多 9 只自选，不预先发分时请求；4 只标的同屏直接可见。
+    // 默认单列，每只自选占满一行；总览复用快照，不预取分时。
     let ov = view_after(&host, "no_min");
     assert!(
         has(&ov, "自选总览") && has(&ov, "涨 2") && has(&ov, "BJ920001") && has(&ov, "暂无报价")
     );
-    assert!(has(&ov, "添加自选"));
-    button(&ov, "添加自选");
+    let first = button(&ov, "查看平安银行").rect;
+    let second = button(&ov, "查看沪深300ETF").rect;
+    assert_eq!(first.width, 432.);
+    assert!(first.bottom() < second.y && second.x == first.x);
+    for label in [
+        "SZ000001",
+        "盘中",
+        "10:00",
+        "10.10",
+        "昨收 10.00",
+        "+0.10",
+        "+1.00%",
+    ] {
+        assert!(has(&ov, label), "单列缺少 {label}");
+    }
+    button(&ov, "管理自选与提醒");
+    // 总览只保留刷新和管理两个入口，添加与设置共用同一页。
+    assert_eq!(
+        ov.buttons().filter(|p| p.path.slot != Slot::Bottom).count(),
+        2
+    );
     click(&host, &ov, "查看平安银行");
     let bank = view_after(&host, "expect sz000001");
     // 详情页内无需退回总览，直接点下一只自选切换到沪深300ETF 并撤回上一只分时请求。
@@ -379,6 +405,118 @@ fn quotes_selection_minute_cancellation_and_unload() {
 }
 
 #[test]
+fn rotation_follows_visible_watchlist_and_pauses_for_detail() {
+    let f = fixture(
+        r#"[plugins.stocks.settings]
+provider = "tencent"
+watchlist = [
+    {id="bank",code="000001"}, {id="off",code="600519",enabled=false},
+    {id="fund",code="510300"}, {id="duplicate",code="sz000001"},
+]"#,
+    );
+    let mut host = f.start();
+    step(&host, "quotes 10.10 4.030");
+    step(&host, "rotation 0");
+    present(&host, Some(Presentation::Compact));
+    step(&host, "rotation 5000");
+    for name in ["沪深300ETF", "平安银行"] {
+        let q = step(&host, "rotate").unwrap();
+        let compact = layout::compact(&q.views, 1280., CompactKind::Single, None, &Monospace);
+        assert!(has(&compact, name));
+    }
+    // 轮播不修改行情时钟，也不发任何网络请求。
+    step(&host, "delay 15");
+    step(&host, "lunch");
+    present(&host, Some(Presentation::Expanded));
+    let ov = view_after(&host, "rotation 0");
+    click(&host, &ov, "查看沪深300ETF");
+    view_after(&host, "expect sh510300");
+    activity::change(
+        &mut host,
+        "header_height=64\nrotate_interval=9".parse().unwrap(),
+    );
+    let q = step(&host, "rotation 0").unwrap();
+    assert_eq!(q.views.expanded.header_height, Some(64.));
+    assert!(has(&expanded(&q), "SH510300"));
+    step(&host, "no_qt");
+    view_after(
+        &host,
+        r#"minutes {"code":0,"data":{"sh510300":{"data":{"date":"20261217","data":[]}}}}"#,
+    );
+    present(&host, Some(Presentation::Compact));
+    step(&host, "rotation 9000");
+    let q = step(&host, "rotate").unwrap();
+    assert!(has(
+        &layout::compact(&q.views, 1280., CompactKind::Single, None, &Monospace),
+        "平安银行"
+    ));
+    present(&host, None);
+    step(&host, "rotation 0");
+    present(&host, Some(Presentation::Minimal));
+    step(&host, "rotation 9000");
+    activity::change(&mut host, "auto_rotate=false".parse().unwrap());
+    step(&host, "rotation 0");
+    step(&host, "lunch");
+    activity::change(
+        &mut host,
+        "auto_rotate=true\nwatchlist=[{id='bank',code='000001'}]"
+            .parse()
+            .unwrap(),
+    );
+    step(&host, "rotation 0");
+    assert_eq!(host.unload("stocks"), UnloadResult::Exited);
+}
+
+#[test]
+fn overview_reflows_all_24_symbols_and_keeps_the_selected_page() {
+    let items = (1..=24)
+        .map(|i| format!("{{id='s{i}',code='{i:06}'}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let f = fixture(&format!(
+        "[plugins.stocks.settings]\nprovider='tencent'\nwatchlist=[{items}]"
+    ));
+    let mut host = f.start();
+    step(&host, "quotes 10.10 4.030");
+    present(&host, Some(Presentation::Expanded));
+    let ov = view_after(&host, "no_min");
+    assert!(has_on_page(&ov, 0, "SZ000004") && has_on_page(&ov, 5, "SZ000024"));
+    click(&host, &ov, "查看SZ000024");
+    let last = view_after(&host, "no_min");
+    click(&host, &last, "返回自选总览");
+    let mut q = step(&host, "no_min").unwrap();
+    for (columns, header, page) in [(1, 44, 5), (1, 64, 7), (2, 48, 2), (3, 64, 2)] {
+        if (columns, header) != (1, 44) {
+            activity::change(
+                &mut host,
+                format!("columns={columns}\nheader_height={header}")
+                    .parse()
+                    .unwrap(),
+            );
+            q = step(&host, "lunch").unwrap();
+        }
+        assert_eq!(q.views.expanded.header_height, Some(header as f32));
+        assert!(matches!(&q.views.expanded.bottom.as_ref().unwrap().kind,
+            ViewKind::Pager { initial_page, .. } if *initial_page == page));
+        let v = expanded(&q);
+        assert!(has_on_page(&v, page, "SZ000024"));
+        let a = button(&v, "查看平安银行").rect;
+        let b = button(&v, "查看SZ000002").rect;
+        assert_eq!(a.y, 36. + header as f32);
+        if columns == 1 {
+            assert!(a.bottom() < b.y);
+        } else {
+            assert!(a.y == b.y && a.right() < b.x);
+        }
+        assert!(
+            v.buttons()
+                .all(|b| b.rect.right() <= 456.5 && b.rect.bottom() <= 240.5)
+        );
+    }
+    assert_eq!(host.unload("stocks"), UnloadResult::Exited);
+}
+
+#[test]
 fn empty_minutes_survive_switching_away_and_back() {
     let f = fixture(WATCH);
     let mut host = f.start();
@@ -405,7 +543,7 @@ fn empty_minutes_survive_switching_away_and_back() {
 }
 
 #[test]
-fn closing_quotes_keep_prices_without_reactivating_or_showing_changes() {
+fn closing_quotes_keep_daily_changes_without_reactivating_or_alerting() {
     let f = fixture(
         "[plugins.stocks.settings]\nprovider='tencent'\nwatchlist=[{id='bank',code='000001',upper='10.20'}]",
     );
@@ -416,28 +554,37 @@ fn closing_quotes_keep_prices_without_reactivating_or_showing_changes() {
     assert!(step(&host, "quotes 10.10 4.000").unwrap().active);
     step(&host, "delay 5");
     let closed = step(&host, "tick").unwrap();
-    assert!(!closed.active);
+    assert!(!closed.active && has(&expanded(&closed), "+1.00%"));
     let q = step(&host, "quotes 10.20 4.000").unwrap();
     assert!(!q.active);
     let compact = layout::compact(&q.views, 1280., CompactKind::Single, None, &Monospace);
-    assert!(has(&compact, "10.20") && has(&compact, "收盘") && !has(&compact, "%"));
-    for view in [&q.views.minimal, &q.views.compact_vertical] {
-        assert!(matches!(view.as_ref().unwrap().kind, ViewKind::Symbol(_)));
-    }
+    assert!(has(&compact, "10.20") && has(&compact, "收盘") && has(&compact, "+2.00%"));
+    assert!(matches!(
+        q.views.minimal.as_ref().unwrap().kind,
+        ViewKind::Canvas(_)
+    ));
+    assert!(matches!(
+        q.views.compact_vertical.as_ref().unwrap().kind,
+        ViewKind::VStack(_)
+    ));
     let ov = expanded(&q);
-    assert!(has(&ov, "休市") && has(&ov, "收盘") && has(&ov, "10.20"));
-    for label in ["%", "涨 ", "平 ", "跌 "] {
-        assert!(!has(&ov, label), "休市后仍显示 {label}");
-    }
+    assert!(has(&ov, "收盘") && has(&ov, "10.20") && has(&ov, "+0.20") && has(&ov, "+2.00%"));
+    assert!(has(&ov, "涨 1") && !has(&ov, "盘中"));
     let ov = view_after(&host, "tick 1797490860");
     step(&host, "lunch");
     // 手动刷新和周末唤出也不应让最后一笔报价重回盘中状态。
     click(&host, &ov, "刷新行情");
     step(&host, "expect sz000001");
     let manual = step(&host, "quotes 10.20 4.000 20261217150000").unwrap();
-    assert!(!manual.active && !has(&expanded(&manual), "%"));
+    assert!(!manual.active && has(&expanded(&manual), "+2.00%"));
+    // 次日全天没有新报价，过了常规收盘点也不能把昨天的涨跌当作今天的。
+    let holiday = step(&host, "tick 1797580800").unwrap();
+    assert!(!holiday.active && !has(&expanded(&holiday), "%") && !has(&expanded(&holiday), "涨 "));
     let weekend = step(&host, "tick 1797771900").unwrap();
     assert!(!weekend.active && !has(&expanded(&weekend), "%"));
+    for view in [&weekend.views.minimal, &weekend.views.compact_vertical] {
+        assert!(matches!(view.as_ref().unwrap().kind, ViewKind::Symbol(_)));
+    }
     step(&host, "lunch");
     assert_eq!(host.unload("stocks"), UnloadResult::Exited);
 }
@@ -462,8 +609,8 @@ watchlist = [{id="bank",code="000001",upper="10.20"}, {id="gold",code="AU0"}]"#,
     step(&host, "delay 5");
     let q = step(&host, "tick").unwrap();
     let compact = layout::compact(&q.views, 1280., CompactKind::Single, None, &Monospace);
-    assert!(!q.active && has(&compact, "午休"));
-    assert!(!has(&compact, "%") && !has(&compact, "平安银行") && !has(&compact, "10.20"));
+    assert!(!q.active && has(&expanded(&q), "午休"));
+    assert!(has(&compact, "+2.00%") && !has(&compact, "平安银行") && !has(&compact, "10.20"));
     assert!(!step(&host, "fail_sina").unwrap().active);
     step(&host, "tick 1797478260");
     step(&host, "lunch");
@@ -488,7 +635,8 @@ watchlist = [
     step(&host, "expect r_hk00700,r_usBRK.B,sz000001");
     let v = view_after(&host, "quotes mixed");
     assert!(has(&v, "腾讯控股") && has(&v, "HKD") && has(&v, "10.150") && has(&v, "伯克希尔B"));
-    assert!(has(&v, "涨 2") && has(&v, "平 0") && !has(&v, "+2.30%"));
+    // 北京已到 17 日，美东仍是 16 日收盘后，当日涨跌可见但不计入盘中数。
+    assert!(has(&v, "2 盘中") && has(&v, "涨 3") && has(&v, "平 0") && has(&v, "+2.30%"));
     present(&host, Some(Presentation::Expanded));
     let ov = view_after(&host, "no_min");
     click(&host, &ov, "查看腾讯控股");
@@ -512,11 +660,11 @@ watchlist = [
             .replace("LINES", &lines),
     );
     assert!(has(&v, "美东时间") && has(&v, "16:00"));
-    assert!(!has(&v, "+2.30%") && !has(&v, "+0.23") && !has(&v, "涨跌"));
+    assert!(has(&v, "+2.30%") && has(&v, "+0.23") && has_on_page(&v, 1, "涨跌"));
     hover_chart(&host, &v, Some((0., 0.5)));
     let v = view_after(&host, "no_min");
     assert!(has(&v, "分时 09:30") && has(&v, "10.23"));
-    assert!(!has(&v, "+2.30%") && !has(&v, "+0.23"));
+    assert!(has(&v, "+2.30%") && has(&v, "+0.23"));
     // 返回总览：北京 11:45 只有港股还在交易，不能把其他市场当缺报，也不应重拉美股分时。
     click(&host, &v, "返回自选总览");
     let _ = view_after(&host, "no_min");
@@ -525,9 +673,9 @@ watchlist = [
     let q = step(&host, "quotes hk 10.200 2026/12/17 11:45:00").unwrap();
     let v = expanded(&q);
     assert!(q.active && has(&v, "收盘") && has(&v, "10.23") && has(&v, "午休"));
-    assert!(has(&v, "+2.00%") && has(&v, "涨 1") && !has(&v, "+1.00%"));
+    assert!(has(&v, "1 盘中") && has(&v, "+2.00%") && has(&v, "涨 3") && has(&v, "+1.00%"));
     let compact = layout::compact(&q.views, 1280., CompactKind::Single, None, &Monospace);
-    assert!(has(&compact, "收盘") && !has(&compact, "%"));
+    assert!(has(&compact, "收盘") && has(&compact, "+2.30%"));
     step(&host, "lunch");
     let a = triggered(&host, "hk 10.300 2026/12/17 11:45:15");
     assert!(has(&banner(&a), "涨至 10.3") && has(&banner(&a), "HKD"));
@@ -852,7 +1000,7 @@ fn candidate<'a>(p: &'a PrefsPage, code: &str, name: &str, market: &str) -> &'a 
 }
 
 #[test]
-fn add_from_overview_opens_search_and_clear_cancels_the_request() {
+fn empty_watchlist_settings_open_search_and_clear_cancels_the_request() {
     let f = fixture("[plugins.stocks.settings]\nwatchlist=[]");
     let (mut host, writes) = f.start_with_drafts();
     let (open, requests) = mpsc::channel();
@@ -862,8 +1010,9 @@ fn add_from_overview_opens_search_and_clear_cancels_the_request() {
     );
     present(&host, Some(Presentation::Expanded));
     let empty = view_after(&host, "idle");
-    assert!(has(&empty, "添加自选"));
-    click(&host, &empty, "添加自选");
+    assert_eq!(empty.buttons().count(), 1);
+    assert!(has(&empty, "还没有自选") && !has(&empty, "添加自选"));
+    click(&host, &empty, "管理自选与提醒");
     let island_script::HostAction::Settings(id) =
         requests.recv_timeout(Duration::from_secs(5)).unwrap()
     else {
@@ -1782,7 +1931,7 @@ watchlist = [
     let v = expanded(&s);
     assert!(has(&v, "10.200") && has(&v, "+2.00%"));
 
-    // 展开首屏查看九宫格全表，点击进入详情态优先拉取新浪 A 股分时；若新浪分时超时，自动回退腾讯分时并保持三位小数不回退。
+    // 从总览进入详情优先拉取新浪 A 股分时；若新浪分时超时，自动回退腾讯分时并保持三位小数不回退。
     present(&host, Some(Presentation::Expanded));
     let ov = view_after(&host, "no_min");
     click(&host, &ov, "查看平安银行");
@@ -2048,6 +2197,8 @@ fn overview_pager_restoration_alert_jump_and_hover_cleanup_on_collapse() {
     let f = fixture(
         r#"[plugins.stocks.settings]
 provider = "tencent"
+columns = 3
+header_height = 64
 watchlist = [
     {id = "s1", code = "000001", upper = "10.20"},
     {id = "s2", code = "510300"},
