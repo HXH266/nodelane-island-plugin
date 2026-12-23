@@ -9,6 +9,7 @@
 | `clock` | 无 | 宿主 0.4.7 起。常驻显示系统时间，内置多套预设与自定义占位符模板、矢量表盘与三种胶囊排版；展开首页查看可点击三周或整月阴阳双历与联网自动同步的国务院放假调休，次页查看节日与自定义纪念日精确倒计时，支持一键复制与整点报时 |
 | [`devices`](../modules/system.md) | `island/devices.dll` | 宿主 0.4.2 起。对同一设备消抖，只报告真实变化；「显示与设备」常驻显示蓝牙与 2.4G 无线鼠标、键盘、耳机等设备电量，支持每台设备的显示开关、自动/手动刷新、预警与告警阈值、颜色和电量提示 |
 | [`fluxdown`](fluxdown.md) | `fluxdown.store/NOTICE.txt` | 宿主 0.4.9 起。查看本机 FluxDown 下载任务、分段进度、速度和剩余时间，接收完成或失败提醒。启用本机管理 API 后可逐个暂停、继续 |
+| [`football`](../football.md) | `island/json.dll` | 宿主 0.4.12 起。查看西甲赛程与比分，关注球队或预约单场，接收赛前和改期提醒，可隐藏比分防剧透 |
 | [`ime`](#输入法指示) | `island/ime.dll` | 宿主 0.4.2 起。自选中英、大小写、全半角与标点的顺序、布局和样式，展开可切换四项状态并打开系统语言设置 |
 | [`mail`](../modules/mail.md) | `island/mail.dll`、`island/clipboard.dll`、`mail.store/` 下的服务商图标 | 宿主 0.4.7 起。合并多个 IMAP 收件箱近 3 天的邮件，可在岛上通过 SMTP 写信、回复和转发。默认只显示未读并同步已读，点 × 仅在本机关闭通知。可开启「只显示验证码」或关闭「只显示未读」 |
 | [`media`](#正在播放) | `island/media.dll`、`island/json.dll`、`island/apps.dll`、`media.store/coast.jpg`（预览封面）、`media.store/NOTICE.txt` | 宿主 0.4.7 起。系统播控、打开 QQ 音乐和汽水音乐、网易云红心、进度跳转、封面配色、收起态与整页同步歌词、系统主音量 |
@@ -29,7 +30,7 @@
 | [`weather`](weather.md) | `island/json.dll`、`island/location.dll` | 电脑定位或按区县、乡镇搜索选城；默认和风天气（StoneLeaves 匿名接口），可切换小米天气（中国大陆）或 Open-Meteo，所选源获取失败时自动切换其他源，查看实况、逐时和未来六天预报，背景随昼夜和天气变化 |
 | [`wechat`](../modules/wechat.md) | `island/wechat.dll`、`wechat.store/NOTICE.txt` | 宿主 0.4.2 起。通过 UI Automation 读取微信 4.x 会话未读消息，支持按好友、群消息、群聊 `@我`、服务号和公众号单独开关提醒（服务号与公众号默认关闭，提示时长默认 15 秒，1–30 秒动态可调），支持会话头像、已读联动撤回和点击唤醒直达 |
 
-哔哩哔哩、系统时间、FluxDown、正在播放、NodeSeek、快捷打开、AI 额度、股票与期货、划词翻译和天气使用宿主 0.4.2 内置的 `island.http`。
+哔哩哔哩、系统时间、FluxDown、足球比分、正在播放、NodeSeek、快捷打开、AI 额度、股票与期货、划词翻译和天气使用宿主 0.4.2 内置的 `island.http`。
 
 商店和安装后的 `@icon` 共用 `plugins/<id>/assets/icon.png`。哔哩哔哩使用[客户端下载页](https://app.bilibili.com/)的[小电视图标](https://i0.hdslb.com/bfs/activity-plat/static/20220518/49ddaeaba3a23f61a6d2695de40d45f0/2nqyzFm9He.jpeg)，NodeSeek 使用[首页](https://www.nodeseek.com/)的[站点标识](https://www.nodeseek.com/static/image/favicon/android-chrome-512x512.png)，[FluxDown](https://github.com/zerx-lab/FluxDown/blob/v0.6.14/assets/logo/windows/app_icon.ico) 和 QQ 使用各自的 Windows 客户端图标。邮箱使用白底信封，岛内另绘透明底信封。随手记使用自绘黄色折角便签，股票与期货使用自绘红绿蜡烛图，输入法指示使用自绘蓝橙双键帽，系统时间使用自绘深蓝表盘与日历角标。AI 额度以 ChatGPT Windows 客户端标志为参考，用 `gpt-image-2.6-sunburst` 生成。其余九枚由同一模型成组生成后分切、调色。
 
