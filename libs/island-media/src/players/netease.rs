@@ -3,8 +3,7 @@
 mod cleardesk;
 
 use super::{
-    Bridge, Check, Identity, Like, LocalControl, LocalTarget, Playback, Profile, Provider,
-    STANDARD, window,
+    Bridge, Check, Identity, Like, LocalControl, LocalTarget, Playback, Profile, STANDARD, window,
 };
 use crate::{
     media::{Command, Manager, Source, State, Track, changed, sessions},
@@ -39,7 +38,7 @@ pub(super) const PROFILE: Profile = Profile {
         "neteasecloudmusic",
         "网易云音乐",
     ],
-    provider: Provider::NetEase,
+    local_log: true,
     bridge: Some(Bridge {
         // InfLink-rs 将曲目编号写入流派。标记只用于匹配同曲，不授予播控权限。
         song_id: |p| {
@@ -366,7 +365,6 @@ impl Log {
         };
         Some(Playback {
             timeline,
-            local_seek: seek.is_some() && timeline.duration > 0.,
             local: seek,
             like: Like::Unsupported,
             cover_url: song.cover_url,
@@ -1697,12 +1695,10 @@ mod tests {
         let Playback {
             timeline: t,
             local,
-            local_seek,
             like,
             cover_url: image,
             song_id,
         } = adapter.resolve(&track, LocalAccess::Seek, native, 0., false, false);
-        assert!(!local_seek);
         assert_eq!(song_id, Some(75));
         assert_eq!(like, Like::Unsupported);
         assert_eq!(

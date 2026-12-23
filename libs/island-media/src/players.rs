@@ -1,13 +1,10 @@
 //! 适配入口：普通播放器只登记 SMTC 标识和校时参数；独有数据源放到同名子模块。
-mod accessible;
 mod netease;
 mod qqmusic;
 mod soda;
 mod window;
 
 pub(crate) use netease::Reader;
-pub(crate) use qqmusic::Removal;
-pub(crate) use soda::SodaReceipt;
 use std::{fmt::Debug, sync::Arc};
 use windows::{Media::MediaPlaybackType, Win32::Foundation::HANDLE, core::Result};
 
@@ -18,15 +15,8 @@ use crate::{
     timeline::{Calibration, Clock, Sample, Timeline, now, utc_ticks},
 };
 
+type BindWindow = fn(&Track, f64, Option<&Event>) -> Option<WindowControls>;
 pub(crate) type CachedLyrics = fn(&Target, f64, &Wait) -> Option<String>;
-
-// 每个来源只选一种补充方式；窗口只为已选的 SMTC 会话提供单项能力。
-#[derive(Clone, Copy)]
-enum Provider {
-    System,
-    NetEase,
-    Window(window::Player),
-}
 
 struct Bridge {
     song_id: fn(&MediaProperties) -> Option<u64>,
@@ -37,7 +27,8 @@ struct Profile {
     ids: &'static [&'static str],
     normalize: Option<fn(&mut Track)>,
     calibration: Calibration,
-    provider: Provider,
+    local_log: bool,
+    window_controls: Option<BindWindow>,
     lyrics: Option<lyrics::Source>,
     cached_lyrics: Option<CachedLyrics>,
     bridge: Option<Bridge>,
@@ -50,7 +41,8 @@ const STANDARD: Profile = Profile {
         tolerance: 0.15,
         max_age: f64::INFINITY,
     },
-    provider: Provider::System,
+    local_log: false,
+    window_controls: None,
     lyrics: None,
     cached_lyrics: None,
     bridge: None,
@@ -107,14 +99,7 @@ pub fn adapted(app: &str) -> bool {
 }
 
 pub fn has_local_log(app: &str) -> bool {
-    matches!(profile(app).provider, Provider::NetEase)
-}
-
-pub fn is_soda(app: &str) -> bool {
-    matches!(
-        profile(app).provider,
-        Provider::Window(window::Player::Soda)
-    )
+    profile(app).local_log
 }
 
 pub fn preferred_lyrics(app: &str) -> Option<lyrics::Source> {
@@ -196,20 +181,19 @@ impl PartialEq for dyn LocalControl {
     }
 }
 
-// 回执未到时保留操作前的显示，但不接受下一次切换。
+// 不支持、暂时不可操作、可切换但状态未知是三种不同的界面语义。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Like {
     #[default]
     Unsupported,
     Unavailable,
-    Pending(Option<bool>),
     Toggle(Option<bool>),
 }
 
 impl Like {
     pub fn liked(self) -> Option<bool> {
         match self {
-            Self::Toggle(value) | Self::Pending(value) => value,
+            Self::Toggle(value) => value,
             _ => None,
         }
     }
@@ -218,7 +202,6 @@ impl Like {
 pub struct Playback {
     pub timeline: Timeline,
     pub local: Option<LocalTarget>,
-    pub local_seek: bool,
     pub like: Like,
     pub cover_url: Option<Arc<str>>,
     pub song_id: Option<u64>,
@@ -261,25 +244,8 @@ struct WindowControls {
     pid: Option<u32>,
     duration: f64,
     target: Option<LocalTarget>,
-    seek: bool,
     like: Like,
     next_probe: f64,
-    retry: f64,
-}
-
-impl WindowControls {
-    fn schedule(&mut self, player: window::Player, previous_retry: f64, now: f64) {
-        // 汽水切页、切歌时文档和图标可能分批就绪。先快速恢复，长期不可读则退回常规频率。
-        let delay = match player {
-            window::Player::Qq => 7.,
-            window::Player::Soda if self.like.liked().is_some() => 5.,
-            window::Player::Soda => {
-                self.retry = (previous_retry * 2.).clamp(0.5, 5.);
-                self.retry
-            }
-        };
-        self.next_probe = now + delay;
-    }
 }
 
 #[derive(Default)]
@@ -289,7 +255,6 @@ pub struct Adapter<'a> {
     log: Option<netease::Log>,
     cursor: Option<Arc<Reader>>,
     window: WindowControls,
-    receipt: Option<SodaReceipt>,
 }
 
 impl Adapter<'_> {
@@ -297,7 +262,6 @@ impl Adapter<'_> {
     pub fn reset(&mut self) {
         self.clock = Clock::default();
         self.window = WindowControls::default();
-        self.receipt = None;
     }
 
     fn log(&mut self) -> Option<&mut netease::Log> {
@@ -343,15 +307,6 @@ impl Adapter<'_> {
         self.window.pid
     }
 
-    pub fn refresh_window(&mut self, receipt: Option<SodaReceipt>) {
-        self.window.next_probe = 0.;
-        self.receipt = receipt;
-    }
-
-    pub fn take_receipt(&mut self) -> Option<SodaReceipt> {
-        self.receipt.take()
-    }
-
     pub fn resolve(
         &mut self,
         track: &Track,
@@ -367,10 +322,11 @@ impl Adapter<'_> {
         let mut song_id = track.song_id;
         let need_timeline = sample.duration == 0.;
         // 用同一次日志匹配补齐时间轴、跳转目标、封面和歌词编号。
-        let use_log = matches!(profile.provider, Provider::NetEase);
-        if use_log && (access == LocalAccess::Disabled || !need_timeline && track.cover.is_some()) {
+        if profile.local_log
+            && (access == LocalAccess::Disabled || !need_timeline && track.cover.is_some())
+        {
             self.suspend_log();
-        } else if use_log
+        } else if profile.local_log
             && let Some(log) = self.log()
             && let Some(mut matched) = log.matched(track, rate, now, need_timeline, refresh)
         {
@@ -382,7 +338,6 @@ impl Adapter<'_> {
                 self.reset();
                 if access != LocalAccess::Seek {
                     matched.local = None;
-                    matched.local_seek = false;
                 }
                 return matched;
             }
@@ -398,37 +353,39 @@ impl Adapter<'_> {
             now,
         );
         // 红心独立于跳转权限，能原生跳转的会话也可使用。纯进度通知复用探测结果。
-        if refresh || switched {
-            self.receipt = None;
-        }
-        match (profile.provider, access) {
-            (Provider::Window(player), LocalAccess::Seek | LocalAccess::NativeSeek) => {
-                if refresh
-                    || switched
-                    || self.window.duration != sample.duration
-                    || now >= self.window.next_probe
-                {
-                    let retry = if switched { 0. } else { self.window.retry };
-                    self.window =
-                        player.bind(track, sample.duration, self.stop, self.receipt.as_mut());
-                    self.window.schedule(player, retry, crate::timeline::now());
-                }
-            }
-            (Provider::Window(_), LocalAccess::ReadOnly) => {
-                self.window = WindowControls {
+        let window = profile
+            .window_controls
+            .filter(|_| access != LocalAccess::Disabled);
+        if let Some(bind) = window
+            && access.allows(Command::Like)
+            && timeline.duration == sample.duration
+        {
+            if refresh
+                || switched
+                || self.window.duration != sample.duration
+                || now >= self.window.next_probe
+            {
+                // 探测失败也缓存，避免逐条进度通知重新枚举窗口。
+                self.window = bind(track, sample.duration, self.stop).unwrap_or(WindowControls {
+                    duration: sample.duration,
                     like: Like::Unavailable,
                     ..Default::default()
-                }
+                });
+                self.window.next_probe = now + 7.;
             }
-            _ => self.window = WindowControls::default(),
+        } else {
+            self.window = WindowControls {
+                like: if window.is_some() {
+                    Like::Unavailable
+                } else {
+                    Like::Unsupported
+                },
+                ..Default::default()
+            };
         }
         Playback {
             timeline,
             local: self.window.target.clone(),
-            local_seek: self.window.seek
-                && access == LocalAccess::Seek
-                && timeline.duration == sample.duration
-                && sample.duration > 0.,
             like: self.window.like,
             cover_url,
             song_id,
@@ -465,28 +422,6 @@ pub fn competing(reader: Option<&Arc<Reader>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn soda_retries_unreadable_hearts_then_returns_to_normal_polling() {
-        let mut retry = 0.;
-        for (liked, delay) in [
-            (None, 0.5),
-            (None, 1.),
-            (None, 2.),
-            (None, 4.),
-            (None, 5.),
-            (Some(false), 5.),
-            (None, 0.5),
-        ] {
-            let mut controls = WindowControls {
-                like: Like::Toggle(liked),
-                ..Default::default()
-            };
-            controls.schedule(window::Player::Soda, retry, 10.);
-            assert_eq!(controls.next_probe, 10. + delay);
-            retry = controls.retry;
-        }
-    }
 
     #[test]
     fn only_matching_players_use_metadata_rules_and_local_sources() {

@@ -1,26 +1,16 @@
 //! 汽水音乐 4.0 的 SMTC 提供时间轴，客户端已缓存同一版本的逐字歌词。
 mod cache;
-mod heart;
 
-use super::{Profile, Provider, STANDARD, window};
+use super::{Profile, STANDARD};
 use crate::{
     media::{Target, Track},
     runtime::Wait,
 };
-pub(crate) use heart::SodaReceipt;
-pub(super) use heart::{host, probe, toggle};
 use serde_json::Value;
 use std::{env, fmt::Write, fs::File, path::PathBuf};
 
 pub(super) const PROFILE: Profile = Profile {
-    ids: &[
-        "汽水音乐",
-        "com.soda.music",
-        "sodamusic",
-        "qishui",
-        "qishuimusic",
-    ],
-    provider: Provider::Window(window::Player::Soda),
+    ids: &["汽水音乐", "sodamusic", "qishui", "qishuimusic"],
     normalize: Some(metadata),
     cached_lyrics: Some(lyrics),
     ..STANDARD

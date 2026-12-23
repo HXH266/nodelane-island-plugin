@@ -247,7 +247,6 @@ fn control(lua: Lua, command: Command) -> c_int {
         return lua.error(c"expected media state from current()");
     };
     let result = lua.with_module(|m| {
-        let mut follow = watch::Follow::default();
         let result = if target.session_id != m.session_id {
             Err(media::changed())
         } else if command == Command::Like && !matches!(m.like, Like::Toggle(_)) {
@@ -256,7 +255,7 @@ fn control(lua: Lua, command: Command) -> c_int {
             Err(media::changed())
         } else {
             m.query(|wait, source| match source {
-                Some(source) => media::control(source, command, &target, wait, &mut follow),
+                Some(source) => media::control(source, command, &target, wait),
                 None => Ok(None),
             })
         };
@@ -264,9 +263,9 @@ fn control(lua: Lua, command: Command) -> c_int {
         if let Some(worker) = &m.worker {
             if command == Command::Like
                 && matches!(result, Ok(Some(true)))
-                && let Some(source) = &m.source
+                && let (Some(source), Some(liked)) = (&m.source, m.like.liked())
             {
-                worker.follow_like(source.clone(), target, follow);
+                worker.follow_like(source.clone(), liked);
             } else {
                 worker.retry_listen();
             }

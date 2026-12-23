@@ -1,29 +1,25 @@
-//! QQ 音乐通过守护窗确认进程，主窗标题核对歌曲，按底栏单独判断红心和跳转。
-mod favorite;
+//! 主窗识别和曲目复核移植自 Melos 的 QQMusicPlaybackMode.FindPlayer、
+//! QQMusicTrackPreviewWindow.MatchesCaption（MIT，Copyright (c) 2026 AmorFate）。
 mod footer;
-mod removal;
 
-pub(crate) use removal::Removal;
-
-use super::{Like, Profile, Provider, STANDARD, window};
+use super::{Check, Identity, Like, LocalControl, Profile, STANDARD, WindowControls, window};
 use crate::{
     lyrics,
-    media::{self, Command, SystemControl, Track, changed},
+    media::{self, Command, Track, changed},
     runtime::{Event, wait_for},
     timeline::{Calibration, Sample, TICKS_PER_SECOND, utc_ticks},
     watch,
 };
-use std::time::{Duration, Instant};
+use std::{
+    os::windows::io::OwnedHandle,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use windows::{
     Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
     Win32::{
         Foundation::{ERROR_TIMEOUT, HWND},
-        UI::{
-            Input::KeyboardAndMouse::IsWindowEnabled,
-            WindowsAndMessaging::{
-                FindWindowExW, GW_OWNER, GetWindow, IsHungAppWindow, IsWindowVisible,
-            },
-        },
+        UI::WindowsAndMessaging::{FindWindowExW, IsWindowVisible},
     },
     core::{HSTRING, Result, w},
 };
@@ -35,7 +31,7 @@ pub(super) const PROFILE: Profile = Profile {
         tolerance: 0.35,
         max_age: 2.,
     },
-    provider: Provider::Window(window::Player::Qq),
+    window_controls: Some(bind),
     lyrics: Some(lyrics::Source::Qq),
     ..STANDARD
 };
@@ -58,7 +54,7 @@ fn matches_caption(text: &str, track: &Track) -> bool {
             })
 }
 
-pub(super) fn daemon() -> Option<HWND> {
+fn daemon() -> Option<HWND> {
     let class = w!("QQMusic_Daemon_Wnd");
     // SAFETY: 同时存在多个实例时无法从应用标识推断目标进程。
     unsafe {
@@ -69,7 +65,7 @@ pub(super) fn daemon() -> Option<HWND> {
     }
 }
 
-fn main_window(pid: u32) -> Option<(HWND, String)> {
+fn player(pid: u32) -> Option<(HWND, String)> {
     let daemon = daemon()?;
     if !window::owns(daemon, pid) {
         return None;
@@ -85,9 +81,10 @@ fn main_window(pid: u32) -> Option<(HWND, String)> {
             return Some((found?, text));
         };
         last = Some(host);
-        if window::owns(host, pid) && unsafe { GetWindow(host, GW_OWNER) }.is_err() {
+        if window::owns(host, pid) {
             if found.is_some()
-                || unsafe { IsHungAppWindow(host) }.as_bool()
+                || !window::can_locate_bar(host)
+                || !unsafe { IsWindowVisible(host) }.as_bool()
                 || window::caption(host)? != text
             {
                 return None;
@@ -98,30 +95,46 @@ fn main_window(pid: u32) -> Option<(HWND, String)> {
     None
 }
 
-fn player(pid: u32) -> Option<(HWND, String)> {
-    // SAFETY: 模态框会禁用主窗。只有本次取消喜欢的回读可以识别禁用中的主窗。
-    main_window(pid).filter(|(host, _)| unsafe { IsWindowEnabled(*host) }.as_bool())
+fn bind(track: &Track, duration: f64, stop: Option<&Event>) -> Option<WindowControls> {
+    let pid = window::owner(daemon()?);
+    let (process, created, path) = window::process(pid, "QQMusic.exe", None)?;
+    if track.app_id.contains(['\\', '/'])
+        && !window::same_path(&path, &HSTRING::from(track.app_id.replace('/', "\\")))
+    {
+        return None;
+    }
+    let mut controls = WindowControls {
+        pid: Some(pid),
+        duration,
+        like: Like::Unavailable,
+        ..Default::default()
+    };
+    if let Some((host, caption)) = player(pid)
+        && matches_caption(&caption, track)
+    {
+        // 探测只读，丢弃本轮 UIA 对象；切歌或窗口重建后不能把旧红心交给新曲目。
+        let liked = footer::Heart::find(host, pid, stop).map(|heart| heart.liked);
+        if window::alive(&process) && player(pid) == Some((host, caption)) {
+            if let Some(liked) = liked {
+                controls.like = Like::Toggle(Some(liked));
+            }
+            controls.target = Some(Arc::new(Target {
+                pid,
+                process,
+                created,
+                duration,
+            }));
+        }
+    }
+    Some(controls)
 }
 
-pub(super) fn probe(pid: u32, track: &Track, stop: Option<&Event>) -> (Like, bool) {
-    let Some((host, caption)) = player(pid).filter(|(_, text)| matches_caption(text, track)) else {
-        return (Like::Unavailable, false);
-    };
-    let like = footer::Heart::find(host, pid, stop)
-        .map(|heart| heart.liked)
-        .or_else(|| {
-            favorite::installed(pid)?;
-            footer::read_state(host, pid, stop)
-        })
-        .map_or(Like::Unavailable, |liked| Like::Toggle(Some(liked)));
-    if player(pid) != Some((host, caption)) {
-        return (Like::Unavailable, false);
-    }
-    // SAFETY: 后台命令不使用坐标，只有可定位的主窗可以借用进度条。
-    (
-        like,
-        unsafe { IsWindowVisible(host) }.as_bool() && window::can_locate_bar(host),
-    )
+#[derive(Debug)]
+struct Target {
+    pid: u32,
+    process: OwnedHandle,
+    created: i64,
+    duration: f64,
 }
 
 const PAUSE_WINDOW: Duration = Duration::from_millis(850);
@@ -143,8 +156,19 @@ fn landed(before: Sample, after: Sample, seconds: f64, sent: i64, rate: f64) -> 
         }
 }
 
-impl window::Target {
-    pub(super) fn control_qq(&self, command: Command, system: SystemControl<'_>) -> Result<bool> {
+impl LocalControl for Target {
+    fn identity(&self) -> Identity {
+        Identity::Window {
+            pid: self.pid,
+            created: self.created,
+            duration: self.duration,
+        }
+    }
+
+    fn control(&self, command: Command, check: Check<'_>) -> Result<bool> {
+        let Check::System(system) = check else {
+            return Ok(false);
+        };
         if matches!(command, Command::Seek(seconds) if self.duration <= 0. || !(0.0..=self.duration).contains(&seconds))
         {
             return Ok(false);
@@ -183,29 +207,6 @@ impl window::Target {
         };
         let seconds = match command {
             Command::Like => {
-                // 在最后一次复核时记录取消喜欢前的窗口和输入；命令未送达时不交给订阅线程。
-                let mut follow = watch::Follow::default();
-                let mut ready = || -> Result<()> {
-                    verify()?;
-                    if system.target.liked == Some(true) {
-                        follow = watch::Follow::Qq(
-                            Removal::arm(self, window.0, &window.1).ok_or_else(changed)?,
-                        );
-                    }
-                    Ok(())
-                };
-                // 绝对命令不受最小化和鼠标位置影响。只在未派发时才可退回已验证的可见按钮。
-                if let Some(client) =
-                    favorite::installed(self.pid).and_then(favorite::Client::verify)
-                    && let Some(liked) = footer::read_state(window.0, self.pid, None)
-                {
-                    if system.target.liked != Some(liked) {
-                        return Err(changed());
-                    }
-                    ready()?;
-                    *system.follow = follow;
-                    return Ok(client.send(!liked));
-                }
                 let Some(heart) = footer::Heart::find(window.0, self.pid, None) else {
                     return Ok(false);
                 };
@@ -213,9 +214,7 @@ impl window::Target {
                 if system.target.liked != Some(heart.liked) {
                     return Err(changed());
                 }
-                let sent = heart.toggle(|| ready().is_ok()).is_some();
-                *system.follow = follow;
-                return Ok(sent);
+                return Ok(heart.toggle(|| verify().is_ok()).is_some());
             }
             Command::Seek(seconds) => seconds,
             _ => return Ok(false),
@@ -265,7 +264,7 @@ impl window::Target {
 mod tests {
     use super::*;
     use crate::{
-        players::{Adapter, LocalAccess, WindowControls},
+        players::{Adapter, LocalAccess},
         timeline::now,
     };
 
@@ -304,8 +303,7 @@ mod tests {
         let exe = HSTRING::from(std::env::current_exe().unwrap().as_path());
         let (process, created, _) = window::process(pid, "QQMusic.exe", Some(&exe)).unwrap();
         let duration = 180.;
-        let target = std::sync::Arc::new(window::Target {
-            player: window::Player::Qq,
+        let target = Arc::new(Target {
             pid,
             process,
             created,
@@ -334,10 +332,8 @@ mod tests {
                     pid: Some(pid),
                     duration,
                     target: Some(target.clone()),
-                    seek: true,
                     like: heart,
                     next_probe: now() + 7.,
-                    retry: 0.,
                 },
                 ..Default::default()
             };
@@ -350,12 +346,6 @@ mod tests {
             assert_eq!(access.allows(Command::Seek(1.)), borrow && !native);
             assert_eq!(playback.like, expected);
             assert_eq!(playback.local.is_some(), borrow);
-            assert_eq!(playback.local_seek, borrow && !native);
-            // 同曲、同时间轴，窗口只提供红心时不会获得本地跳转权限。
-            adapter.window.seek = false;
-            let only_like = adapter.resolve(&song, access, sample, 0., false, false);
-            assert_eq!(only_like.like, expected);
-            assert!(!only_like.local_seek);
             assert_eq!(adapter.window_pid(), borrow.then_some(pid));
             assert_eq!(adapter.poll_ms(false).is_some(), borrow);
             // 窗口临时禁用，甚至守护进程尚未出现，暂停期间都不能停掉恢复探测。
@@ -365,8 +355,8 @@ mod tests {
             assert_eq!(adapter.poll_ms(false).is_some(), borrow);
             assert!(playback.song_id.is_none() && playback.cover_url.is_none());
             let missing = adapter.resolve(&song, access, Sample::default(), 0., false, false);
-            assert!(!missing.local_seek);
-            assert_eq!(adapter.poll_ms(false).is_some(), borrow);
+            assert!(missing.local.is_none() && adapter.window_pid().is_none());
+            assert!(adapter.poll_ms(false).is_none());
         }
     }
 
