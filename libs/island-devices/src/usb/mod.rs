@@ -198,7 +198,11 @@ fn infer_collection_kind(collections: &[Collection]) -> Kind {
             return Kind::Gamepad;
         }
     }
-    Kind::Wireless
+    // 标准电池集合可能只报电源用途，Z108 等键盘的型号仍可从产品名识别。
+    collections
+        .iter()
+        .find_map(|c| catalog::named_device_kind(&c.product))
+        .unwrap_or(Kind::Wireless)
 }
 
 fn read_standard_from_collections(collections: &[Collection], batch: &Batch) -> Option<UsbReading> {

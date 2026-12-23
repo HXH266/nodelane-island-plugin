@@ -12,7 +12,7 @@ use crate::{
     usb::{
         UsbReading, UsbReceiver,
         activity::ActivityTracker,
-        catalog::X98_1K,
+        catalog::{X98_1K, is_gs3104t_pro_receiver},
         io::{
             Collection, HidHandle, any_keyboard_key_pressed, compx_checksum, process_running,
             strip_zero_report_id, sum_u8,
@@ -1411,6 +1411,47 @@ fn query_zornher_zh980(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReadi
     Some(identity_only_reading("佐赫 ZH980", Kind::Keyboard))
 }
 
+fn parse_gs3104t_pro_reply(reply: &[u8]) -> Option<(u8, bool)> {
+    // 48 字节设备信息的首包已含接收器 ID、无线模式和电量；休眠时的 0 不是低电量。
+    let info = parse_huafenda_info(reply, 33, 48)?;
+    if strip_zero_report_id(reply)[2] != 24
+        || info[4..8] != [0xAC, 0x05, 0x4F, 0x02]
+        || info[16] != 2
+        || !(1..=100).contains(&info[17])
+    {
+        return None;
+    }
+    // 高斯驱动只把 chargeStatus == 1 显示为充电中。
+    Some((info[17], info[18] == 1))
+}
+
+fn query_gs3104t_pro(col: &Collection, batch: &Batch) -> Option<UsbReading> {
+    const NAME: &str = "GANSS GS3104T Pro";
+    if any_keyboard_key_pressed() {
+        return None;
+    }
+    // 只在已核实的 MI_03 上查询设备信息，旧版接口仍走原来的 20 01 查询。
+    if col.interface == Some(3)
+        && let Some((level, charging)) = interrupt_query(
+            &mut col.open_read_write()?,
+            batch,
+            &make_huafenda_request(33, 48),
+            4,
+            8,
+            Duration::from_millis(500),
+            parse_gs3104t_pro_reply,
+        )
+    {
+        return Some(UsbReading::named(
+            NAME,
+            Kind::Keyboard,
+            level,
+            Some(charging),
+        ));
+    }
+    query_sonix_status_verified(col, batch, NAME).filter(|r| r.battery != Some(0))
+}
+
 fn query_shared_05ac_024f(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
     // Disambiguate strictly by collection product string & report contract:
     // 1. AULA F108 Pro ("f108pro dongle")
@@ -1428,9 +1469,9 @@ fn query_shared_05ac_024f(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbRe
         (c.usage_page, c.usage) == (0xFF60, 0x0061)
             && (c.input_len, c.output_len) == (33, 33)
             && c.supports_pair(0, 0)
-            && c.product_lower() == "gs3104t-pro 2.4g"
+            && is_gs3104t_pro_receiver(&c.product_lower())
     }) {
-        return query_sonix_status_verified(col, batch, "GANSS GS3104T Pro");
+        return query_gs3104t_pro(col, batch);
     }
     if let Some(col) = unique_collection(receiver, |c| {
         (c.usage_page, c.usage) == (0xFF60, 0x0061)
@@ -4016,6 +4057,29 @@ mod tests {
             parse_xiaomi_mouse_4_pro_reply(&hex_padded("00 16 02 01 00", 32)),
             None
         );
+    }
+
+    #[test]
+    fn gs3104t_pro_replays_receiver_capture_and_rejects_unrelated_reports() {
+        let request = make_huafenda_request(33, 48);
+        assert_eq!(request, hex_padded("00 AA 10 18", 33));
+        assert_eq!(parse_gs3104t_pro_reply(&request), None);
+        let mut reply = hex_padded(
+            "55 10 18 00 00 00 00 00 40 00 00 0C AC 05 4F 02 08 01 FF FF 06 00 01 00 02 4D 00",
+            32,
+        );
+        assert_eq!(parse_gs3104t_pro_reply(&reply), Some((77, false)));
+        assert_eq!(parse_gs3104t_pro_reply(&reply[..31]), None);
+        for (index, value) in [(2, 19), (14, 0x50), (24, 0), (25, 0), (25, 101)] {
+            let mut invalid = reply.clone();
+            invalid[index] = value;
+            assert_eq!(parse_gs3104t_pro_reply(&invalid), None);
+        }
+        reply[26] = 1;
+        reply.insert(0, 0);
+        assert_eq!(parse_gs3104t_pro_reply(&reply), Some((77, true)));
+        reply[27] = 2;
+        assert_eq!(parse_gs3104t_pro_reply(&reply), Some((77, false)));
     }
 
     #[test]

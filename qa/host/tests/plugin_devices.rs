@@ -20,6 +20,7 @@ use island_core::{
     arbiter::{Arbiter, ChannelOverride, Owner},
     layout::{self, CompactKind, Layout, Monospace, Paint, Primitive, Slot},
     prefs::SettingValue,
+    scene::Anchor,
     view::{Align, Color, Rect, Size, SymbolId, TextStyle, ViewKind},
 };
 use island_script::{PluginEvent, PluginHost, SettingsUpdate, UnloadResult, discover};
@@ -594,16 +595,16 @@ fn arbiter_replaces_a_hovered_banner_with_a_peek_and_honors_the_reconnection_lev
     };
     let banner = Owner::Alert(Connected.id("phone"));
     change(&mut arbiter, true, Duration::ZERO);
-    assert_eq!(arbiter.decision().expanded.as_ref(), Some(&banner));
+    assert_eq!(arbiter.decision().expanded(Anchor::Dock), Some(&banner));
     assert_eq!(arbiter.next_deadline(), Some(BANNER_DURATION));
     arbiter.banner_hover(true, Duration::from_secs(1));
     let now = BANNER_DURATION + Duration::from_secs(1);
     arbiter.expire(now);
-    assert_eq!(arbiter.decision().expanded.as_ref(), Some(&banner));
+    assert_eq!(arbiter.decision().expanded(Anchor::Dock), Some(&banner));
 
     change(&mut arbiter, false, now);
     assert!(arbiter.alert(&Connected.id("phone")).is_none());
-    assert_eq!(arbiter.decision().expanded, None);
+    assert_eq!(arbiter.decision().expanded(Anchor::Dock), None);
     assert_eq!(
         arbiter.decision().dock,
         [Owner::Alert(Disconnected.id("phone"))]
@@ -621,7 +622,7 @@ fn arbiter_replaces_a_hovered_banner_with_a_peek_and_honors_the_reconnection_lev
     arbiter.configure("devices".into(), policy, now);
     change(&mut arbiter, true, now);
     assert!(arbiter.alert(&Disconnected.id("phone")).is_none());
-    assert_eq!(arbiter.decision().expanded, Some(banner));
+    assert_eq!(arbiter.decision().expanded(Anchor::Dock), Some(&banner));
     assert_eq!(arbiter.next_deadline(), Some(now + PROMINENT_MAX_DURATION));
     assert_eq!(arbiter.drain_notices().next(), None);
 }
@@ -988,11 +989,12 @@ fn battery_receipts_refresh_open_settings_and_alert_only_on_downward_crossings()
     assert_eq!(charge(27), []);
     assert_eq!(charge(24), []);
     let critical = charge(15);
-    // 宿主按提醒 ID 合并同一轮撤回和重新发布，只保留升级后的告警。
-    assert!(
-        matches!((&warning[..], &critical[..]), ([HostCommand::Alert(low)], [HostCommand::Alert(a)])
-        if a.id == low.id && a.accent == Some(Color::SEMANTIC_DESTRUCTIVE))
-    );
+    // 同 ID 升级告警时，宿主先投递预警的撤回，再投递新告警。
+    assert!(matches!(
+        (&warning[..], &critical[..]),
+        ([HostCommand::Alert(low)], [HostCommand::Dismiss(id), HostCommand::Alert(a)])
+            if *id == low.id && a.id == low.id && a.accent == Some(Color::SEMANTIC_DESTRUCTIVE)
+    ));
     assert!(matches!(&charge(31)[..], [HostCommand::Dismiss(_)]));
     assert_eq!(devices.trace().matches("cached").count(), 6);
     assert_eq!(devices.trace().lines().filter(|&s| s == "list").count(), 1);

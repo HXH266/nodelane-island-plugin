@@ -25,11 +25,13 @@ pub(crate) struct Overrides {
     pub by_id: BTreeMap<String, BtDeviceOverride>,
     /// Keyed by uppercase 12-hex Bluetooth MAC.
     pub by_mac: BTreeMap<String, BtDeviceOverride>,
+    // 仅有经典蓝牙配对时推断的 Pro 广播，不能覆盖 Windows 或已确认身份的读数。
+    nearby_pro: Option<(String, BtDeviceOverride)>,
 }
 
 impl Overrides {
     pub fn apply(&self, base: Arc<Vec<Device>>) -> Arc<Vec<Device>> {
-        if self.by_id.is_empty() && self.by_mac.is_empty() {
+        if self.by_id.is_empty() && self.by_mac.is_empty() && self.nearby_pro.is_none() {
             return base;
         }
         let mut updated: Option<Vec<Device>> = None;
@@ -37,7 +39,12 @@ impl Overrides {
             let found = self
                 .by_id
                 .get(&dev.id.to_ascii_uppercase())
-                .or_else(|| dev.macs.iter().find_map(|m| self.by_mac.get(m)));
+                .or_else(|| dev.macs.iter().find_map(|m| self.by_mac.get(m)))
+                .or_else(|| {
+                    let (id, reading) = self.nearby_pro.as_ref()?;
+                    (dev.connected && dev.battery.is_none() && id.eq_ignore_ascii_case(&dev.id))
+                        .then_some(reading)
+                });
             let Some(ov) = found else { continue };
             let next_battery = ov.battery.or(dev.battery);
             let next_charging = ov.charging.or(dev.charging);
