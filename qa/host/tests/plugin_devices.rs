@@ -13,18 +13,23 @@ mod preview;
 mod support;
 
 use island_core::{
+    DockPosition, Stage,
     activity::{
-        ActivityId, AlertId, AlertSnapshot, BANNER_DURATION, ChannelPolicy, DEFAULT_ALERT_TTL,
-        HostCommand, InterruptionLevel, PEEK_DURATION, PROMINENT_MAX_DURATION, Residency,
+        ActivityId, ActivitySnapshot, AlertId, AlertSnapshot, BANNER_DURATION, ChannelPolicy,
+        DEFAULT_ALERT_TTL, HostCommand, InterruptionLevel, PEEK_DURATION, PROMINENT_MAX_DURATION,
+        Residency,
     },
     arbiter::{Arbiter, ChannelOverride, Owner},
+    geometry::Viewport,
     layout::{self, CompactKind, Layout, Monospace, Paint, Primitive, Slot},
     prefs::SettingValue,
     scene::Anchor,
+    stage::Input,
     view::{Align, Color, Rect, Size, SymbolId, TextStyle, ViewKind},
 };
 use island_script::{PluginEvent, PluginHost, SettingsUpdate, UnloadResult, discover};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -191,6 +196,7 @@ end
 local every, warn = island.every, island.log.warn
 island.every = function(ms, fn)
   record("every " .. ms)
+  data.tick = fn
   return every(ms, fn)
 end
 island.log.warn = function(...) record(table.concat({...}, " ")); warn(...) end
@@ -296,6 +302,11 @@ impl Devices {
         self.host.drain()
     }
 
+    fn battery_received(&self) -> Vec<HostCommand> {
+        self.post("island.devices.battery", None);
+        self.settled()
+    }
+
     fn trace(&self) -> String {
         fs::read_to_string(self.files.dir.join("plugins/calls.txt")).unwrap()
     }
@@ -375,6 +386,53 @@ fn placed(layout: &Layout, slot: Slot) -> impl Iterator<Item = &Primitive> {
         .primitives
         .iter()
         .filter(move |p| p.path.slot == slot)
+}
+
+fn check_motion(host: &PluginHost, s: &ActivitySnapshot) {
+    let full = layout::expanded(&s.views, s.views.expanded.size, 1280., &Monospace);
+    assert!(!layout::minimal(&s.views, Some(&full), &Monospace).has_elements());
+    let screen = Rect::new(0., 0., 1280., 720.);
+    for dock in [DockPosition::TopCenter, DockPosition::LeftCenter] {
+        let mut stage = Stage::new(
+            Viewport {
+                monitor: screen,
+                work: screen,
+            },
+            false,
+            Monospace,
+        );
+        stage.handle(Input::DockPosition(dock), Duration::ZERO);
+        stage.handle(
+            Input::Configure("devices".into(), host.plugins()[0].policy.clone()),
+            Duration::ZERO,
+        );
+        stage.handle(
+            Input::Command(HostCommand::Upsert(Box::new(s.clone()))),
+            Duration::ZERO,
+        );
+        for frame in 1..=20 {
+            stage.advance(0.05, Duration::from_millis(frame * 50));
+        }
+        // 在过渡中采样，只有沿用原图元并真正移动才算迁移，单纯隐藏胶囊不算。
+        let mut start = HashMap::new();
+        stage.draw_commands(|c| {
+            if c.opacity > 0. {
+                start.insert(c.node.clone(), c.rect.midpoint());
+            }
+        });
+        assert!(!start.is_empty());
+        stage.handle(
+            Input::OpenActivity(s.id.clone(), false),
+            Duration::from_secs(1),
+        );
+        stage.advance(0.05, Duration::from_millis(1050));
+        stage.draw_commands(|c| {
+            if c.migrating && c.opacity > 0. && start.get(c.node) != Some(&c.rect.midpoint()) {
+                start.remove(c.node);
+            }
+        });
+        assert!(start.is_empty(), "{dock:?} 未随展开移动：{start:?}");
+    }
 }
 
 fn check_text(layout: &Layout, slot: Slot, expected: &str, style: TextStyle, color: Color) -> Rect {
@@ -710,7 +768,8 @@ fn battery_activity_lists_connected_devices_by_charge_and_ends_when_none_remain(
          s.rows[2].battery = 80; s.rows[3].battery = 64;
          s.events = {s.rows[2], s.rows[3]}",
     );
-    let commands = devices.settled();
+    assert!(!devices.settled().iter().any(battery_command));
+    let commands = devices.battery_received();
     let snapshot = commands
         .iter()
         .find_map(|command| match command {
@@ -735,19 +794,10 @@ fn battery_activity_lists_connected_devices_by_charge_and_ends_when_none_remain(
     };
     assert_eq!((column.spacing, column.align), (4., Align::Center));
     assert_eq!(column.children.len(), 4);
-    for (i, (percent, value, id, kind)) in [
-        (
-            "64%",
-            0.64,
-            "endpoint/mouse",
-            "vertical:ring:endpoint/mouse",
-        ),
-        (
-            "80%",
-            0.80,
-            "endpoint/headphones",
-            "vertical:ring:endpoint/headphones",
-        ),
+    check_motion(&devices.host, snapshot);
+    for (i, (percent, value, id)) in [
+        ("64%", 0.64, "endpoint/mouse"),
+        ("80%", 0.80, "endpoint/headphones"),
     ]
     .into_iter()
     .enumerate()
@@ -755,12 +805,15 @@ fn battery_activity_lists_connected_devices_by_charge_and_ends_when_none_remain(
         let ViewKind::Ring(ring) = &column.children[i * 2].kind else {
             panic!("missing device ring {i}: {vertical:?}");
         };
-        assert_eq!(column.children[i * 2].common.key, Some(kind.into()));
+        assert_eq!(
+            column.children[i * 2].common.key,
+            Some(format!("ring:{id}").as_str().into())
+        );
         assert!((ring.ring.value - value).abs() < 1e-6);
         let center = ring.center.as_ref().expect("device icon");
         assert_eq!(
             center.common.key.as_ref().map(|key| key.0.as_ref()),
-            Some(format!("vertical:icon:{id}").as_str())
+            Some(format!("icon:{id}").as_str())
         );
         let ViewKind::Text(text) = &column.children[i * 2 + 1].kind else {
             panic!("missing device percent {i}: {vertical:?}");
@@ -813,8 +866,9 @@ fn battery_activity_lists_connected_devices_by_charge_and_ends_when_none_remain(
     );
 
     devices.changed("s.rows = {row('speaker', true)}; s.events = {row('mouse', false)}");
-    let commands = devices.settled();
-    assert!(commands.contains(&HostCommand::End(ActivityId::new("devices", "battery"))));
+    let end = HostCommand::End(ActivityId::new("devices", "battery"));
+    assert!(!devices.settled().contains(&end));
+    assert_eq!(devices.battery_received(), [end]);
 }
 
 #[test]
@@ -827,7 +881,8 @@ fn side_vertical_keeps_every_device_icon_when_percentages_do_not_fit() {
          s.rows[3].battery = 20; s.rows[4].battery = 10;
          s.events = {s.rows[4]}",
     );
-    let commands = devices.settled();
+    devices.settled();
+    let commands = devices.battery_received();
     let snapshot = commands
         .iter()
         .find_map(|command| match command {
@@ -849,6 +904,8 @@ fn side_vertical_keeps_every_device_icon_when_percentages_do_not_fit() {
     };
     // 四台设备时百分比放不进 128 DIP，仍保留全部四个圆环和设备图标。
     assert_eq!(column.children.len(), 4);
+    assert_eq!(snapshot.views.expanded.header_height, Some(32.));
+    check_motion(&devices.host, snapshot);
     for (i, (value, id)) in [
         (0.10, "endpoint/d"),
         (0.20, "endpoint/c"),
@@ -865,9 +922,20 @@ fn side_vertical_keeps_every_device_icon_when_percentages_do_not_fit() {
         let center = ring.center.as_ref().expect("device icon");
         assert_eq!(
             center.common.key.as_ref().map(|key| key.0.as_ref()),
-            Some(format!("vertical:icon:{id}").as_str())
+            Some(format!("icon:{id}").as_str())
         );
     }
+    // 第五台仍能在第二页看到读数，顶栏操作不参与翻页。
+    devices.data("s.rows[5] = row('e', true, 'gamepad'); s.rows[5].battery = 99");
+    let commands = devices.battery_received();
+    let [HostCommand::Upsert(s)] = &commands[..] else {
+        panic!("缺少分页视图：{commands:?}");
+    };
+    check_motion(&devices.host, s);
+    let expanded = layout::expanded(&s.views, s.views.expanded.size, 1920., &Monospace);
+    assert!(placed(&expanded, Slot::Bottom).any(|p| p.page == Some(1)
+        && matches!(&p.paint, Paint::Text(t) if t.text.content.as_ref() == "99%")));
+    assert_eq!(expanded.buttons().filter(|b| b.page.is_none()).count(), 2);
     assert_eq!(devices.host.unload("devices"), UnloadResult::Exited);
 }
 
@@ -1165,6 +1233,7 @@ fn charging_approximate_parts_and_gamepad_render_and_suppress_low_battery_alerts
             _ => None,
         })
         .expect("updated battery activity while charging");
+    check_motion(&devices.host, snapshot);
     assert!(matches!(
         &alerts_only(charging_cmds.clone())[..],
         [HostCommand::Dismiss(_)]
@@ -1200,12 +1269,28 @@ fn charging_approximate_parts_and_gamepad_render_and_suppress_low_battery_alerts
     let joined = texts.join("|");
     assert!(joined.contains("无线手柄 · 充电中"), "{joined}");
     assert!(joined.contains("≈10%"), "{joined}");
+    assert!(placed(&compact, Slot::CompactLeading).any(|p| matches!(p.paint, Paint::Canvas(_))));
+    let has_flow = |layout: &Layout| {
+        placed(layout, Slot::Bottom)
+            .any(|p| matches!(&p.paint, Paint::Canvas(canvas) if canvas.scroll.is_some()))
+    };
+    assert!(has_flow(&expanded));
 
     // 3. Unplugging charger while still at 10% re-triggers critical low-battery alert.
     devices.data("s.rows[1].charging = false");
     devices.post("island.devices.battery", None);
+    let unplugged = devices.settled();
+    let HostCommand::Upsert(s) = unplugged.iter().find(|c| battery_command(c)).unwrap() else {
+        unreachable!()
+    };
+    assert!(!has_flow(&layout::expanded(
+        &s.views,
+        s.views.expanded.size,
+        1920.,
+        &Monospace
+    )));
     assert!(matches!(
-        &alerts_only(devices.settled())[..],
+        &alerts_only(unplugged)[..],
         [HostCommand::Alert(a)] if a.channel.as_ref() == "battery_low"
     ));
 
@@ -1304,6 +1389,7 @@ fn gamesir_super_nova_keeps_charging_visible_without_a_percentage() {
         unreachable!()
     };
     let views = &snapshot.views;
+    check_motion(&devices.host, snapshot);
     let compact = layout::compact(views, 320., CompactKind::Single, None, &Monospace);
     symbol(&compact, Slot::CompactLeading, "BatteryCharging");
     let expanded = layout::expanded(views, views.expanded.size, 1920., &Monospace);
@@ -1372,7 +1458,7 @@ fn usb_receiver_hotplug_alerts_handle_single_and_multi_slot_receivers() {
         "#,
     );
     let plug_cmds = devices.settled();
-    assert!(plug_cmds.iter().any(battery_command));
+    assert!(devices.battery_received().iter().any(battery_command));
     let on_id = AlertId::new("devices", &format!("device:on:{omni_id}"));
     assert!(
         plug_cmds.iter().any(|c| matches!(c, HostCommand::Alert(a)
@@ -1402,7 +1488,10 @@ fn usb_receiver_hotplug_alerts_handle_single_and_multi_slot_receivers() {
             if a.id == off_id && a.channel.as_ref() == "disconnected")),
         "expected disconnected alert on receiver unplug: {unplug_cmds:?}"
     );
-    assert!(unplug_cmds.contains(&HostCommand::End(ActivityId::new("devices", "battery"))));
+    assert_eq!(
+        devices.battery_received(),
+        [HostCommand::End(ActivityId::new("devices", "battery"))]
+    );
 }
 #[test]
 fn refresh_settings_persist_and_manual_refresh_reads_devices() {
@@ -1425,13 +1514,46 @@ fn refresh_settings_persist_and_manual_refresh_reads_devices() {
     );
     assert!(text.contains("立即刷新"), "{text}");
 
+    let check_reading = |commands: Vec<HostCommand>, percent: &str, loading: bool| {
+        let [HostCommand::Upsert(s)] = &commands[..] else {
+            panic!("刷新应原位更新一次：{commands:?}");
+        };
+        let view = layout::expanded(&s.views, s.views.expanded.size, 1920., &Monospace);
+        assert!(
+            placed(&view, Slot::Bottom)
+                .any(|p| matches!(&p.paint, Paint::Text(t) if t.text.content.as_ref() == percent))
+        );
+        assert!(
+            placed(&view, Slot::Trailing).any(|p| matches!(&p.paint, Paint::Button(b)
+            if b.accessible_name.as_deref() == Some("刷新设备电量") && b.loading == loading))
+        );
+        let page = prefs::page(&session);
+        assert!(
+            forms::collection(&page).0[0]
+                .subtitle
+                .as_ref()
+                .unwrap()
+                .contains(percent)
+        );
+        page
+    };
+    // 周期查询拿到不完整读数、手动查询拿到空列表，都不能结束常驻活动或提前告警。
+    devices.data("s.rows = {row('mouse', true)}; s.rows[1].battery = 10; s.tick()");
+    assert_eq!(devices.settled(), []);
+    devices.data("s.rows = {}");
     let before = devices.trace().matches("list\n").count();
     forms::press(&session, &page, "立即刷新");
-    let commands = devices.settled();
-    assert!(commands.iter().any(battery_command));
+    check_reading(devices.settled(), "60%", true);
     assert!(devices.trace().matches("list\n").count() > before);
-    devices.post("island.devices.battery", None);
-    devices.settled();
+    devices.data("s.rows = {row('mouse', true)}; s.rows[1].battery = 57");
+    let page = check_reading(devices.battery_received(), "57%", false);
+
+    // 采集回执读取失败也要恢复刷新按钮，不能丢掉最后一次有效读数。
+    forms::press(&session, &page, "立即刷新");
+    check_reading(devices.settled(), "57%", true);
+    devices.data("s.rows = nil");
+    check_reading(devices.battery_received(), "57%", false);
+    devices.data("s.rows = {row('mouse', true)}; s.rows[1].battery = 57");
 
     let mut settings = devices.host.plugins()[0].settings.clone();
     settings.insert("auto_refresh".into(), false.into());

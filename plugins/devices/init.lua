@@ -3,10 +3,10 @@
 @id          devices
 @name        显示与设备
 @description 显示蓝牙与 2.4G 无线鼠标、键盘、耳机、手柄等设备电量，并提示无线外设连接、断开
-@version     0.4.6
+@version     0.5.2
 @author      NodeLane
 @api         1
-@min_host    0.4.2
+@min_host    0.4.12
 @icon        devices.store/icon.png
 @tags        设备 蓝牙 电量
 ==/IslandPlugin==
@@ -189,41 +189,31 @@ local function same_parts(a, b)
   return true
 end
 
-local function format_parts(parts)
-  if not parts then return nil, false end
-  local segs, any_part_charging = {}, false
+local function device_subtitle(item, plain)
+  local segs, charging = {}, false
   for _, spec in ipairs(PART_KEYS) do
-    local p_entry = parts[spec[1]]
-    if p_entry then
-      if p_entry.charging == true then any_part_charging = true end
-      segs[#segs + 1] = spec[2] .. " " .. p_entry.battery .. "%"
-        .. (p_entry.charging == true and " 充电" or "")
+    local part = item.parts and item.parts[spec[1]]
+    if part then
+      -- 单独给正在充电的部件着色，避免把充电盒状态当作整副耳机状态。
+      if #segs > 0 then segs[#segs + 1] = " · " end
+      local text = spec[2] .. " " .. part.battery .. "%" .. (part.charging and " 充电" or "")
+      segs[#segs + 1] = not plain and part.charging and { text = text, color = cfg.battery_color } or text
+      charging = charging or part.charging
     end
   end
-  if #segs == 0 then return nil, false end
-  return table.concat(segs, " · "), any_part_charging
-end
-
-local function row_subtitle(item)
-  local parts_text, any_part_charging = format_parts(item.parts)
-  if parts_text then
-    if item.charging == true and not any_part_charging then
-      return parts_text .. " · 充电中"
+  if plain then
+    local text = item.kind_label
+    if item.battery then
+      text = text .. " · " .. (item.approximate and "≈" or "") .. item.battery .. "%"
     end
-    return parts_text
+    if #segs > 0 then text = text .. "（" .. table.concat(segs) .. "）" end
+    return text .. (item.charging and not charging and " · 充电中" or "")
   end
-  return item.kind_label .. (item.charging == true and " · 充电中" or "")
-end
-
-local function prefs_subtitle(item)
-  if item.battery == nil then return row_subtitle(item) end
-  local pct = (item.approximate and "≈" or "") .. item.battery .. "%"
-  local parts_text, any_part_charging = format_parts(item.parts)
-  if parts_text then
-    local extra = (item.charging == true and not any_part_charging) and " · 充电中" or ""
-    return item.kind_label .. " · " .. pct .. "（" .. parts_text .. "）" .. extra
+  if #segs == 0 then segs[1] = item.kind_label end
+  if item.charging and not charging then
+    segs[#segs + 1] = { text = " · 充电中", color = cfg.battery_color }
   end
-  return item.kind_label .. " · " .. pct .. (item.charging == true and " · 充电中" or "")
+  return segs
 end
 
 local function base_device_id(id)
@@ -254,17 +244,33 @@ local function battery_text(battery, tint)
 end
 
 local function battery_ring(level, tint, size, width, key, center)
-  -- 部分手柄充电时只报状态，用充电图标代替没有依据的电量环。
-  if level == nil then return ui.symbol("BatteryCharging", { key = key, size = size, color = tint }) end
   return ui.ring(level / 100, {
     key = key, frame = { w = size, h = size }, width = width, color = tint, cap = "round", center = center,
   })
 end
 
-local function device_icon(kind, size, tint, key)
-  local info = kinds[kind] or kinds.wireless
-  -- 鼠标/键盘使用 Segoe MDL2 Assets 与 Segoe Fluent Icons 共有的字形（U+E962 / U+E765）。
-  return ui.symbol(info.symbol or "Bluetooth", { key = key, size = size - 2, color = tint })
+local function bolt(key, badge)
+  -- 胶囊里把闪电叠在环右下角，关掉数字也能看出是哪台设备在充电。
+  local w, h = badge and 22 or 12, badge and 22 or 16
+  return ui.canvas(w, h, function(g)
+    if badge then g:rect(12, 10, 10, 12, { corner = 5, color = "#000000" }) end
+    g:fill(badge and {{18.5, 11}, {13, 17}, {16.5, 17}, {15.5, 22}, {21, 15}, {17.5, 15}}
+      or {{8, 0}, {0, 9}, {5, 9}, {4, 16}, {12, 6}, {7, 6}}, { color = cfg.battery_color })
+  end, { key = key })
+end
+
+local function charging_only(id)
+  -- 部分手柄只报充电状态，直接把闪电迁入读数区，不画虚假的电量环。
+  return ui.symbol("BatteryCharging", { key = "bolt:" .. id, size = 22, color = cfg.battery_color })
+end
+
+local function compact_ring(item)
+  local id = item.id
+  if not item.battery then return charging_only(id) end
+  local ring = battery_ring(item.battery, battery_tone(item.battery), 22, 3, "ring:" .. id,
+    ui.symbol(item.symbol, { key = "icon:" .. id, size = 12, color = cfg.accent }))
+  if not item.charging then return ring end
+  return ui.zstack { ring, bolt("bolt:" .. id, true) }
 end
 
 local function connected_view(dev, kind)
@@ -357,11 +363,65 @@ end
 
 local function circle(key, symbol, label, click, loading)
   return ui.button(ui.symbol(symbol, { size = 16 }), click, {
-    key = key, accessible_name = label, frame = { w = 36, h = 36 }, shrink = false, loading = loading,
+    key = key, accessible_name = label, frame = { w = 32, h = 32 }, shrink = false, loading = loading,
   })
 end
 
 local refresh_devices
+
+local function device_row(item, height, paged)
+  -- 单页让胶囊图元按设备 ID 迁入对应行；分页时固定顶栏接收迁移，页内副本另用 Key。
+  local id, level = (paged and "page:" or "") .. item.id, item.battery
+  local tone = battery_tone(level)
+  local side = math.min(height - 8, 44)
+  local icon = ui.symbol(item.symbol, { key = "icon:" .. id, size = side / 2, color = color.primary })
+  local value = level and (item.approximate and "≈" or "") .. level .. "%"
+  local reading = { spacing = 5, frame = { w = "fit" }, shrink = false }
+  if item.charging then
+    -- 流光由宿主在可见时推进，不改变代表真实电量的圆环。静态预览仍保留闪电。
+    reading[1] = ui.canvas(24, 10, function(g)
+      local glow = g:linear_gradient(0, 0, 22, 0, {{0, "#00000000"}, {1, cfg.battery_color}})
+      for x = 1, 17, 8 do
+        g:fill({{x, 9}, {x + 3, 1}, {x + 6, 1}, {x + 3, 9}}, { color = glow })
+      end
+    end, { key = "row:flow:" .. id, scroll = { axis = "x", period_ms = 1600 } })
+    reading[2] = level and bolt("bolt:" .. id) or charging_only(id)
+  end
+  if value then
+    reading[#reading + 1] = ui.text(value, { key = "battery:" .. id, style = "kpi",
+      color = tone, transition = "numeric" })
+  end
+  return ui.zstack { key = "row:" .. id, frame = { w = "fill", h = height },
+    ui.canvas(340, height, function(g)
+      g:rect(0, 0, 340, height, { corner = 13, color = item.charging and cfg.battery_color or color.primary })
+    end, { frame = { w = "fill", h = height }, opacity = item.charging and 0.11 or 0.08 }),
+    ui.hstack { spacing = 12, padding = { left = 10, right = 14 }, frame = { w = "fill" },
+      level and battery_ring(level, tone, side, 3, "ring:" .. id, icon) or icon,
+      ui.vstack { align = "start", spacing = 1, frame = { w = "fill" },
+        ui.text(item.name:gsub("[\r\n]+", " "), { key = "row:name:" .. id, style = "title", color = color.primary,
+          frame = { w = "fill" }, scroll = { mode = "bounce", speed = 24, delay_ms = 1200 } }),
+        ui.text(device_subtitle(item), { key = "row:kind:" .. id, style = "caption", color = color.secondary,
+          scroll = { mode = "bounce", speed = 20, delay_ms = 1200 } }),
+      },
+      ui.hstack(reading),
+    },
+  }
+end
+
+local function device_list(items)
+  -- 32 DIP 顶栏下，M/L/XL 正文分别余 64/122/172 DIP。宿主最多八页，每页四台。
+  local count = math.min(#items, 4)
+  local height = ({64, 58, 52, 40})[count]
+  local pages = { key = "devices" }
+  for first = 1, math.min(#items, 32), 4 do
+    local rows = { key = "devices:" .. first, spacing = count == 4 and 4 or 6, frame = { w = "fill" } }
+    for i = first, math.min(first + 3, #items) do
+      rows[#rows + 1] = device_row(items[i], height, #items > 4)
+    end
+    pages[#pages + 1] = ui.vstack(rows)
+  end
+  return #pages == 1 and pages[1] or ui.pager(pages)
+end
 
 local function battery_views(state)
   local active = state.devices
@@ -372,21 +432,21 @@ local function battery_views(state)
       expanded = { size = "s", leading = icon, center = p.titles("设备电量", "暂无设备") },
     }
   end
-  local accent = cfg.accent
-  local first = active[1]
-  local row = { spacing = p.gap.controls, frame = { w = "fit" } }
+  -- 横排、侧边和极简复用同一组图元，+N 展开时移到连接总数。
+  local rings = {}
+  for i = 1, math.min(#active, 5) do rings[i] = compact_ring(active[i]) end
+  local row = { spacing = 6, frame = { w = "fit" } }
   for i = 1, math.min(#active, 2) do
     local item = active[i]
     local tone = battery_tone(item.battery)
-    row[#row + 1] = ui.hstack { spacing = cfg.show_numbers and 4 or 0, frame = { w = "fit" },
-      battery_ring(item.battery, tone, 22, 3, "icon:" .. item.id,
-        device_icon(item.kind, 14, accent, "ring:icon:" .. item.id)),
+    row[#row + 1] = ui.hstack { spacing = 3, frame = { w = "fit" },
+      rings[i],
       cfg.show_numbers and item.battery and ui.text(item.battery .. "%", { key = "battery:" .. item.id,
         style = "label", color = tone, transition = "numeric" }) or nil,
     }
   end
   if #active > 2 then
-    row[#row + 1] = ui.text("+" .. (#active - 2), { key = "more:compact", style = "caption",
+    row[#row + 1] = ui.text("+" .. (#active - 2), { key = "count", style = "caption",
       color = color.secondary })
   end
   local compact = { leading = ui.hstack(row) }
@@ -398,64 +458,37 @@ local function battery_views(state)
   for i = 1, shown do
     local item = active[i]
     local tone = battery_tone(item.battery)
-    vertical[#vertical + 1] = battery_ring(item.battery, tone, 22, 3, "vertical:ring:" .. item.id,
-      device_icon(item.kind, 14, accent, "vertical:icon:" .. item.id))
+    vertical[#vertical + 1] = rings[i]
     if numbers and item.battery then
-      vertical[#vertical + 1] = ui.text(item.battery .. "%", { key = "vertical:battery:" .. item.id,
+      vertical[#vertical + 1] = ui.text(item.battery .. "%", { key = "battery:" .. item.id,
         style = "caption", color = tone, transition = "numeric" })
     end
   end
   if #active > shown then
-    vertical[#vertical + 1] = ui.text("+" .. (#active - shown), { key = "vertical:more",
+    vertical[#vertical + 1] = ui.text("+" .. (#active - shown), { key = "count",
       style = "caption", color = color.secondary })
   end
   compact.vertical = ui.vstack(vertical)
-  local first_tone = battery_tone(first.battery)
-  local minimal = battery_ring(first.battery, first_tone, 22, 3, "minimal",
-    device_icon(first.kind, 14, accent, "minimal:icon"))
-  local rows = { spacing = 6, align = "start", frame = { w = "fill" } }
-  for i = 1, math.min(#active, 4) do
-    local item = active[i]
-    local tone = battery_tone(item.battery)
-    local metric_label = item.battery and (item.approximate and "≈" or "") .. item.battery .. "%"
-    rows[#rows + 1] = ui.hstack { spacing = 10, frame = { w = "fill" },
-      device_icon(item.kind, 20, accent, "row:icon:" .. item.id),
-      ui.vstack { align = "start", spacing = 1, frame = { w = "fill" },
-        ui.text(item.name, { key = "row:name:" .. item.id, color = color.primary, frame = { w = "fill" } }),
-        ui.text(row_subtitle(item), { key = "row:kind:" .. item.id, style = "caption", color = color.secondary }),
-      },
-      ui.hstack { spacing = 6, frame = { w = "fit" },
-        battery_ring(item.battery, tone, 22, 3, "row:ring:" .. item.id, nil),
-        metric_label and ui.zstack { align = "end", frame = { w = 48 },
-          ui.text(metric_label, { key = "row:battery:" .. item.id, style = "metric",
-            color = tone, transition = "numeric" }),
-        },
-      },
-    }
-  end
+  local center = ui.text("共 " .. #active .. " 台设备已连接", { key = "count", style = "label", color = color.secondary })
   if #active > 4 then
-    rows[#rows + 1] = ui.text("另有 " .. (#active - 4) .. " 台设备", { key = "more:expanded",
-      style = "caption", color = color.secondary })
+    local summary = { spacing = 6, row[1], row[2] }
+    for i = 3, shown do summary[#summary + 1] = rings[i] end
+    summary[#summary + 1] = ui.text("共 " .. #active .. " 台", { key = "count", style = "caption", color = color.secondary })
+    center = ui.hstack(summary)
   end
-  local shown = math.min(#active, 4)
-  local size = (shown <= 1 and "m") or (shown <= 3 and "l") or "xl"
   return {
     active = true,
     compact = compact,
-    minimal = minimal,
+    minimal = rings[1],
     expanded = {
-      size = size,
-      leading = p.badge("Battery", accent, "badge"),
-      center = p.titles("设备电量",
-        (#active == 1 and "1 台设备已连接" or ("共 " .. #active .. " 台设备已连接"))),
+      size = #active == 1 and "m" or #active == 2 and "l" or "xl", header_height = 32,
+      leading = ui.text("设备电量", { style = "subtitle", color = color.primary }),
+      center = center,
       trailing = ui.hstack { spacing = 6, frame = { w = "fit" },
-        circle("refresh", "Refresh", "刷新设备电量", function()
-          if refresh_devices then refresh_devices() end
-        end, state.refreshing == true),
+        circle("refresh", "Refresh", "刷新设备电量", refresh_devices, state.refreshing == true),
         circle("settings", "Settings", "设备设置", island.open_settings),
       },
-      -- 表头只说明连接数量，不再重复最低设备的电量环和百分比。
-      bottom = ui.vstack(rows),
+      bottom = device_list(active),
     },
   }
 end
@@ -463,7 +496,7 @@ end
 local function sample_items()
   return battery_items {
     { id = "preview-gamepad", name = "Xbox 无线手柄", kind = "gamepad",
-      connected = true, bluetooth = false, battery = 60, approximate = true },
+      connected = true, bluetooth = false, battery = 20, approximate = true },
     { id = "preview-headphones", name = "AirPods Pro", kind = "headphones",
       connected = true, bluetooth = true, battery = 70, approximate = true,
       parts = {
@@ -474,7 +507,7 @@ local function sample_items()
     { id = "preview-mouse", name = "2.4G 无线鼠标", kind = "mouse",
       connected = true, bluetooth = false, battery = 86 },
     { id = "preview-keyboard", name = "无线机械键盘", kind = "keyboard",
-      connected = true, bluetooth = false, battery = 92, charging = true },
+      connected = true, bluetooth = false, battery = 58, charging = true },
   }
 end
 
@@ -483,13 +516,6 @@ local battery_act, battery_timer, page, save_failed, refreshing, refresh_timeout
 local last_rows, last_items
 local low_state, low_alerts = {}, {}
 local have_baseline = false
-
-local function set_refreshing(value)
-  if refreshing == value then return end
-  refreshing = value
-  if battery_act then battery_act:set { refreshing = refreshing } end
-  if page and page:is_open() then page:set {} end
-end
 
 local function dismiss_low_alert(id)
   local entry = low_alerts[id]
@@ -597,8 +623,8 @@ island.preview(function(request)
   end
 end)
 
-local function snapshot(settling_id, cached)
-  local rows, err = devices.list(not cached)
+local function read_devices(refresh, settling_id)
+  local rows, err = devices.list(refresh)
   if not rows then
     island.log.warn("读取设备列表失败", err)
     return
@@ -617,22 +643,22 @@ local function snapshot(settling_id, cached)
     end
     have_baseline = true
   end
-  return rows, sync_battery(rows)
+  return rows
+end
+
+local function set_refreshing(value, rows)
+  local changed = refreshing ~= value
+  refreshing = value
+  if rows and sync_battery(rows) then return end
+  if not changed then return end
+  if battery_act then battery_act:set { refreshing = refreshing } end
+  if page and page:is_open() then page:set {} end
 end
 
 refresh_devices = function()
-  if refreshing then return end
-  refreshing = true
-  local rows, changed = snapshot()
-  if not rows then
-    refreshing = false
-    return
-  end
-  if not changed then
-    if battery_act then battery_act:set { refreshing = true } end
-    if page and page:is_open() then page:set {} end
-  end
-  if refresh_timeout then refresh_timeout:cancel() end
+  -- list(true) 返回的设备列表可能还没有电量。采集期间只更新刷新按钮。
+  if refreshing or not read_devices(true) then return end
+  set_refreshing(true)
   refresh_timeout = island.after(8000, function()
     refresh_timeout = nil
     set_refreshing(false)
@@ -642,7 +668,7 @@ end
 local function settle(event)
   local id = event.id
   pending[id] = nil
-  local rows = snapshot(id)
+  local rows = read_devices(true, id)
   if not rows then
     if not have_baseline and not pending[id] then known[id] = nil end
     return
@@ -686,18 +712,12 @@ local function settle(event)
   }
 end
 
--- 回执只读取已完成的快照，不触发下一轮查询。
+-- 连接防抖和周期查询都不发布中间结果。收到回执后，读数和按钮一次更新。
 island.on("island.devices.battery", function()
-  local was_refreshing = refreshing
-  refreshing = false
   if refresh_timeout then refresh_timeout:cancel(); refresh_timeout = nil end
-  local _, changed = snapshot(nil, true)
-  if was_refreshing and not changed then
-    if battery_act then battery_act:set { refreshing = false } end
-    if page and page:is_open() then page:set {} end
-  end
+  set_refreshing(false, read_devices(false))
 end)
-snapshot()
+set_refreshing(false, read_devices(true))
 local subscription = island.on("island.devices", function()
   for _, event in ipairs(devices.poll()) do
     local id = event.id
@@ -726,7 +746,7 @@ local function schedule_battery_timer()
   if battery_timer then battery_timer:cancel(); battery_timer = nil end
   if cfg.auto_refresh == false then return end
   battery_timer = island.every(refresh_seconds() * 1000, function()
-    if not refreshing then snapshot() end
+    if not refreshing then read_devices(true) end
   end)
 end
 schedule_battery_timer()
@@ -746,11 +766,10 @@ island.on("settings", function(settings)
     battery_act:finish()
     battery_act = nil
   end
-  local _, refreshed = false, false
   if previous_auto == false and cfg.auto_refresh ~= false and not refreshing then
-    _, refreshed = snapshot()
+    read_devices(true)
   end
-  if not refreshed and last_rows then sync_battery(last_rows, true, true) end
+  if last_rows then sync_battery(last_rows, true, true) end
 end)
 
 local function update_device_option(id, show)
@@ -780,7 +799,7 @@ local function device_section(ctx)
     rows[#rows + 1] = prefs.entity_item {
       id = digest(item.id),
       title = item.name,
-      subtitle = prefs_subtitle(item),
+      subtitle = device_subtitle(item, true),
       icon = item.symbol,
       enabled = item.show,
       on_toggle = function(value)

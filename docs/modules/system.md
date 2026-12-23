@@ -17,7 +17,9 @@ island.on("unload", function() watch:cancel() end)
 
 **`island.devices`**：随包文件 `island/devices.dll`。`list()` 返回设备数组或 `nil, err`。初始枚举不投递连接事件。之后的连接和断开事件入队时唤醒，`poll()` 一次取走当前队列，空队列返回空数组。每项含设备字段及 `action`（`connected` 或 `disconnected`）。
 
-`list(true)` 开启后台采集，立即返回当前快照（首次可能为空）。先监听 `island.devices.battery`，收到事件后调用 `list()` 读取缓存，不需要调用 `poll()`。短时间内的刷新请求会合并；`watch()` 失败或尚无快照时，后台也会补查设备列表。「显示与设备」插件在启动、连接状态变化、手动刷新及按设置间隔（默认 30 秒，可关闭自动刷新）请求。未开启后台采集的宿主调用者仍可用 `list()` 同步枚举。独立 LuaJIT 没有宿主事件队列，`list()` 会限时等待采集结果。
+`list(true)` 开启后台采集，立即返回当前快照（首次可能为空）。先监听 `island.devices.battery`，收到事件后调用 `list()` 读取缓存，不需要调用 `poll()`。短时间内的刷新请求会合并；`watch()` 失败或尚无快照时，后台也会补查设备列表。未开启后台采集的宿主调用者仍可用 `list()` 同步枚举。独立 LuaJIT 没有宿主事件队列，`list()` 会限时等待采集结果。
+
+「显示与设备」在启动、连接状态变化、手动刷新及按设置间隔（默认 30 秒，可关闭自动刷新）请求采集。刷新期间保留上次的电量和充电状态，收到回执后再一起更新面板、偏好页和低电量提醒。读取失败时保留原读数。
 
 `battery` 为 0–100 的整数，未知时为 `nil`；已知充电状态时附带布尔字段 `charging`，由档位或电压曲线估算时附带 `approximate = true`，分体耳机（如 AirPods、ROG Cetra、Sony PULSE Explore）附带 `parts = { left?, right?, case? }`（每项含 `battery` 与可选 `charging`）。设备 `kind` 含 `headphones`、`speaker`、`microphone`、`phone`、`camera`、`bluetooth`、`mouse`、`keyboard`、`gamepad`、`wireless`。
 
@@ -26,6 +28,7 @@ island.on("unload", function() watch:cancel() end)
 - **AirPods Pro**：支持一代、二代（Lightning、USB-C）和三代，广播电量按 10% 一档显示。优先按配对身份匹配。Windows 只配对经典蓝牙且没有电量读数时，若仅连接一副经系统确认型号的 AirPods Pro，尝试用同型号、近期唯一且连续收到的近距离广播估算。附近有多副同型号耳机时可能无法读取或误匹配。
 - **ATK N9 V2 大师版（Ultimate）耳机**：通过 2.4G 接收器（`373B:1262`）或 USB 数据线直连（`373B:1261`）读取电量百分比和充电状态。一个接收器与一个直连口同时接入时，保留接收器的设备设置，优先显示直连读数。蓝牙模式依赖 Windows 上报电量。
 - **Xbox 无线适配器**：识别 `045E:02E6/02FE` 并通过 `Windows.Gaming.Input` / `XInput` 映射实际在线的无线手柄及分段近似电量。
+- **飞智手柄**：黑武士 3 Pro、黑武士 4 Pro、八爪鱼 4 和冰原狼 1–3 代建议用 2.4G 接收器的 DInput 模式（`04B4:2412`），按手柄回包区分型号。冰原狼 4 支持 `37D7:2414/2601`；部分 XInput 固件隐藏厂商接口，无法读取电量。每档约 20%，仅报告充电状态时不显示百分比。
 - **VGN V98 Pro V2 键盘**：2.4G 接收器（`320F:5088`）可读电量百分比，USB 数据线直连（`320F:5055`）还能区分充电中与已充满。单个接收器和单个同型号有线口同时连接时，优先显示直连读数。蓝牙模式（`VGN V98pro BT1/BT2/BT3`）依赖 Windows 上报电量。
 - **VGN N75 V2 及同协议键盘**：N75 V2 的 2.4G 接收器（`391D:2A01`）读取电量百分比，USB 直连（`391D:2003/2004`）还读取充电状态。蓝牙模式（`VGN N75 V2 BT1/BT2/BT3`）显示 Windows 上报的电量。
   - 同样支持 V108（接收器 `391D:2A02`，直连 `391D:2005/2006`）、V87 V2（`258A:027B`，直连 `258A:026A`）和 V98 Pro V3（`258A:024F/027F`，直连 `258A:024E/027E`）。仅 V108 和 `258A:024F` 接收器显示已核实的充电状态。

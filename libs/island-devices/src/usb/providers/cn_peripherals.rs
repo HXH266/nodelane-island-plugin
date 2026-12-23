@@ -23,7 +23,9 @@ use crate::{
 pub(crate) fn supports_vid(vid: u16) -> bool {
     matches!(
         vid,
-        0x04F3
+        0x045E
+            | 0x04B4
+            | 0x04F3
             | 0x054C
             | 0x05AC
             | 0x089D
@@ -149,9 +151,10 @@ pub(crate) fn query(
         (0x373E, 0x0047) => query_attackshark_r5(receiver, batch),
         // Valkyrie VK M5 PRO
         (0x374A, 0xA329) => query_valkyrie_vk_m5_pro(receiver, batch),
-        // Flydigi Vader 4/5 Pro & APEX5
-        (0x37D7, 0x2401) => query_flydigi_vader(receiver, batch),
-        (0x37D7, 0x2501) => query_flydigi_apex5(receiver, batch),
+        // 飞智新旧协议；Xbox 兼容 ID 不能单独用来判定品牌。
+        (0x04B4, 0x2412) => query_flydigi_v1(receiver, batch),
+        (0x37D7, 0x2401 | 0x2414 | 0x2601) | (0x045E, 0x028E) => query_flydigi_v2(receiver, batch),
+        (0x37D7, 0x2501) => query_flydigi_apex(receiver, batch),
         // Lofree Hyzen
         (0x388D, 0x0025) => query_lofree_hyzen(receiver, batch),
         // AULA SC800 Max
@@ -2672,44 +2675,117 @@ fn query_eweadn_s9_pro_103d(receiver: &UsbReceiver, batch: &Batch) -> Option<Usb
 }
 
 // ---------------------------------------------------------------------------
-// 16. Flydigi Vader 4/5 Pro (37D7:2401) & APEX5 (37D7:2501)
+// 16. Flydigi V1 (DInput) & V2
 // ---------------------------------------------------------------------------
 
-fn parse_flydigi_vader_reply(frame: &[u8]) -> Option<(&'static str, u8, bool)> {
-    if frame.len() < 17 {
-        return None;
+fn flydigi_reading(name: &str, battery: Option<u8>, charging: bool) -> UsbReading {
+    UsbReading {
+        sub_key: String::new(),
+        name: Some(name.to_owned()),
+        kind: Some(Kind::Gamepad),
+        battery,
+        charging: Some(charging),
+        approximate: battery.is_some(),
+        parts: None,
     }
-    let body = if frame[0] == 0x5A { frame } else { &frame[1..] };
-    if body.len() < 17 || body[..3] != [0x5A, 0xA5, 0x01] {
-        return None;
-    }
-    let name = match body[5] {
+}
+
+fn flydigi_power(model: u8, power: u8) -> Option<UsbReading> {
+    // 同一接收器甚至会把八爪鱼报成 VADER3，按空间站 DeviceType 区分联名款和代际。
+    let name = match model {
+        25 | 30 | 31 => "飞智冰原狼",
+        82 | 83 | 89 | 90 | 94 => "飞智冰原狼 2",
+        95 | 97 => "飞智冰原狼 3",
+        132 | 146..=148 | 151 => "飞智冰原狼 4",
+        80 | 81 | 88 => "飞智黑武士 3 Pro",
+        84 | 86 | 87 | 92 | 93 | 102..=104 => "飞智八爪鱼 4",
         85 | 91 | 105 => "飞智黑武士 4 Pro",
         130 => "飞智黑武士 5 Pro",
         _ => return None,
     };
-    let batt = body[11];
-    let state = (batt >> 4) & 0x0F;
-    let step = batt & 0x0F;
-    if state > 2 || step > 5 {
-        return None;
-    }
-    let level = if state == 2 { 100 } else { step * 20 };
-    let charging = matches!(state, 1 | 2);
-    Some((name, level, charging))
+    let state = power >> 4;
+    let step = power & 0x0F;
+    let battery = match (state, step) {
+        // 黑武士 4/5 的 V2 固件原本支持零档；其他型号上电初期可能还没有读数。
+        (0 | 1, 0) if matches!(model, 85 | 91 | 105 | 130) => Some(0),
+        (0 | 1, 1..=5) => Some(step * 20),
+        (1, 0 | 6) => None,
+        (2, 0..=5) => Some(100),
+        _ => return None,
+    };
+    Some(flydigi_reading(name, battery, state != 0))
 }
 
-fn query_flydigi_vader(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
-    const ARCH_UNNUMBERED: [u8; 6] = [0x00, 0x5A, 0xA5, 0x07, 0x00, 0x00];
-    const ARCH_NUMBERED: [u8; 6] = [0x03, 0x5A, 0xA5, 0x07, 0x00, 0x00];
-    const INFO_UNNUMBERED: [u8; 6] = [0x00, 0x5A, 0xA5, 0x01, 0x02, 0x00];
-    const INFO_NUMBERED: [u8; 6] = [0x03, 0x5A, 0xA5, 0x01, 0x02, 0x00];
+fn parse_flydigi_v1(frame: &[u8]) -> Option<UsbReading> {
+    // 04 FE 是持续上报的按键和体感数据，加速度字节也可能恰好等于 EC。
+    if frame.len() != 32 || frame[0] != 4 || frame[1] == 0xFE || frame[15] != 0xEC {
+        return None;
+    }
+    // V1 的第六档只表示充电；刚开机的空读数不触发低电提醒。
+    let power = match frame[11] {
+        0 => return None,
+        6 => 0x16,
+        value => value,
+    };
+    flydigi_power(frame[3], power)
+}
 
+fn query_flydigi_v1(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
+    let col = unique_collection(receiver, |c| {
+        c.interface == Some(2)
+            && (c.usage_page, c.usage) == (0xFFA0, 0x0001)
+            && c.input_len == 32
+            && matches!(c.output_len, 32 | 64)
+            && c.supports_pair(4, 5)
+    })?;
+    let mut handle = col.open_read_write()?;
+    // 接收器偶尔丢掉首个查询，限次重试；write 会按描述符补零。
+    (0..2).find_map(|_| {
+        interrupt_query(
+            &mut handle,
+            batch,
+            &[0x05, 0xEC],
+            8,
+            256,
+            Duration::from_millis(200),
+            parse_flydigi_v1,
+        )
+    })
+}
+
+fn parse_flydigi_v2(frame: &[u8]) -> Option<UsbReading> {
+    let body = match frame {
+        [0 | 3 | 4, rest @ ..] => rest,
+        _ => frame,
+    };
+    if body.len() < 17 || !body.starts_with(&[0x5A, 0xA5, 0x01]) {
+        return None;
+    }
+    // 冰原狼 4 的部分 XInput 固件省略分包序号，型号和电量一起前移。
+    if body[3] == 0x10 && body[5] == 0 && matches!(body[4], 132 | 146..=148 | 151) {
+        return flydigi_power(body[4], body[10]);
+    }
+    if body[4] != 0 {
+        return None;
+    }
+    flydigi_power(body[5], body[11])
+}
+
+fn query_flydigi_v2(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
     for col in &receiver.collections {
-        if (col.vid, col.pid) != (0x37D7, 0x2401)
-            || (col.usage_page, col.usage) != (0xFFA0, 0x0001)
+        if (col.vid, col.pid) != (receiver.vid, receiver.pid)
+            || col.usage_page != 0xFFA0
+            || col.usage > 1
             || col.input_len < 17
             || col.output_len < 6
+        {
+            continue;
+        }
+        // 045E:028E 也用于真正的 Xbox 手柄，只有明确标为飞智的厂商接口才可查询。
+        if receiver.vid == 0x045E
+            && !receiver.product_lower().contains("flydigi")
+            && !col.product_lower().contains("flydigi")
+            && !col.manufacturer.to_ascii_lowercase().contains("flydigi")
         {
             continue;
         }
@@ -2719,31 +2795,24 @@ fn query_flydigi_vader(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReadi
         if !drain_bounded(&mut handle, batch, 40) {
             return None;
         }
-        let arch = if col.supports_output(0x03) && !col.supports_output(0x00) {
-            &ARCH_NUMBERED
+        let reports = if col.supports_output(3) && !col.supports_output(0) {
+            [3, 0]
         } else {
-            &ARCH_UNNUMBERED
+            [0, 3]
         };
-        let _ = handle.write(batch, arch, Duration::from_millis(200));
-
-        let shapes: [&[u8]; 2] = if col.supports_output(0x03) && !col.supports_output(0x00) {
-            [&INFO_NUMBERED, &INFO_UNNUMBERED]
-        } else {
-            [&INFO_UNNUMBERED, &INFO_NUMBERED]
-        };
-        for req in shapes {
-            if !handle.write(batch, req, Duration::from_millis(200)) {
+        let arch = [reports[0], 0x5A, 0xA5, 7, 0, 0];
+        let _ = handle.write(batch, &arch, Duration::from_millis(200));
+        for id in reports {
+            let req = [id, 0x5A, 0xA5, 1, 2, 0];
+            if !handle.write(batch, &req, Duration::from_millis(200)) {
                 continue;
             }
             for _ in 0..20 {
                 let Some(frame) = handle.read_hidapi(batch, 32, Duration::from_millis(25)) else {
                     continue;
                 };
-                if let Some((name, level, charging)) = parse_flydigi_vader_reply(&frame) {
-                    return Some(
-                        UsbReading::named(name, Kind::Gamepad, level, Some(charging))
-                            .with_approximate(true),
-                    );
+                if let Some(reading) = parse_flydigi_v2(&frame) {
+                    return Some(reading);
                 }
             }
         }
@@ -2770,7 +2839,7 @@ fn parse_flydigi_apex5_reply(reply: &[u8]) -> Option<(Option<u8>, bool)> {
     None
 }
 
-fn query_flydigi_apex5(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
+fn query_flydigi_apex(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
     let col = unique_collection(receiver, |c| {
         c.interface == Some(2)
             && (c.usage_page, c.usage) == (0xFFA0, 0x0001)
@@ -2779,24 +2848,20 @@ fn query_flydigi_apex5(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReadi
     })?;
     let mut handle = col.open_read_write()?;
     let req = [0x03u8, 0x5A, 0xA5, 0x01, 0x02, 0x03];
-    let (level_opt, charging) = interrupt_query(
+    interrupt_query(
         &mut handle,
         batch,
         &req,
         128,
         128,
         Duration::from_millis(300),
-        parse_flydigi_apex5_reply,
-    )?;
-    Some(UsbReading {
-        sub_key: String::new(),
-        name: Some("飞智 APEX5".to_owned()),
-        kind: Some(Kind::Gamepad),
-        battery: level_opt,
-        charging: Some(charging),
-        approximate: level_opt.is_some(),
-        parts: None,
-    })
+        |reply| {
+            if let Some((battery, charging)) = parse_flydigi_apex5_reply(reply) {
+                return Some(flydigi_reading("飞智 APEX5", battery, charging));
+            }
+            parse_flydigi_v2(reply)
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3898,14 +3963,67 @@ mod tests {
     #[test]
     fn supports_all_domestic_vendor_ids() {
         for vid in [
-            0x04F3, 0x054C, 0x05AC, 0x089D, 0x093A, 0x0C45, 0x1915, 0x19F5, 0x1A2C, 0x1D57, 0x20BC,
-            0x248A, 0x249A, 0x25A7, 0x260D, 0x2717, 0x2D99, 0x2DC8, 0x2E3C, 0x3151, 0x320F, 0x3537,
-            0x3554, 0x35BB, 0x35D8, 0x3654, 0x369B, 0x36B0, 0x36EB, 0x372E, 0x373E, 0x374A, 0x37D7,
-            0x388D, 0x38A6, 0x7768,
+            0x045E, 0x04B4, 0x04F3, 0x054C, 0x05AC, 0x089D, 0x093A, 0x0C45, 0x1915, 0x19F5, 0x1A2C,
+            0x1D57, 0x20BC, 0x248A, 0x249A, 0x25A7, 0x260D, 0x2717, 0x2D99, 0x2DC8, 0x2E3C, 0x3151,
+            0x320F, 0x3537, 0x3554, 0x35BB, 0x35D8, 0x3654, 0x369B, 0x36B0, 0x36EB, 0x372E, 0x373E,
+            0x374A, 0x37D7, 0x388D, 0x38A6, 0x7768,
         ] {
             assert!(supports_vid(vid), "missing VID {vid:04X}");
         }
         assert!(!supports_vid(0x0000));
+    }
+
+    #[test]
+    fn flydigi_dinput_distinguishes_shared_receivers_and_ignores_motion() {
+        let mut reply = hex_padded("04 00 00 50 01 00 00 00 00 30 68 03 00 00 00 EC", 32);
+        for (id, name) in [
+            (80, "飞智黑武士 3 Pro"),
+            (88, "飞智黑武士 3 Pro"),
+            (84, "飞智八爪鱼 4"),
+            (104, "飞智八爪鱼 4"),
+            (25, "飞智冰原狼"),
+            (82, "飞智冰原狼 2"),
+            (95, "飞智冰原狼 3"),
+        ] {
+            reply[3] = id;
+            assert_eq!(
+                parse_flydigi_v1(&reply),
+                Some(
+                    UsbReading::named(name, Kind::Gamepad, 60, Some(false)).with_approximate(true)
+                )
+            );
+        }
+        reply[11] = 6;
+        let charging = parse_flydigi_v1(&reply).unwrap();
+        assert_eq!((charging.battery, charging.charging), (None, Some(true)));
+        for power in [0, 7, 0x37] {
+            reply[11] = power;
+            assert!(parse_flydigi_v1(&reply).is_none());
+        }
+        reply[11] = 4;
+        assert!(parse_flydigi_v1(&reply[..31]).is_none());
+        reply[1] = 0xFE;
+        assert!(parse_flydigi_v1(&reply).is_none());
+        reply[1] = 0;
+        reply[3] = 28; // 普通黑武士 3 不能当作 Pro。
+        assert!(parse_flydigi_v1(&reply).is_none());
+    }
+
+    #[test]
+    fn flydigi_v2_reads_numbered_apex_and_both_direwolf_layouts() {
+        let apex = hex_padded("04 5A A5 01 01 00 54 02 00 00 00 00 12", 32);
+        let reading = parse_flydigi_v2(&apex).unwrap();
+        assert_eq!(reading.name.as_deref(), Some("飞智八爪鱼 4"));
+        assert_eq!((reading.battery, reading.charging), (Some(40), Some(true)));
+        for frame in [
+            "5A A5 01 01 00 84 01 00 00 00 00 04",
+            "5A A5 01 10 92 00 11 22 33 44 04",
+        ] {
+            let reading = parse_flydigi_v2(&hex_padded(frame, 32)).unwrap();
+            assert_eq!(reading.name.as_deref(), Some("飞智冰原狼 4"));
+            assert_eq!((reading.battery, reading.charging), (Some(80), Some(false)));
+        }
+        assert!(parse_flydigi_v2(&hex_padded("5A A5 07 01 00 84 01 00 00 00 00 04", 32)).is_none());
     }
 
     #[test]
@@ -4471,8 +4589,11 @@ mod tests {
         vader[6] = 2;
         vader[11] = 0x03;
         assert_eq!(
-            parse_flydigi_vader_reply(&vader),
-            Some(("飞智黑武士 5 Pro", 60, false))
+            parse_flydigi_v2(&vader),
+            Some(
+                UsbReading::named("飞智黑武士 5 Pro", Kind::Gamepad, 60, Some(false))
+                    .with_approximate(true)
+            )
         );
         assert_eq!(
             parse_flydigi_apex5_reply(&hex_padded("04 5A A5 01 01 00 80 02 00 00 00 00 04", 32)),
