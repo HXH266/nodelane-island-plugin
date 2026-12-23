@@ -30,11 +30,12 @@ use windows::{
             },
             WindowsAndMessaging::{
                 CreateWindowExW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_FOCUS,
-                EVENT_SYSTEM_FOREGROUND, GA_ROOT, GetAncestor, GetForegroundWindow, GetMessageW,
-                HWND_MESSAGE, KillTimer, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
-                PostThreadMessageW, RI_KEY_BREAK, SetTimer, TranslateMessage, WINDOW_EX_STYLE,
-                WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_INPUT,
-                WM_QUIT, WM_TIMER,
+                EVENT_SYSTEM_CAPTUREEND, EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_FOREGROUND,
+                GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW,
+                GetWindowThreadProcessId, HWND_MESSAGE, IsWindowVisible, KillTimer, MSG,
+                PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, RI_KEY_BREAK,
+                SetTimer, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
+                WINEVENT_SKIPOWNPROCESS, WM_APP, WM_INPUT, WM_QUIT, WM_TIMER,
             },
         },
     },
@@ -44,6 +45,7 @@ use windows::{
 pub type PostFn = extern "C" fn(u64, *const c_char, *const c_char, usize) -> c_int;
 
 const WM_WAKE: u32 = WM_APP + 1;
+const WM_SOGOU_STATUS: u32 = WM_APP + 4;
 const TIMER_SETTLE: usize = 1;
 const TIMER_LAYOUT: usize = 2;
 const TIMER_ENSURE_ZH: usize = 3;
@@ -188,9 +190,36 @@ unsafe extern "system" fn on_win_event(
     window: HWND,
     _: i32,
     _: i32,
-    _: u32,
+    thread: u32,
     _: u32,
 ) {
+    // 搜狗状态栏不抢焦点，松开鼠标时才写回。右键菜单关闭时直接销毁，须在捕获开始时记下句柄。
+    if matches!(event, EVENT_SYSTEM_CAPTURESTART | EVENT_SYSTEM_CAPTUREEND) {
+        let mut class = [0; 32];
+        let len = unsafe { GetClassNameW(window, &mut class) };
+        let (expected, menu) = if event == EVENT_SYSTEM_CAPTURESTART {
+            ("CherryIMEWindowClass", window.0 as isize)
+        } else {
+            ("SoPY_Status", 0)
+        };
+        let sink = SINK_HWND.get();
+        if !sink.is_invalid()
+            && class[..len as usize]
+                .iter()
+                .copied()
+                .eq(expected.encode_utf16())
+        {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(sink),
+                    WM_SOGOU_STATUS,
+                    WPARAM(thread as usize),
+                    LPARAM(menu),
+                );
+            }
+        }
+        return;
+    }
     unsafe {
         if event != EVENT_SYSTEM_FOREGROUND {
             let fg = GetForegroundWindow();
@@ -364,7 +393,12 @@ fn run_loop(
         shared: shared.clone(),
     };
     SINK_HWND.with(|c| c.set(hwnd));
-    let _hooks = [hook(EVENT_SYSTEM_FOREGROUND), hook(EVENT_OBJECT_FOCUS)];
+    let _hooks = [
+        hook(EVENT_SYSTEM_FOREGROUND),
+        hook(EVENT_OBJECT_FOCUS),
+        hook(EVENT_SYSTEM_CAPTURESTART),
+        hook(EVENT_SYSTEM_CAPTUREEND),
+    ];
 
     let mut notifier = Notifier::new(plugin, post, event, sample(&shared));
     // 同布局切换可能既无按键或焦点事件，也不通知后台 TSF。定时只核对身份，不向前台发消息。
@@ -373,6 +407,7 @@ fn run_loop(
         return;
     }
     let mut pending_zh_target = HWND::default();
+    let mut sogou_menu = HWND::default();
     let mut keys = Shortcuts::default();
     let mut shift_start = None;
     let mut pending_shift = None;
@@ -402,6 +437,22 @@ fn run_loop(
                 shift_start = None;
                 pending_shift = None;
                 follow_up();
+            }
+            WM_SOGOU_STATUS if msg.hwnd == hwnd => {
+                let last = &notifier.last;
+                if last.sogou_shortcuts
+                    && last.convertible
+                    && last.window == unsafe { GetForegroundWindow() }.0 as usize
+                    && unsafe { GetWindowThreadProcessId(HWND(last.ime_window as *mut _), None) }
+                        == msg.wParam.0 as u32
+                {
+                    if msg.lParam.0 == 0 {
+                        shared.lock().unwrap().sogou_status_click(last.ime_window);
+                        follow_up();
+                    } else {
+                        sogou_menu = HWND(msg.lParam.0 as *mut _);
+                    }
+                }
             }
             WM_ENSURE_ZH => {
                 pending_zh_target = HWND(msg.wParam.0 as *mut _);
@@ -467,15 +518,18 @@ fn run_loop(
                             }
                         }
                         KeyAction::Conversion(bit) => {
-                            let now = sample(&shared);
+                            let mut now = sample(&shared);
                             if now.convertible
                                 && now.window == unsafe { GetForegroundWindow() }.0 as usize
                             {
                                 shared.lock().unwrap().conversion_key(
-                                    now.source,
-                                    now.ime_window,
+                                    &mut now,
                                     bit,
+                                    Some(&notifier.last),
                                 );
+                                if now.sogou_shortcuts {
+                                    notifier.observe(now);
+                                }
                             }
                             follow_up();
                         }
@@ -497,7 +551,13 @@ fn run_loop(
                 }
             }
             WM_TIMER if msg.hwnd == hwnd && msg.wParam.0 == TIMER_SOURCE => {
-                if source_changed(&shared, &notifier.last) {
+                // 复用身份核对定时器，只在菜单消失后复查一次，不轮询前台输入法。
+                let closed =
+                    !sogou_menu.is_invalid() && !unsafe { IsWindowVisible(sogou_menu) }.as_bool();
+                if closed {
+                    sogou_menu = HWND::default();
+                }
+                if closed || source_changed(&shared, &notifier.last) {
                     shift_start = None;
                     pending_shift = None;
                     notifier.observe(sample(&shared));
@@ -672,6 +732,8 @@ mod tests {
             controllable: true,
             convertible: true,
             shape_available: true,
+            shape_controllable: true,
+            sogou_shortcuts: false,
             source: Default::default(),
             ime_window: 1,
             lang: "zh-CN".into(),

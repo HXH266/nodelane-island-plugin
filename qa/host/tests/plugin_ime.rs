@@ -37,11 +37,12 @@ local s = {
   chinese = true, caps_lock = false, full_shape = false, chinese_punctuation = true,
   controllable = true, convertible = true, lang = "zh-CN", name = "微软拼音", source_id = "pinyin", window = 100,
 }
-local watched, sys_opened, wetype_shape = false, 0, false
+local watched, sys_opened, wetype_shape, sogou_shape = false, 0, false, false
 local function snap()
   local copy = {}
   for k, v in pairs(s) do copy[k] = v end
   copy.shape_available = s.convertible and (s.name ~= "微信输入法" or wetype_shape)
+  copy.shape_controllable = copy.shape_available and (s.name ~= "搜狗拼音" or sogou_shape)
   copy.chinese_punctuation = s.chinese and s.chinese_punctuation
   return copy
 end
@@ -57,11 +58,14 @@ island.on("step", function(cmd)
   if cmd == "key_en" then s.chinese = false
   elseif cmd == "win_zh" then s.window, s.chinese, s.full_shape = 200, true, true
   elseif cmd == "win_en" then s.window, s.chinese, s.full_shape = 300, false, false
-  elseif cmd == "shift_space" then s.full_shape = not s.full_shape
+  elseif cmd == "shift_space" and snap().shape_controllable then s.full_shape = not s.full_shape
+  elseif cmd == "shape_menu" then s.full_shape = not s.full_shape
+  elseif cmd == "sogou_hotkey_on" then sogou_shape = true
   elseif cmd == "ctrl_period" then s.chinese_punctuation = not s.chinese_punctuation
   elseif cmd == "caps_on" then s.caps_lock = true
   elseif cmd == "caps_off" then s.caps_lock = false
   elseif cmd == "wetype" then s.name, s.source_id = "微信输入法", "wetype"
+  elseif cmd == "sogou" then s.name, s.source_id = "搜狗拼音", "sogou"
   elseif cmd == "sogou_en" then s.name, s.source_id, s.chinese, s.full_shape = "搜狗拼音", "sogou", false, true
   elseif cmd == "other_profile" then s.source_id, s.full_shape = "sogou-2", false
   elseif cmd == "us_layout" then
@@ -587,10 +591,12 @@ fn punctuation_icon_and_button_follow_the_output_in_the_same_window() {
         assert_button_enabled(&view, "切换中文与英文标点", enabled);
         view
     };
-    check(&trigger(&host, "wetype"), true, true);
-    let view = check(&trigger(&host, "ctrl_period"), false, true);
-    click(&host, &view, "切换中文与英文标点");
-    check(&sync(&host), true, true);
+    for source in ["wetype", "sogou"] {
+        check(&trigger(&host, source), true, true);
+        let view = check(&trigger(&host, "ctrl_period"), false, true);
+        click(&host, &view, "切换中文与英文标点");
+        check(&sync(&host), true, true);
+    }
     check(&trigger(&host, "key_en"), false, false);
     assert_eq!(host.unload("ime"), UnloadResult::Exited);
 }
@@ -648,13 +654,23 @@ fn width_availability_follows_the_ime_and_hotkey_setting() {
     let en = trigger(&host, "sogou_en");
     let sogou = status_of(&en);
     assert!(has_text(&expanded(sogou), "搜狗拼音 · 全角"));
-    click(&host, &expanded(sogou), "切换全角与半角字符");
+    assert_button_enabled(&expanded(sogou), "切换全角与半角字符", false);
+    assert!(trigger(&host, "shift_space").is_empty());
+    let menu = trigger(&host, "shape_menu");
+    assert!(has_text(&compact(status_of(&menu)), "半角"));
+    assert_eq!(alerts_of(&menu, "shape").len(), 1);
+    let enabled = trigger(&host, "sogou_hotkey_on");
+    assert_button_enabled(&expanded(status_of(&enabled)), "切换全角与半角字符", true);
+    let full = trigger(&host, "shift_space");
+    assert!(has_text(&compact(status_of(&full)), "全角"));
+    click(&host, &expanded(status_of(&full)), "切换全角与半角字符");
     let half = sync(&host);
     assert_eq!(
         texts_in(&compact(status_of(&half)), Slot::CompactLeading),
         ["英", "a", "半角"]
     );
     assert!(alerts_of(&half, "mode").is_empty());
+    assert!(alerts_of(&half, "shape").is_empty());
     assert_eq!(host.unload("ime"), UnloadResult::Exited);
 }
 

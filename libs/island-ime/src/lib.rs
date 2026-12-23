@@ -52,7 +52,7 @@ fn shared_state(lua: Lua) -> &'static Arc<SharedState> {
 }
 
 fn push_snapshot(lua: Lua, s: &Snapshot) -> c_int {
-    lua.table(11);
+    lua.table(12);
     unsafe {
         for (key, flag) in [
             (c"chinese", s.chinese),
@@ -62,6 +62,7 @@ fn push_snapshot(lua: Lua, s: &Snapshot) -> c_int {
             (c"controllable", s.controllable),
             (c"convertible", s.convertible),
             (c"shape_available", s.shape_available),
+            (c"shape_controllable", s.shape_controllable),
         ] {
             lua_pushboolean(lua, flag.into());
             lua.set(key);

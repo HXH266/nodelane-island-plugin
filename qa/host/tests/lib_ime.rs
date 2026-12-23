@@ -102,11 +102,12 @@ fn standalone_status_argument_validation_and_multi_vm_isolation() -> Result {
         assert(type(s) == "table" and type(s.name) == "string" and #s.name > 0)
         assert(type(s.source_id) == "string" and #s.source_id > 0)
         assert(type(s.lang) == "string" and #s.lang >= 2 and type(s.window) == "number")
-        for _, k in ipairs({"chinese", "caps_lock", "full_shape", "chinese_punctuation", "controllable", "convertible", "shape_available"}) do
+        for _, k in ipairs({"chinese", "caps_lock", "full_shape", "chinese_punctuation", "controllable", "convertible", "shape_available", "shape_controllable"}) do
             assert(type(s[k]) == "boolean", k)
         end
         if not s.controllable then assert(not s.convertible) end
         if not s.convertible then assert(not s.shape_available) end
+        if not s.shape_available then assert(not s.shape_controllable) end
         if c1 == c2 then assert(s.caps_lock == c1) end
         assert(not pcall(ime.set_wetype_shape_hotkey))
         ime.set_wetype_shape_hotkey(true)

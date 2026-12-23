@@ -2,7 +2,9 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsString,
     mem::size_of,
+    os::windows::ffi::OsStringExt,
     sync::Mutex,
     time::Duration,
 };
@@ -13,13 +15,14 @@ use windows::{
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-                CoUninitialize,
+                CoTaskMemFree, CoUninitialize,
             },
             Registry::{
                 HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
                 RegQueryValueExW,
             },
             Threading::GetCurrentProcessId,
+            WindowsProgramming::GetPrivateProfileIntW,
         },
         UI::{
             Input::{
@@ -32,7 +35,8 @@ use windows::{
                 },
             },
             Shell::{
-                SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHLoadIndirectString,
+                FOLDERID_LocalAppDataLow, KF_FLAG_DONT_VERIFY, SEE_MASK_FLAG_NO_UI,
+                SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHGetKnownFolderPath, SHLoadIndirectString,
                 ShellExecuteExW,
             },
             TextServices::{
@@ -49,7 +53,7 @@ use windows::{
             },
         },
     },
-    core::{GUID, PCWSTR, PWSTR, w},
+    core::{GUID, HSTRING, PCWSTR, PWSTR, w},
 };
 
 const IMC_GETCONVERSIONMODE: usize = 0x0001;
@@ -71,6 +75,7 @@ const CLSID_MS_PINYIN: u128 = 0x81d4e9c9_1d3b_41bc_9e6c_4b40bf79e35e;
 const CLSID_WETYPE: u128 = 0x86598fb9_66a2_463e_b9c2_aeb906d477ad;
 const CLSID_SOGOU_PINYIN: u128 = 0xe7ea138e_69f8_11d7_a6ea_00065b844310;
 const CLSID_SOGOU_WUBI: u128 = 0xe7ea138f_69f8_11d7_a6ea_00065b844310;
+const SOGOU_PRIVATE: u32 = 0x1000_0000;
 
 /// 同一中文布局可挂多个输入法，同一输入法也可有多个语言配置。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -88,11 +93,23 @@ pub struct Snapshot {
     pub controllable: bool,
     pub convertible: bool,
     pub shape_available: bool,
+    pub shape_controllable: bool,
+    pub sogou_shortcuts: bool,
     pub source: InputSource,
     pub ime_window: usize,
     pub lang: String,
     pub name: String,
     pub window: usize,
+}
+
+impl Snapshot {
+    fn conversion_bit(&self, bit: u32) -> Option<bool> {
+        match bit {
+            IME_CMODE_FULLSHAPE if self.shape_controllable => Some(self.full_shape),
+            IME_CMODE_SYMBOL if self.chinese => Some(self.chinese_punctuation),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -108,10 +125,18 @@ pub struct Tracker {
     /// shortcut: 微信默认中文标点，按 IME 窗口跟踪 Ctrl+.，待输入法同步标点位时改为直接读取。
     wetype_english_punct: HashSet<usize>,
     pub sogou: Option<SogouMode>,
+    // 同一 IME 窗口的编辑框共用转换状态，不能随中英手势的焦点基准一起丢弃。
+    sogou_conversions: HashMap<usize, SogouConversion>,
     names: HashMap<InputSource, String>,
 }
 
 pub type SharedState = Mutex<Tracker>;
+
+struct SogouConversion {
+    source: InputSource,
+    reported: u32,
+    effective: u32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SogouMode {
@@ -149,7 +174,32 @@ impl Tracker {
         }
     }
 
-    pub fn conversion_key(&mut self, source: InputSource, ime: usize, bit: u32) {
+    pub fn conversion_key(&mut self, snap: &mut Snapshot, bit: u32, last: Option<&Snapshot>) {
+        if snap.sogou_shortcuts {
+            let Some(current) = snap.conversion_bit(bit) else {
+                return;
+            };
+            let Some(state) = self
+                .sogou_conversions
+                .get_mut(&snap.ime_window)
+                .filter(|s| s.source == snap.source)
+            else {
+                return;
+            };
+            // RawInput 出队时输入法可能已同步。以按键前的值确定目标，不能再翻转已更新的值。
+            let before = last
+                .filter(|s| s.ime_window == snap.ime_window && s.source == snap.source)
+                .and_then(|s| s.conversion_bit(bit))
+                .unwrap_or(current);
+            state.effective = compute_toggled_bit(state.effective, bit, !before);
+            snap.full_shape = state.effective & IME_CMODE_FULLSHAPE != 0;
+            snap.chinese_punctuation = snap.chinese && state.effective & IME_CMODE_SYMBOL != 0;
+        } else {
+            self.wetype_key(snap.source, snap.ime_window, bit);
+        }
+    }
+
+    fn wetype_key(&mut self, source: InputSource, ime: usize, bit: u32) {
         if source.clsid() != Some(CLSID_WETYPE) {
             return;
         }
@@ -167,6 +217,48 @@ impl Tracker {
             }
             _ => {}
         }
+    }
+
+    pub fn sogou_status_click(&mut self, ime: usize) {
+        if let Some(state) = self.sogou_conversions.get_mut(&ime) {
+            // 初始 0x1 和点选英文标点后的 0x1 相同，此时也要采信状态栏写回的值。
+            state.effective = state.reported;
+        }
+    }
+
+    fn conversion(&mut self, ime: usize, source: InputSource, conv: u32) -> Option<u32> {
+        // 仅搜狗拼音的新转换协议用快捷键；旧版和五笔仍按原始转换码读写。
+        if source.clsid() != Some(CLSID_SOGOU_PINYIN) || conv & SOGOU_PRIVATE != 0 {
+            self.sogou_conversions.remove(&ime);
+            return None;
+        }
+        if let Some(state) = self.sogou_conversions.get_mut(&ime)
+            && state.source == source
+        {
+            // 切中英或菜单操作会同步实际状态；相同的旧读数不能冲掉快捷键推断。
+            if state.reported != conv {
+                state.reported = conv;
+                state.effective = conv;
+            }
+            return Some(state.effective);
+        }
+        self.sogou_conversions
+            .retain(|&h, _| unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() });
+        // shortcut: 搜狗拼音 16.11 新窗口常只报 0x1，按默认中文标点起步，待同步后改读实值。
+        let effective = if conv == IME_CMODE_NATIVE {
+            conv | IME_CMODE_SYMBOL
+        } else {
+            conv
+        };
+        self.sogou_conversions.insert(
+            ime,
+            SogouConversion {
+                source,
+                reported: conv,
+                effective,
+            },
+        );
+        Some(effective)
     }
 
     pub fn settle_shift(&mut self, start: SogouMode) -> Option<bool> {
@@ -199,7 +291,7 @@ impl Tracker {
             open,
             native,
             // 旧版搜狗携带 0x10000000 私有位，以原生位区分中英文。
-            use_open: conv & 0x1000_0000 == 0,
+            use_open: conv & SOGOU_PRIVATE == 0,
             chinese: false,
             silent_windows_left: 0,
         };
@@ -678,6 +770,20 @@ fn resolve_layout_name(raw_hkl: usize) -> Option<String> {
     }
 }
 
+fn sogou_shape_hotkey() -> bool {
+    // ImmGetHotKey 不反映搜狗自己的开关。只读这个选项，缺失或关闭时仍能跟踪菜单切换。
+    unsafe {
+        let Ok(dir) = SHGetKnownFolderPath(&FOLDERID_LocalAppDataLow, KF_FLAG_DONT_VERIFY, None)
+        else {
+            return false;
+        };
+        let mut path = OsString::from_wide(dir.as_wide());
+        CoTaskMemFree(Some(dir.0.cast()));
+        path.push(r"\SogouPY\env.ini");
+        GetPrivateProfileIntW(w!("Setting"), w!("ShortCutShape"), 0, &HSTRING::from(path)) == 1
+    }
+}
+
 /// 在不持有 `SharedState` 锁的状态下执行跨进程 Win32 采样，随后短锁解析缓存名称。
 fn sample_unlocked(shared: &SharedState, target: HWND, root: HWND) -> Snapshot {
     let source = InputSource::current(target);
@@ -692,8 +798,19 @@ fn sample_unlocked(shared: &SharedState, target: HWND, root: HWND) -> Snapshot {
     let mut tracker = shared.lock().unwrap();
     // 消息超时时保留上次可用的搜狗基准，等待下一次采样；本次仍禁止操作。
     let mode = ime_info.is_some() && tracker.mode(ime, source, open, conv).0;
+    let sogou = if ime_info.is_some() && conv & IME_CMODE_NOCONVERSION == 0 {
+        tracker.conversion(ime_window, source, conv)
+    } else {
+        None
+    };
     let (chinese, mut full_shape, mut chinese_punctuation, controllable, convertible) =
-        decode_flags(lang_id, ime_info.is_some(), conv, has_zh, mode);
+        decode_flags(
+            lang_id,
+            ime_info.is_some(),
+            sogou.unwrap_or(conv),
+            has_zh,
+            mode,
+        );
     let mut shape_available = convertible;
     if source.clsid() == Some(CLSID_WETYPE) {
         // 微信可能沿用上一个输入法的宽度和标点位，直接写回也不改变实际字符。
@@ -717,6 +834,8 @@ fn sample_unlocked(shared: &SharedState, target: HWND, root: HWND) -> Snapshot {
         controllable,
         convertible,
         shape_available,
+        shape_controllable: shape_available && (sogou.is_none() || sogou_shape_hotkey()),
+        sogou_shortcuts: sogou.is_some(),
         source,
         ime_window,
         lang: lang_tag(lang_id),
@@ -874,18 +993,17 @@ fn toggle_conv_bit_unlocked(
 ) -> Snapshot {
     let mut snap = sample_unlocked(shared, target, root);
     // 英文下 Ctrl+. 可能交给前台应用；不为切标点擅自开启中文。
-    let current = match bit {
-        IME_CMODE_FULLSHAPE if snap.shape_available => snap.full_shape,
-        IME_CMODE_SYMBOL if snap.chinese => snap.chinese_punctuation,
-        _ => return snap,
+    let Some(current) = snap.conversion_bit(bit) else {
+        return snap;
     };
     if desired == Some(current) {
         return snap;
     }
-    // 微信和微软拼音直接写标点位只改变回读值，实际输入仍按原标点输出。
-    let shortcut = match (snap.source.clsid(), bit) {
-        (Some(CLSID_WETYPE), IME_CMODE_FULLSHAPE) => Some((VK_SHIFT, VK_SPACE)),
-        (Some(CLSID_WETYPE | CLSID_MS_PINYIN), IME_CMODE_SYMBOL) => {
+    // 搜狗和微信直接写转换码可能只改变回读值，微软拼音的标点也一样。
+    let hotkey = snap.sogou_shortcuts || snap.source.clsid() == Some(CLSID_WETYPE);
+    let shortcut = match bit {
+        IME_CMODE_FULLSHAPE if hotkey => Some((VK_SHIFT, VK_SPACE)),
+        IME_CMODE_SYMBOL if hotkey || snap.source.clsid() == Some(CLSID_MS_PINYIN) => {
             Some((VK_CONTROL, VK_OEM_PERIOD))
         }
         _ => None,
@@ -893,10 +1011,7 @@ fn toggle_conv_bit_unlocked(
     if let Some((modifier, key)) = shortcut {
         if InputSource::current(target) == snap.source && send_shortcut(target, root, modifier, key)
         {
-            shared
-                .lock()
-                .unwrap()
-                .conversion_key(snap.source, snap.ime_window, bit);
+            shared.lock().unwrap().conversion_key(&mut snap, bit, None);
             // 快捷键异步生效，监听线程稍后再用真实读数对账。
             if bit == IME_CMODE_FULLSHAPE {
                 snap.full_shape = !current;
@@ -1000,7 +1115,7 @@ pub fn open_language_settings() -> bool {
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+        CreateWindowExW, DestroyWindow, GetDesktopWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
     };
 
     fn tip(clsid: u128) -> InputSource {
@@ -1048,12 +1163,12 @@ mod tests {
                 .mode(ime, InputSource::default(), true, IME_CMODE_FULLSHAPE)
                 .0
         );
-        tracker.conversion_key(tip(CLSID_WETYPE), 1, IME_CMODE_FULLSHAPE);
+        tracker.wetype_key(tip(CLSID_WETYPE), 1, IME_CMODE_FULLSHAPE);
         assert_eq!(tracker.wetype_shape, None);
         tracker.wetype_shape = Some(false);
-        tracker.conversion_key(tip(CLSID_WETYPE), 1, IME_CMODE_FULLSHAPE);
+        tracker.wetype_key(tip(CLSID_WETYPE), 1, IME_CMODE_FULLSHAPE);
         assert_eq!(tracker.wetype_shape, Some(true));
-        tracker.conversion_key(tip(CLSID_SOGOU_PINYIN), 1, IME_CMODE_FULLSHAPE);
+        tracker.wetype_key(tip(CLSID_SOGOU_PINYIN), 1, IME_CMODE_FULLSHAPE);
         assert_eq!(tracker.wetype_shape, Some(true));
     }
 
@@ -1062,14 +1177,14 @@ mod tests {
         let mut tracker = Tracker::default();
         let wx = tip(CLSID_WETYPE);
         let ime = HWND(1 as _);
-        tracker.conversion_key(wx, 1, IME_CMODE_SYMBOL);
+        tracker.wetype_key(wx, 1, IME_CMODE_SYMBOL);
         tracker.mode(ime, wx, false, 0x401);
         tracker.mode(ime, wx, true, 0x401);
         assert!(tracker.wetype_english_punct.contains(&1));
         assert!(!tracker.wetype_english_punct.contains(&2));
-        tracker.conversion_key(wx, 1, IME_CMODE_SYMBOL);
+        tracker.wetype_key(wx, 1, IME_CMODE_SYMBOL);
         assert!(tracker.wetype_english_punct.is_empty());
-        tracker.conversion_key(wx, 1, IME_CMODE_SYMBOL);
+        tracker.wetype_key(wx, 1, IME_CMODE_SYMBOL);
         tracker.mode(ime, tip(CLSID_MS_PINYIN), true, 1);
         assert!(tracker.wetype_english_punct.is_empty());
     }
@@ -1116,6 +1231,69 @@ mod tests {
             compute_toggled_bit(0x1000_0409, IME_CMODE_FULLSHAPE, false),
             0x1000_0401
         );
+    }
+
+    #[test]
+    fn sogou_shortcuts_follow_output_until_the_ime_reports_a_change() {
+        let mut t = Tracker::default();
+        let source = tip(CLSID_SOGOU_PINYIN);
+        let mut snap = Snapshot {
+            chinese: true,
+            caps_lock: false,
+            full_shape: false,
+            chinese_punctuation: true,
+            controllable: true,
+            convertible: true,
+            shape_available: true,
+            shape_controllable: false,
+            sogou_shortcuts: true,
+            source,
+            ime_window: 1,
+            lang: "zh-CN".into(),
+            name: "搜狗拼音".into(),
+            window: 2,
+        };
+        // 16.11 新窗口初始值和点选英文标点后的值同为 0x1，实际输出分别是「，。」和「,.」。
+        assert_eq!(t.conversion(1, source, 1), Some(0x401));
+        t.sogou_status_click(1);
+        assert_eq!(t.conversion(1, source, 1), Some(1));
+        snap.chinese_punctuation = false;
+        t.conversion_key(&mut snap, IME_CMODE_FULLSHAPE, None);
+        assert!(!snap.full_shape);
+        t.conversion_key(&mut snap, IME_CMODE_SYMBOL, None);
+        assert_eq!(t.conversion(1, source, 1), Some(0x401));
+        snap.shape_controllable = true;
+        t.conversion_key(&mut snap, IME_CMODE_FULLSHAPE, None);
+        assert_eq!(t.conversion(1, source, 1), Some(0x409));
+
+        // 右键菜单写回真实宽度。标点位先于 RawInput 变化时，不应再翻转第二次。
+        assert_eq!(t.conversion(1, source, 0x409), Some(0x409));
+        snap.full_shape = true;
+        let last = snap.clone();
+        assert_eq!(t.conversion(1, source, 9), Some(9));
+        snap.chinese_punctuation = false;
+        t.conversion_key(&mut snap, IME_CMODE_SYMBOL, Some(&last));
+        assert_eq!(t.conversion(1, source, 9), Some(9));
+        snap.chinese = false;
+        t.conversion_key(&mut snap, IME_CMODE_SYMBOL, None);
+        assert_eq!(t.conversion(1, source, 9), Some(9));
+        assert_eq!(t.conversion(1, source, 8), Some(8));
+        assert_eq!(t.conversion(1, source, 0x409), Some(0x409));
+    }
+
+    #[test]
+    fn sogou_inference_is_scoped_to_the_ime_window_and_profile() {
+        let mut t = Tracker::default();
+        let source = tip(CLSID_SOGOU_PINYIN);
+        let ime = unsafe { GetDesktopWindow() }.0 as usize;
+        assert_eq!(t.conversion(ime, source, 1), Some(0x401));
+        t.sogou_status_click(ime);
+        assert_eq!(t.conversion(1, source, 1), Some(0x401));
+        assert_eq!(t.conversion(ime, source, 1), Some(1));
+        assert_eq!(t.conversion(1, source, 0x1000_0001), None);
+        assert_eq!(t.conversion(1, tip(CLSID_SOGOU_WUBI), 1), None);
+        assert_eq!(t.conversion(1, tip(CLSID_WETYPE), 1), None);
+        assert_eq!(t.conversion(1, source, 1), Some(0x401));
     }
 
     #[test]
@@ -1215,18 +1393,23 @@ mod tests {
         let s = sample_unlocked(&shared, edit, edit);
         assert!(!s.name.is_empty() && !s.lang.is_empty());
         if s.convertible {
-            assert!(toggle_mode_unlocked(&shared, edit, edit, Some(true)).chinese);
+            let zh = toggle_mode_unlocked(&shared, edit, edit, Some(true));
+            assert!(zh.chinese);
+            // 测试框不在前台，依赖快捷键的搜狗不能向当前用户窗口发键。
+            let direct = zh.shape_controllable && !zh.sogou_shortcuts;
             let full =
                 toggle_conv_bit_unlocked(&shared, edit, edit, IME_CMODE_FULLSHAPE, Some(true));
-            assert_eq!(full.full_shape, s.shape_available);
+            assert_eq!(full.full_shape, direct || zh.full_shape);
             assert!(full.chinese);
-            assert!(!toggle_mode_unlocked(&shared, edit, edit, Some(false)).chinese);
+            let en = toggle_mode_unlocked(&shared, edit, edit, Some(false));
+            assert!(!en.chinese);
             let half =
                 toggle_conv_bit_unlocked(&shared, edit, edit, IME_CMODE_FULLSHAPE, Some(false));
-            assert!(!half.full_shape && !half.chinese);
+            assert_eq!(half.full_shape, !direct && en.full_shape);
+            assert!(!half.chinese);
             let en_full =
                 toggle_conv_bit_unlocked(&shared, edit, edit, IME_CMODE_FULLSHAPE, Some(true));
-            assert_eq!(en_full.full_shape, s.shape_available);
+            assert_eq!(en_full.full_shape, direct || en.full_shape);
             assert!(!en_full.chinese);
         }
         unsafe {

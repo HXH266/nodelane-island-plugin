@@ -3,7 +3,7 @@
 @id          ime
 @name        输入法指示
 @description 在灵动岛查看和切换中英、大小写、全半角与标点，自选显示顺序、符号和配色
-@version     0.2.4
+@version     0.2.5
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -113,6 +113,7 @@ default = "#FF9F0A"
 [shape_icon]
 type = "toggle"
 label = "用实心圆和半圆表示全角与半角"
+description = "搜狗拼音可从右键菜单切换。要使用岛上按钮，请在搜狗「快捷键 → 输入切换」中开启「全半角切换」。"
 default = true
 
 [full_tag]
@@ -143,7 +144,7 @@ default = true
 [punct_icon]
 type = "toggle"
 label = "用「。，」和「.,」表示标点"
-description = "中文输入时可切换标点。微信输入法和微软拼音请启用 Ctrl + 句号。"
+description = "中文输入时可切换标点。搜狗拼音、微信输入法和微软拼音请启用 Ctrl + 句号。"
 default = true
 
 [zh_punct_tag]
@@ -259,6 +260,7 @@ local function build_state(raw, settings)
     controllable = raw.controllable,
     convertible = raw.convertible,
     shape_available = raw.shape_available,
+    shape_controllable = raw.shape_controllable,
     name = raw.name,
     mode_tag = raw.chinese and zh or en,
     mode_tint = mode_tint,
@@ -492,8 +494,8 @@ local function status_views(s)
             label = not s.shape_available and "全半角未启用" or (s.full_shape and "全角字符" or "半角字符"),
             selected = s.full_shape,
             accent = s.full_shape and s.mode_tint or nil,
-            disabled = not s.shape_available,
-            on_click = s.shape_available and on_toggle_shape or nil,
+            disabled = not s.shape_controllable,
+            on_click = s.shape_controllable and on_toggle_shape or nil,
             accessible_name = "切换全角与半角字符",
           },
           {
@@ -602,7 +604,7 @@ local function sample_state(settings, alternate)
   return build_state({
     chinese = not alternate, caps_lock = alternate,
     full_shape = alternate, chinese_punctuation = not alternate,
-    controllable = true, convertible = true, shape_available = true,
+    controllable = true, convertible = true, shape_available = true, shape_controllable = true,
     name = "微软拼音", lang = "zh-CN",
   }, settings)
 end
