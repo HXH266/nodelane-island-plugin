@@ -1,6 +1,11 @@
 //! Windows 前台焦点识别、IMM32 / TSF 输入法状态读取、切换与名称缓存。
 
-use std::{collections::HashMap, mem::size_of, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    mem::size_of,
+    sync::Mutex,
+    time::Duration,
+};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
@@ -20,9 +25,10 @@ use windows::{
             Input::{
                 Ime::{ImmGetDefaultIMEWnd, ImmGetDescriptionW},
                 KeyboardAndMouse::{
-                    GetKeyState, GetKeyboardLayout, GetKeyboardLayoutList, HKL, INPUT, INPUT_0,
-                    INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-                    VK_CAPITAL,
+                    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetKeyboardLayoutList, HKL,
+                    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+                    SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_LWIN, VK_MENU,
+                    VK_OEM_PERIOD, VK_RWIN, VK_SHIFT, VK_SPACE,
                 },
             },
             Shell::{
@@ -43,7 +49,7 @@ use windows::{
             },
         },
     },
-    core::{Interface, PCWSTR, PWSTR, w},
+    core::{GUID, PCWSTR, PWSTR, w},
 };
 
 const IMC_GETCONVERSIONMODE: usize = 0x0001;
@@ -52,6 +58,8 @@ const IMC_GETOPENSTATUS: usize = 0x0005;
 const IMC_SETOPENSTATUS: usize = 0x0006;
 
 pub const WM_ENSURE_ZH: u32 = WM_APP + 2;
+pub const WM_RECHECK: u32 = WM_APP + 3;
+pub const SHORTCUT_INPUT: u32 = 0x494d_4553;
 pub const IME_CMODE_NATIVE: u32 = 0x0001;
 pub const IME_CMODE_FULLSHAPE: u32 = 0x0008;
 pub const IME_CMODE_NOCONVERSION: u32 = 0x0100;
@@ -59,8 +67,17 @@ pub const IME_CMODE_SYMBOL: u32 = 0x0400;
 
 const LANG_CHINESE: u16 = 0x04;
 const LANG_ENGLISH: u16 = 0x09;
+const CLSID_MS_PINYIN: u128 = 0x81d4e9c9_1d3b_41bc_9e6c_4b40bf79e35e;
 const CLSID_WETYPE: u128 = 0x86598fb9_66a2_463e_b9c2_aeb906d477ad;
-type TsfKey = (u128, u128, u16);
+const CLSID_SOGOU_PINYIN: u128 = 0xe7ea138e_69f8_11d7_a6ea_00065b844310;
+const CLSID_SOGOU_WUBI: u128 = 0xe7ea138f_69f8_11d7_a6ea_00065b844310;
+
+/// 同一中文布局可挂多个输入法，同一输入法也可有多个语言配置。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct InputSource {
+    layout: usize,
+    tip: Option<(u128, u128)>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
@@ -70,6 +87,9 @@ pub struct Snapshot {
     pub chinese_punctuation: bool,
     pub controllable: bool,
     pub convertible: bool,
+    pub shape_available: bool,
+    pub source: InputSource,
+    pub ime_window: usize,
     pub lang: String,
     pub name: String,
     pub window: usize,
@@ -83,58 +103,227 @@ pub struct Tracker {
     pub sink_hwnd: usize,
     /// 手动切换写入的乐观基线，供后台监听线程同步 `Notifier::last`。
     pub manual_baseline: Option<Snapshot>,
-    /// STA 监听线程维护的活跃 TSF 输入法，供插件线程免 COM 读取。
-    active_tsf: Option<TsfKey>,
-    tsf_cache: HashMap<TsfKey, String>,
-    layout_cache: HashMap<usize, String>,
+    /// shortcut: 微信按快捷键从半角推断，待输入法同步实际宽度时改为直接读取。
+    pub wetype_shape: Option<bool>,
+    /// shortcut: 微信默认中文标点，按 IME 窗口跟踪 Ctrl+.，待输入法同步标点位时改为直接读取。
+    wetype_english_punct: HashSet<usize>,
+    pub sogou: Option<SogouMode>,
+    names: HashMap<InputSource, String>,
 }
 
 pub type SharedState = Mutex<Tracker>;
 
-/// 由 STA 监听线程持久复用的 TSF COM 客户端，避免重复 `CoCreateInstance`。
-pub struct TsfClient {
-    profiles: ITfInputProcessorProfiles,
-    mgr: ITfInputProcessorProfileMgr,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SogouMode {
+    ime: usize,
+    source: InputSource,
+    open: bool,
+    native: bool,
+    use_open: bool,
+    chinese: bool,
+    silent_windows_left: u8,
 }
 
-impl TsfClient {
-    pub fn new_in_sta() -> Option<Self> {
-        unsafe {
-            let profiles: ITfInputProcessorProfiles =
-                CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)
-                    .ok()?;
-            let mgr: ITfInputProcessorProfileMgr = profiles.cast().ok()?;
-            Some(Self { profiles, mgr })
+impl SogouMode {
+    // WinTips：已见过真实切换时让慢窗口有时间应答，否则只等一次手势宽限期。
+    pub fn shift_delay(self) -> Duration {
+        Duration::from_millis(if self.silent_windows_left > 0 {
+            2000
+        } else {
+            350
+        })
+    }
+}
+
+impl Tracker {
+    pub fn recheck(&self) {
+        if self.sink_hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(self.sink_hwnd as *mut _)),
+                    WM_RECHECK,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
         }
     }
 
-    pub fn resolve_active(&self, tracker: &mut Tracker, lang_id: u16) -> Option<String> {
-        let mut p = TF_INPUTPROCESSORPROFILE::default();
-        unsafe {
-            self.mgr
-                .GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut p)
-                .ok()?;
+    pub fn conversion_key(&mut self, source: InputSource, ime: usize, bit: u32) {
+        if source.clsid() != Some(CLSID_WETYPE) {
+            return;
         }
-        if p.dwProfileType != TF_PROFILETYPE_INPUTPROCESSOR || p.langid != lang_id {
+        match bit {
+            IME_CMODE_FULLSHAPE => {
+                if let Some(full) = &mut self.wetype_shape {
+                    *full = !*full;
+                }
+            }
+            // 英文模式下按 Ctrl+. 也会改变下次切回中文时使用的标点。
+            IME_CMODE_SYMBOL if !self.wetype_english_punct.remove(&ime) => {
+                self.wetype_english_punct
+                    .retain(|&h| unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() });
+                self.wetype_english_punct.insert(ime);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn settle_shift(&mut self, start: SogouMode) -> Option<bool> {
+        let mode = self.sogou.as_mut().filter(|mode| **mode == start)?;
+        // 读数曾跟随切换时，先容忍两次无变化（例如未启用 Shift 切换），再恢复推断。
+        if mode.silent_windows_left > 0 {
+            mode.silent_windows_left -= 1;
             return None;
         }
-        let key = (p.clsid.to_u128(), p.guidProfile.to_u128(), p.langid);
-        tracker.active_tsf = Some(key);
-        if let Some(hit) = tracker.tsf_cache.get(&key) {
-            return Some(hit.clone());
+        mode.chinese = !mode.chinese;
+        Some(mode.chinese)
+    }
+
+    // 搜狗不同版本分别同步开关或原生位。只在同一输入上下文学习，真实变化优先于手势推断。
+    fn mode(&mut self, ime: HWND, source: InputSource, open: bool, conv: u32) -> (bool, bool) {
+        // 切出微信再切回会重置标点；单按 Shift 或切换焦点不会。
+        if source.clsid() != Some(CLSID_WETYPE) {
+            self.wetype_english_punct.remove(&(ime.0 as usize));
         }
+        let native = conv & IME_CMODE_NATIVE != 0;
+        let Some(CLSID_SOGOU_PINYIN | CLSID_SOGOU_WUBI) = source.clsid() else {
+            self.sogou = None;
+            let use_open = source.clsid() == Some(CLSID_WETYPE);
+            return (open && (use_open || native), use_open);
+        };
+        let ime = ime.0 as usize;
+        let mut mode = SogouMode {
+            ime,
+            source,
+            open,
+            native,
+            // 旧版搜狗携带 0x10000000 私有位，以原生位区分中英文。
+            use_open: conv & 0x1000_0000 == 0,
+            chinese: false,
+            silent_windows_left: 0,
+        };
+        if let Some(prev) = self.sogou.filter(|s| s.ime == ime && s.source == source) {
+            if prev.open == open && prev.native == native {
+                return (prev.chinese, prev.use_open);
+            }
+            // 只有一种读数变化时以它为准；两者同步时沿用已识别的切换方式。
+            mode.use_open = prev.open != open && (prev.native == native || prev.use_open);
+            mode.silent_windows_left = 2;
+        }
+        mode.chinese = open && (mode.use_open || native);
+        self.sogou = Some(mode);
+        (mode.chinese, mode.use_open)
+    }
+}
+
+pub struct Apartment(bool);
+
+impl Apartment {
+    pub fn enter() -> Self {
+        // 宿主线程可能已经在 MTA 中，仍可查询 TSF；只配对释放本次成功的初始化。
+        Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() })
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+impl InputSource {
+    fn current(target: HWND) -> Self {
+        if target.is_invalid() {
+            return Self::default();
+        }
+        let tid = unsafe { GetWindowThreadProcessId(target, None) };
+        if tid == 0 {
+            return Self::default();
+        }
+        Self::for_layout(unsafe { GetKeyboardLayout(tid) })
+    }
+
+    fn for_layout(hkl: HKL) -> Self {
+        let layout = hkl.0 as usize;
+        let lang = layout as u16;
+        let tip = if lang == 0 {
+            None
+        } else {
+            Self::active_tip(lang)
+        };
+        Self { layout, tip }
+    }
+
+    fn active_tip(lang: u16) -> Option<(u128, u128)> {
+        // Win+空格切换时，长期持有的 TSF 管理器可能始终返回旧输入法。每次读完即释放。
+        let mgr: ITfInputProcessorProfileMgr = unsafe {
+            CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER).ok()?
+        };
+        let mut p = TF_INPUTPROCESSORPROFILE::default();
+        unsafe {
+            mgr.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut p)
+                .ok()?;
+        }
+        // 会话输入法与前台布局可能不一致，不能对其他语言的窗口套用它的切换策略。
+        (p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR
+            && p.langid == lang
+            && p.catid == GUID_TFCAT_TIP_KEYBOARD)
+            .then(|| (p.clsid.to_u128(), p.guidProfile.to_u128()))
+    }
+
+    fn clsid(self) -> Option<u128> {
+        self.tip.map(|(clsid, _)| clsid)
+    }
+
+    pub fn id(self) -> String {
+        match self.tip {
+            Some((clsid, profile)) => {
+                format!("{:04x}:{clsid:032x}:{profile:032x}", self.layout as u16)
+            }
+            None => format!("{:08x}", self.layout as u32),
+        }
+    }
+
+    fn tip_name(self) -> Option<String> {
+        let (clsid, profile) = self.tip?;
+        let lang = self.layout as u16;
         let bstr = unsafe {
-            self.profiles
-                .GetLanguageProfileDescription(&p.clsid, p.langid, &p.guidProfile)
+            let profiles: ITfInputProcessorProfiles =
+                CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)
+                    .ok()?;
+            profiles
+                .GetLanguageProfileDescription(
+                    &GUID::from_u128(clsid),
+                    lang,
+                    &GUID::from_u128(profile),
+                )
                 .ok()?
         };
         let raw = bstr.to_string();
-        let name = (!raw.trim().is_empty()).then(|| normalize_ime_name(&raw, lang_id))?;
-        if tracker.tsf_cache.len() >= 32 {
-            tracker.tsf_cache.clear();
+        (!raw.trim().is_empty()).then(|| normalize_ime_name(&raw, lang))
+    }
+
+    fn name(self, shared: &SharedState) -> String {
+        if let Some(name) = shared.lock().unwrap().names.get(&self) {
+            return name.clone();
         }
-        tracker.tsf_cache.insert(key, name.clone());
-        Some(name)
+        // 只缓存名称，当前激活项不能按语言或布局缓存。查询失败的临时名称也不入缓存。
+        let name = match self.tip {
+            Some(_) => self.tip_name(),
+            None => resolve_layout_name(self.layout),
+        };
+        let Some(name) = name else {
+            return fallback_name(self.layout as u16).into();
+        };
+        let mut tracker = shared.lock().unwrap();
+        if tracker.names.len() >= 32 {
+            tracker.names.clear();
+        }
+        tracker.names.insert(self, name.clone());
+        name
     }
 }
 
@@ -149,28 +338,19 @@ pub fn is_english_lang(lang_id: u16) -> bool {
 fn decode_flags(
     lang_id: u16,
     ime_present: bool,
-    ime_open: bool,
     conv: u32,
     has_zh_layout: bool,
-    clsid: Option<u128>,
+    chinese: bool,
 ) -> (bool, bool, bool, bool, bool) {
     let allowed = ime_present && (conv & IME_CMODE_NOCONVERSION) == 0;
     let zh_layout = is_chinese_lang(lang_id);
     let convertible = zh_layout && allowed;
-    let controllable = if zh_layout {
-        allowed
-    } else {
-        allowed && has_zh_layout
-    };
-    if !allowed || !ime_open {
-        return (false, false, false, controllable, convertible);
-    }
     (
-        // 微信输入法只翻转开关，原生位可能固定为 0 或 1；微软拼音等仍须检查原生位。
-        zh_layout && (clsid == Some(CLSID_WETYPE) || conv & IME_CMODE_NATIVE != 0),
-        (conv & IME_CMODE_FULLSHAPE) != 0,
-        (conv & IME_CMODE_SYMBOL) != 0,
-        controllable,
+        convertible && chinese,
+        // 中文布局切到英文时仍可输入全角英数，宽度独立于中英开关。
+        convertible && conv & IME_CMODE_FULLSHAPE != 0,
+        convertible && chinese && conv & IME_CMODE_SYMBOL != 0,
+        allowed && (zh_layout || has_zh_layout),
         convertible,
     )
 }
@@ -179,26 +359,26 @@ fn compute_toggled_mode(
     open: bool,
     conv: u32,
     want_chinese: bool,
+    use_open: bool,
     clsid: Option<u128>,
 ) -> (bool, Option<u32>) {
-    // 微信输入法只写开关，保留窗口当前的转换码。
-    if clsid == Some(CLSID_WETYPE) {
+    if use_open {
         return (want_chinese, None);
     }
-    let clean = conv & !IME_CMODE_NOCONVERSION;
     if want_chinese {
-        (true, Some(clean | IME_CMODE_NATIVE))
+        (true, Some(conv | IME_CMODE_NATIVE))
     } else {
-        (open, Some(clean & !IME_CMODE_NATIVE))
+        // 微软拼音会把 0x400/0x408 异步改回中文。英文态须同时清掉中文标点位，保留宽度。
+        let mut english = conv & !IME_CMODE_NATIVE;
+        if clsid == Some(CLSID_MS_PINYIN) {
+            english &= !IME_CMODE_SYMBOL;
+        }
+        (open, Some(english))
     }
 }
 
-pub fn compute_toggled_bit(conv: u32, bit: u32, target: Option<bool>) -> u32 {
-    match target {
-        Some(true) => conv | bit,
-        Some(false) => conv & !bit,
-        None => conv ^ bit,
-    }
+fn compute_toggled_bit(conv: u32, bit: u32, target: bool) -> u32 {
+    if target { conv | bit } else { conv & !bit }
 }
 
 pub fn lang_tag(lang_id: u16) -> String {
@@ -308,7 +488,12 @@ fn resolve_target(shared: &SharedState) -> (HWND, HWND) {
             } else {
                 root
             };
-            tracker.last_external = (valid_focus.0 as usize, root.0 as usize);
+            let next = (valid_focus.0 as usize, root.0 as usize);
+            // 同一线程中的多个编辑框可能共用默认 IME 窗口，推断值不能串到新焦点。
+            if tracker.last_external != next {
+                tracker.sogou = None;
+                tracker.last_external = next;
+            }
         }
         (focus, root)
     }
@@ -342,31 +527,18 @@ fn ime_ctrl(ime_wnd: HWND, cmd: usize, data: usize) -> Option<usize> {
     (ok.0 != 0).then_some(out)
 }
 
-pub fn query_window_ime(target: HWND) -> (HKL, Option<(HWND, bool, u32)>) {
-    let tid = if target.is_invalid() {
-        0
-    } else {
-        unsafe { GetWindowThreadProcessId(target, None) }
-    };
-    let hkl = unsafe { GetKeyboardLayout(tid) };
+fn query_window_ime(target: HWND) -> Option<(HWND, bool, u32)> {
     if target.is_invalid() {
-        return (hkl, None);
+        return None;
     }
     let ime_wnd = unsafe { ImmGetDefaultIMEWnd(target) };
     if ime_wnd.is_invalid() {
-        return (hkl, None);
+        return None;
     }
-    match (
-        ime_ctrl(ime_wnd, IMC_GETOPENSTATUS, 0),
-        ime_ctrl(ime_wnd, IMC_GETCONVERSIONMODE, 0),
-    ) {
-        (Some(o), Some(c)) => (hkl, Some((ime_wnd, o != 0, c as u32))),
-        (Some(o), None) => (
-            hkl,
-            Some((ime_wnd, o != 0, if o != 0 { IME_CMODE_NATIVE } else { 0 })),
-        ),
-        _ => (hkl, None),
-    }
+    // 读不到转换码就无法排除密码框，也不能凭空拼出一个转换码再写回。
+    let open = ime_ctrl(ime_wnd, IMC_GETOPENSTATUS, 0)? != 0;
+    let conv = ime_ctrl(ime_wnd, IMC_GETCONVERSIONMODE, 0)? as u32;
+    Some((ime_wnd, open, conv))
 }
 
 fn find_chinese_hkl() -> Option<HKL> {
@@ -444,136 +616,98 @@ fn read_layout_key_display(key: HKEY) -> Option<String> {
         .or_else(|| read_reg_str(key, w!("Layout Text")))
 }
 
-fn resolve_layout_name(tracker: &mut Tracker, hkl: HKL, lang_id: u16) -> String {
-    let raw_hkl = hkl.0 as usize;
-    if let Some(cached) = tracker.layout_cache.get(&raw_hkl) {
-        return cached.clone();
-    }
-    let found = (|| -> Option<String> {
-        unsafe {
-            let len = ImmGetDescriptionW(hkl, None);
-            if (1..=128).contains(&len) {
-                let mut buf = vec![0u16; (len + 1) as usize];
-                let got = ImmGetDescriptionW(hkl, Some(&mut buf));
-                if got > 0 {
-                    let s = String::from_utf16_lossy(&buf[..got as usize]);
-                    if !s.trim().is_empty() {
-                        return Some(normalize_ime_name(&s, lang_id));
-                    }
+fn resolve_layout_name(raw_hkl: usize) -> Option<String> {
+    let hkl = HKL(raw_hkl as *mut _);
+    let lang_id = raw_hkl as u16;
+    unsafe {
+        let len = ImmGetDescriptionW(hkl, None);
+        if (1..=128).contains(&len) {
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let got = ImmGetDescriptionW(hkl, Some(&mut buf));
+            if got > 0 {
+                let s = String::from_utf16_lossy(&buf[..got as usize]);
+                if !s.trim().is_empty() {
+                    return Some(normalize_ime_name(&s, lang_id));
                 }
             }
-            let base = r"SYSTEM\CurrentControlSet\Control\Keyboard Layouts";
-            if let Some(klid) = klid_for_hkl(raw_hkl, lang_id) {
-                return open_subkey_with(
-                    HKEY_LOCAL_MACHINE,
-                    &format!(r"{base}\{klid:08X}"),
-                    read_layout_key_display,
+        }
+        let base = r"SYSTEM\CurrentControlSet\Control\Keyboard Layouts";
+        if let Some(klid) = klid_for_hkl(raw_hkl, lang_id) {
+            return open_subkey_with(
+                HKEY_LOCAL_MACHINE,
+                &format!(r"{base}\{klid:08X}"),
+                read_layout_key_display,
+            )
+            .map(|n| normalize_ime_name(&n, lang_id));
+        }
+        let target_id = ((raw_hkl >> 16) & 0x0FFF) as u16;
+        let suffix = format!("{lang_id:04X}");
+        open_subkey_with(HKEY_LOCAL_MACHINE, base, |root| {
+            let mut idx = 0u32;
+            let mut sub = [0u16; 32];
+            loop {
+                let mut len = sub.len() as u32;
+                if RegEnumKeyExW(
+                    root,
+                    idx,
+                    Some(PWSTR(sub.as_mut_ptr())),
+                    &mut len,
+                    None,
+                    None,
+                    None,
+                    None,
                 )
-                .map(|n| normalize_ime_name(&n, lang_id));
-            }
-            let target_id = ((raw_hkl >> 16) & 0x0FFF) as u16;
-            let suffix = format!("{lang_id:04X}");
-            open_subkey_with(HKEY_LOCAL_MACHINE, base, |root| {
-                let mut idx = 0u32;
-                let mut sub = [0u16; 32];
-                loop {
-                    let mut len = sub.len() as u32;
-                    if RegEnumKeyExW(
-                        root,
-                        idx,
-                        Some(PWSTR(sub.as_mut_ptr())),
-                        &mut len,
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                    .is_err()
-                    {
-                        return None;
-                    }
-                    idx += 1;
-                    let name = String::from_utf16_lossy(&sub[..len as usize]);
-                    if name.len() == 8
-                        && name[4..].eq_ignore_ascii_case(&suffix)
-                        && let Some(hit) = open_subkey_with(root, &name, |child| {
-                            let id = read_reg_str(child, w!("Layout Id"))
-                                .and_then(|v| u16::from_str_radix(v.trim(), 16).ok());
-                            (id == Some(target_id)).then(|| read_layout_key_display(child))?
-                        })
-                    {
-                        return Some(normalize_ime_name(&hit, lang_id));
-                    }
+                .is_err()
+                {
+                    return None;
                 }
-            })
-        }
-    })()
-    .unwrap_or_else(|| fallback_name(lang_id).into());
-
-    if tracker.layout_cache.len() >= 32 {
-        tracker.layout_cache.clear();
-    }
-    tracker.layout_cache.insert(raw_hkl, found.clone());
-    found
-}
-
-fn resolve_name(tracker: &mut Tracker, tsf: Option<&TsfClient>, hkl: HKL, lang_id: u16) -> String {
-    if !is_english_lang(lang_id) {
-        if let Some(client) = tsf
-            && let Some(name) = client.resolve_active(tracker, lang_id)
-        {
-            return name;
-        }
-        if let Some(key) = tracker.active_tsf
-            && key.2 == lang_id
-            && let Some(name) = tracker.tsf_cache.get(&key)
-        {
-            return name.clone();
-        }
-        let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-        if com_ok {
-            let one_shot = TsfClient::new_in_sta().and_then(|c| c.resolve_active(tracker, lang_id));
-            unsafe { CoUninitialize() };
-            if let Some(name) = one_shot {
-                return name;
+                idx += 1;
+                let name = String::from_utf16_lossy(&sub[..len as usize]);
+                if name.len() == 8
+                    && name[4..].eq_ignore_ascii_case(&suffix)
+                    && let Some(hit) = open_subkey_with(root, &name, |child| {
+                        let id = read_reg_str(child, w!("Layout Id"))
+                            .and_then(|v| u16::from_str_radix(v.trim(), 16).ok());
+                        (id == Some(target_id)).then(|| read_layout_key_display(child))?
+                    })
+                {
+                    return Some(normalize_ime_name(&hit, lang_id));
+                }
             }
-        }
+        })
     }
-    resolve_layout_name(tracker, hkl, lang_id)
-}
-
-fn resolve_profile(
-    shared: &SharedState,
-    tsf: Option<&TsfClient>,
-    hkl: HKL,
-    lang_id: u16,
-) -> (String, Option<u128>) {
-    let mut tracker = shared.lock().unwrap();
-    let name = resolve_name(&mut tracker, tsf, hkl, lang_id);
-    let clsid = tracker
-        .active_tsf
-        .filter(|key| key.2 == lang_id)
-        .map(|key| key.0);
-    (name, clsid)
 }
 
 /// 在不持有 `SharedState` 锁的状态下执行跨进程 Win32 采样，随后短锁解析缓存名称。
-fn sample_unlocked(
-    shared: &SharedState,
-    tsf: Option<&TsfClient>,
-    target: HWND,
-    root: HWND,
-) -> Snapshot {
+fn sample_unlocked(shared: &SharedState, target: HWND, root: HWND) -> Snapshot {
+    let source = InputSource::current(target);
     let caps_lock = caps_lock_on();
-    let (hkl, ime_info) = query_window_ime(target);
-    let low = (hkl.0 as usize & 0xFFFF) as u16;
+    let ime_info = query_window_ime(target);
+    let low = source.layout as u16;
     let lang_id = if low == 0 { 0x0409 } else { low };
-    let (ime_present, ime_open, conv) =
-        ime_info.map_or((false, false, 0), |(_, o, c)| (true, o, c));
+    let (ime, open, conv) = ime_info.unwrap_or_default();
+    let ime_window = ime.0 as usize;
     let has_zh = is_chinese_lang(lang_id) || find_chinese_hkl().is_some();
-    let (name, clsid) = resolve_profile(shared, tsf, hkl, lang_id);
-    let (chinese, full_shape, chinese_punctuation, controllable, convertible) =
-        decode_flags(lang_id, ime_present, ime_open, conv, has_zh, clsid);
+    let name = source.name(shared);
+    let mut tracker = shared.lock().unwrap();
+    // 消息超时时保留上次可用的搜狗基准，等待下一次采样；本次仍禁止操作。
+    let mode = ime_info.is_some() && tracker.mode(ime, source, open, conv).0;
+    let (chinese, mut full_shape, mut chinese_punctuation, controllable, convertible) =
+        decode_flags(lang_id, ime_info.is_some(), conv, has_zh, mode);
+    let mut shape_available = convertible;
+    if source.clsid() == Some(CLSID_WETYPE) {
+        // 微信可能沿用上一个输入法的宽度和标点位，直接写回也不改变实际字符。
+        chinese_punctuation = chinese && !tracker.wetype_english_punct.contains(&ime_window);
+        shape_available = convertible && tracker.wetype_shape.is_some();
+        full_shape = convertible && tracker.wetype_shape == Some(true);
+    }
+    if !is_chinese_lang(lang_id)
+        || conv & IME_CMODE_NOCONVERSION != 0
+        || tracker.sogou.is_some_and(|s| s.source != source)
+    {
+        tracker.sogou = None;
+    }
+    drop(tracker);
 
     Snapshot {
         chinese,
@@ -582,42 +716,44 @@ fn sample_unlocked(
         chinese_punctuation,
         controllable,
         convertible,
+        shape_available,
+        source,
+        ime_window,
         lang: lang_tag(lang_id),
         name,
         window: root.0 as usize,
     }
 }
 
-pub fn sample_with(shared: &SharedState, tsf: Option<&TsfClient>) -> Snapshot {
+pub fn sample(shared: &SharedState) -> Snapshot {
     let (target, root) = resolve_target(shared);
-    sample_unlocked(shared, tsf, target, root)
+    sample_unlocked(shared, target, root)
+}
+
+pub fn source_changed(shared: &SharedState, last: &Snapshot) -> bool {
+    let (target, root) = resolve_target(shared);
+    root.0 as usize != last.window || InputSource::current(target) != last.source
 }
 
 /// 后台监听线程在异步 `WM_INPUTLANGCHANGEREQUEST` 落盘后补开中文输入模式。
-pub fn ensure_window_chinese(target: HWND) {
-    if target.is_invalid() || !unsafe { IsWindow(Some(target)).as_bool() } {
+pub fn ensure_window_chinese(shared: &SharedState, target: HWND) {
+    if target.is_invalid() || resolve_target(shared).0 != target {
         return;
     }
-    if let (hkl, Some((ime_wnd, open, conv))) = query_window_ime(target)
-        && is_chinese_lang((hkl.0 as usize & 0xFFFF) as u16)
+    let source = InputSource::current(target);
+    if is_chinese_lang(source.layout as u16)
+        && let Some((ime_wnd, open, conv)) = query_window_ime(target)
         && (conv & IME_CMODE_NOCONVERSION) == 0
     {
-        if !open {
-            let _ = ime_ctrl(ime_wnd, IMC_SETOPENSTATUS, 1);
-        }
-        let base = ime_ctrl(ime_wnd, IMC_GETCONVERSIONMODE, 0).map_or(conv, |c| c as u32);
-        if (base & IME_CMODE_NATIVE) == 0 {
-            let _ = ime_ctrl(
-                ime_wnd,
-                IMC_SETCONVERSIONMODE,
-                (base | IME_CMODE_NATIVE) as usize,
-            );
-        }
+        set_mode(shared, ime_wnd, source, open, conv, Some(true));
     }
 }
 
 fn record_manual(shared: &SharedState, snap: &Snapshot) {
-    shared.lock().unwrap().manual_baseline = Some(snap.clone());
+    let mut tracker = shared.lock().unwrap();
+    tracker.manual_baseline = Some(snap.clone());
+    // 部分 TSF 输入法异步应用按钮切换，不能把即时回读当作最终值。
+    tracker.recheck();
 }
 
 pub fn toggle_mode(shared: &SharedState, desired: Option<bool>) -> Snapshot {
@@ -627,37 +763,61 @@ pub fn toggle_mode(shared: &SharedState, desired: Option<bool>) -> Snapshot {
     snap
 }
 
+fn set_mode(
+    shared: &SharedState,
+    ime: HWND,
+    source: InputSource,
+    open: bool,
+    conv: u32,
+    desired: Option<bool>,
+) {
+    let (current, use_open) = shared.lock().unwrap().mode(ime, source, open, conv);
+    let want = desired.unwrap_or(!current);
+    if current == want {
+        return;
+    }
+    let (next_open, next_conv) = compute_toggled_mode(open, conv, want, use_open, source.clsid());
+    // 搜狗静默期间的推断可能与原始值相反。即便目标值已在缓存里也要通知输入法。
+    if (use_open || next_open != open)
+        && ime_ctrl(ime, IMC_SETOPENSTATUS, usize::from(next_open)) != Some(0)
+    {
+        return;
+    }
+    if let Some(next_conv) = next_conv {
+        if ime_ctrl(ime, IMC_SETCONVERSIONMODE, next_conv as usize) != Some(0) {
+            return;
+        }
+        if !want
+            && ime_ctrl(ime, IMC_GETCONVERSIONMODE, 0)
+                .is_some_and(|c| (c as u32 & IME_CMODE_NATIVE) != 0)
+        {
+            let _ = ime_ctrl(ime, IMC_SETOPENSTATUS, 0);
+        }
+    }
+    if let Some(mode) = &mut shared.lock().unwrap().sogou
+        && mode.ime == ime.0 as usize
+        && mode.source == source
+        && mode.chinese != (mode.open && (mode.use_open || mode.native))
+    {
+        mode.chinese = want;
+    }
+}
+
 fn toggle_mode_unlocked(
     shared: &SharedState,
     target: HWND,
     root: HWND,
     desired: Option<bool>,
 ) -> Snapshot {
-    let (hkl, ime_info) = query_window_ime(target);
-    let lang_id = (hkl.0 as usize & 0xFFFF) as u16;
-    if is_chinese_lang(lang_id) {
+    let ime_info = query_window_ime(target);
+    let source = InputSource::current(target);
+    if is_chinese_lang(source.layout as u16) {
         if let Some((ime_wnd, open, conv)) = ime_info
             && (conv & IME_CMODE_NOCONVERSION) == 0
         {
-            let (_, clsid) = resolve_profile(shared, None, hkl, lang_id);
-            let current = decode_flags(lang_id, true, open, conv, true, clsid).0;
-            let want = desired.unwrap_or(!current);
-            let (next_open, next_conv) = compute_toggled_mode(open, conv, want, clsid);
-            if next_open != open {
-                let _ = ime_ctrl(ime_wnd, IMC_SETOPENSTATUS, usize::from(next_open));
-            }
-            let Some(next_conv) = next_conv else {
-                return sample_unlocked(shared, None, target, root);
-            };
-            let _ = ime_ctrl(ime_wnd, IMC_SETCONVERSIONMODE, next_conv as usize);
-            if !want
-                && ime_ctrl(ime_wnd, IMC_GETCONVERSIONMODE, 0)
-                    .is_some_and(|c| (c as u32 & IME_CMODE_NATIVE) != 0)
-            {
-                let _ = ime_ctrl(ime_wnd, IMC_SETOPENSTATUS, 0);
-            }
+            set_mode(shared, ime_wnd, source, open, conv, desired);
         }
-        sample_unlocked(shared, None, target, root)
+        sample_unlocked(shared, target, root)
     } else if desired != Some(false)
         && ime_info.is_some_and(|(_, _, c)| (c & IME_CMODE_NOCONVERSION) == 0)
         && let Some(zh_hkl) = find_chinese_hkl()
@@ -673,18 +833,13 @@ fn toggle_mode_unlocked(
                 )
                 .is_ok()
             };
-        let mut snap = sample_unlocked(shared, None, target, root);
+        let mut snap = sample_unlocked(shared, target, root);
         if posted {
-            let zh_lang = (zh_hkl.0 as usize & 0xFFFF) as u16;
-            let (sink, zh_name) = {
-                let mut tracker = shared.lock().unwrap();
-                let n = resolve_name(&mut tracker, None, zh_hkl, zh_lang);
-                (tracker.sink_hwnd, n)
-            };
+            let sink = shared.lock().unwrap().sink_hwnd;
             snap.chinese = true;
-            snap.convertible = true;
-            snap.lang = lang_tag(zh_lang);
-            snap.name = zh_name;
+            snap.source = InputSource::for_layout(zh_hkl);
+            snap.lang = lang_tag(snap.source.layout as u16);
+            snap.name = snap.source.name(shared);
             if sink != 0 {
                 // 通知后台 STA 监听线程 35ms 后补开中文转换位并对账真实窗口状态。
                 unsafe {
@@ -699,7 +854,7 @@ fn toggle_mode_unlocked(
         }
         snap
     } else {
-        sample_unlocked(shared, None, target, root)
+        sample_unlocked(shared, target, root)
     }
 }
 
@@ -717,47 +872,111 @@ fn toggle_conv_bit_unlocked(
     bit: u32,
     desired: Option<bool>,
 ) -> Snapshot {
-    if let (hkl, Some((ime_wnd, open, conv))) = query_window_ime(target)
-        && is_chinese_lang((hkl.0 as usize & 0xFFFF) as u16)
-        && (conv & IME_CMODE_NOCONVERSION) == 0
-    {
-        if !open && desired != Some(false) {
-            let _ = ime_ctrl(ime_wnd, IMC_SETOPENSTATUS, 1);
-        }
-        let base = ime_ctrl(ime_wnd, IMC_GETCONVERSIONMODE, 0).map_or(conv, |c| c as u32);
-        let _ = ime_ctrl(
-            ime_wnd,
-            IMC_SETCONVERSIONMODE,
-            compute_toggled_bit(base, bit, desired) as usize,
-        );
+    let mut snap = sample_unlocked(shared, target, root);
+    // 英文下 Ctrl+. 可能交给前台应用；不为切标点擅自开启中文。
+    let current = match bit {
+        IME_CMODE_FULLSHAPE if snap.shape_available => snap.full_shape,
+        IME_CMODE_SYMBOL if snap.chinese => snap.chinese_punctuation,
+        _ => return snap,
+    };
+    if desired == Some(current) {
+        return snap;
     }
-    sample_unlocked(shared, None, target, root)
+    // 微信和微软拼音直接写标点位只改变回读值，实际输入仍按原标点输出。
+    let shortcut = match (snap.source.clsid(), bit) {
+        (Some(CLSID_WETYPE), IME_CMODE_FULLSHAPE) => Some((VK_SHIFT, VK_SPACE)),
+        (Some(CLSID_WETYPE | CLSID_MS_PINYIN), IME_CMODE_SYMBOL) => {
+            Some((VK_CONTROL, VK_OEM_PERIOD))
+        }
+        _ => None,
+    };
+    if let Some((modifier, key)) = shortcut {
+        if InputSource::current(target) == snap.source && send_shortcut(target, root, modifier, key)
+        {
+            shared
+                .lock()
+                .unwrap()
+                .conversion_key(snap.source, snap.ime_window, bit);
+            // 快捷键异步生效，监听线程稍后再用真实读数对账。
+            if bit == IME_CMODE_FULLSHAPE {
+                snap.full_shape = !current;
+            } else {
+                snap.chinese_punctuation = !current;
+            }
+        }
+        return snap;
+    }
+    let ime_wnd = HWND(snap.ime_window as *mut _);
+    if let Some(base) = ime_ctrl(ime_wnd, IMC_GETCONVERSIONMODE, 0).map(|c| c as u32)
+        && base & IME_CMODE_NOCONVERSION == 0
+    {
+        let next = compute_toggled_bit(base, bit, !current);
+        if next != base {
+            let _ = ime_ctrl(ime_wnd, IMC_SETCONVERSIONMODE, next as usize);
+        }
+    }
+    sample_unlocked(shared, target, root)
+}
+
+fn key_input(key: VIRTUAL_KEY, up: bool, tag: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
+                dwExtraInfo: tag as usize,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+fn send_shortcut(target: HWND, root: HWND, modifier: VIRTUAL_KEY, key: VIRTUAL_KEY) -> bool {
+    // 全局按键不能发给已失焦的窗口，也不能和用户按住的快捷键组合。
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if GetGUIThreadInfo(0, &mut gui).is_err()
+            || gui.hwndFocus != target
+            || GetForegroundWindow() != root
+            || [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, key]
+                .iter()
+                .any(|k| GetAsyncKeyState(i32::from(k.0)) < 0)
+        {
+            return false;
+        }
+        let inputs = [
+            key_input(modifier, false, SHORTCUT_INPUT),
+            key_input(key, false, SHORTCUT_INPUT),
+            key_input(key, true, SHORTCUT_INPUT),
+            key_input(modifier, true, SHORTCUT_INPUT),
+        ];
+        let size = size_of::<INPUT>() as i32;
+        match SendInput(&inputs, size) {
+            4 => true,
+            0 => false,
+            n => {
+                // 若只送达部分按键，补发对应抬起，避免修饰键卡住。
+                SendInput(&inputs[if n == 2 { 2 } else { 3 }..], size);
+                false
+            }
+        }
+    }
 }
 
 pub fn toggle_caps(shared: &SharedState, desired: Option<bool>) -> Snapshot {
     let current = caps_lock_on();
     let want = desired.unwrap_or(!current);
-    let mut sent = false;
-    if want != current {
-        let inputs = [0, 1].map(|up| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_CAPITAL,
-                    wScan: 0,
-                    dwFlags: if up == 0 {
-                        KEYBD_EVENT_FLAGS(0)
-                    } else {
-                        KEYEVENTF_KEYUP
-                    },
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        });
-        sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) == 2 };
-    }
-    let mut snap = sample_with(shared, None);
+    let inputs = [false, true].map(|up| key_input(VK_CAPITAL, up, 0));
+    let sent = want != current && unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) == 2 };
+    let mut snap = sample(shared);
     if sent {
         snap.caps_lock = want;
     }
@@ -784,36 +1003,156 @@ mod tests {
         CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
     };
 
+    fn tip(clsid: u128) -> InputSource {
+        InputSource {
+            layout: 0x0804_0804,
+            tip: Some((clsid, 1)),
+        }
+    }
+
+    #[test]
+    fn switching_profile_on_same_layout_discards_the_previous_inference() {
+        let mut tracker = Tracker::default();
+        let ime = HWND::default();
+        let first = tip(CLSID_SOGOU_PINYIN);
+        let other = InputSource {
+            tip: Some((CLSID_SOGOU_PINYIN, 2)),
+            ..first
+        };
+        assert_ne!(first.id(), other.id());
+        assert_ne!(tip(CLSID_MS_PINYIN).id(), tip(CLSID_WETYPE).id());
+        assert!(tracker.mode(ime, first, true, 1).0);
+        let start = tracker.sogou.unwrap();
+        assert_eq!(tracker.settle_shift(start), Some(false));
+        assert!(tracker.mode(ime, other, true, 1).0);
+        assert_eq!(tracker.settle_shift(start), None);
+    }
+
     #[test]
     fn wetype_follows_open_even_when_native_bit_is_stuck() {
         // Paseo 实测开关 1 → 0 → 1，转换码始终为 0x8；其他窗口也可能残留原生位。
-        let wetype = Some(CLSID_WETYPE);
+        let mut tracker = Tracker::default();
+        let ime = HWND::default();
         for conv in [IME_CMODE_FULLSHAPE, IME_CMODE_NATIVE] {
             for open in [true, false, true] {
-                assert_eq!(decode_flags(0x0804, true, open, conv, true, wetype).0, open);
+                let (zh, use_open) = tracker.mode(ime, tip(CLSID_WETYPE), open, conv);
+                assert_eq!(zh, open);
                 assert_eq!(
-                    compute_toggled_mode(open, conv, !open, wetype),
+                    compute_toggled_mode(open, conv, !open, use_open, Some(CLSID_WETYPE)),
                     (!open, None)
                 );
             }
         }
-        assert!(!decode_flags(0x0804, true, true, IME_CMODE_FULLSHAPE, true, None).0);
-        assert_eq!(
-            decode_flags(0x0804, true, true, IME_CMODE_NOCONVERSION, true, wetype),
-            (false, false, false, false, false)
+        assert!(
+            !tracker
+                .mode(ime, InputSource::default(), true, IME_CMODE_FULLSHAPE)
+                .0
         );
+        tracker.conversion_key(tip(CLSID_WETYPE), 1, IME_CMODE_FULLSHAPE);
+        assert_eq!(tracker.wetype_shape, None);
+        tracker.wetype_shape = Some(false);
+        tracker.conversion_key(tip(CLSID_WETYPE), 1, IME_CMODE_FULLSHAPE);
+        assert_eq!(tracker.wetype_shape, Some(true));
+        tracker.conversion_key(tip(CLSID_SOGOU_PINYIN), 1, IME_CMODE_FULLSHAPE);
+        assert_eq!(tracker.wetype_shape, Some(true));
+    }
+
+    #[test]
+    fn wetype_punctuation_survives_shift_but_not_an_input_source_switch() {
+        let mut tracker = Tracker::default();
+        let wx = tip(CLSID_WETYPE);
+        let ime = HWND(1 as _);
+        tracker.conversion_key(wx, 1, IME_CMODE_SYMBOL);
+        tracker.mode(ime, wx, false, 0x401);
+        tracker.mode(ime, wx, true, 0x401);
+        assert!(tracker.wetype_english_punct.contains(&1));
+        assert!(!tracker.wetype_english_punct.contains(&2));
+        tracker.conversion_key(wx, 1, IME_CMODE_SYMBOL);
+        assert!(tracker.wetype_english_punct.is_empty());
+        tracker.conversion_key(wx, 1, IME_CMODE_SYMBOL);
+        tracker.mode(ime, tip(CLSID_MS_PINYIN), true, 1);
+        assert!(tracker.wetype_english_punct.is_empty());
+    }
+
+    #[test]
+    fn microsoft_pinyin_english_clears_symbol_but_keeps_width() {
+        for width in [0, IME_CMODE_FULLSHAPE] {
+            assert_eq!(
+                compute_toggled_mode(true, 0x401 | width, false, false, Some(CLSID_MS_PINYIN)),
+                (true, Some(width))
+            );
+        }
+    }
+
+    #[test]
+    fn sogou_follows_the_changing_signal_and_preserves_private_bits() {
+        let mut t = Tracker::default();
+        let ime = HWND::default();
+        for id in [tip(CLSID_SOGOU_PINYIN), tip(CLSID_SOGOU_WUBI)] {
+            assert_eq!(t.mode(ime, id, true, 8), (true, true));
+            let start = t.sogou.unwrap();
+            assert_eq!(t.mode(ime, id, false, 8), (false, true));
+            assert_eq!(t.settle_shift(start), None);
+            assert_eq!(t.mode(ime, id, true, 0x401), (true, true));
+            assert_eq!(t.mode(ime, id, true, 0x408), (false, false));
+            assert_eq!(t.mode(ime, id, true, 0x409), (true, false));
+            assert_eq!(
+                compute_toggled_mode(true, 0x409, false, false, id.clsid()),
+                (true, Some(0x408))
+            );
+        }
+        let id = tip(CLSID_SOGOU_PINYIN);
+        assert_eq!(t.mode(ime, id, true, 0x1000_0008), (false, false));
+        assert_eq!(t.mode(ime, id, true, 0x1000_0409), (true, false));
+        assert_eq!(
+            compute_toggled_mode(true, 0x1000_0409, false, false, id.clsid()),
+            (true, Some(0x1000_0408))
+        );
+        assert_eq!(
+            compute_toggled_bit(0x1000_0401, IME_CMODE_FULLSHAPE, true),
+            0x1000_0409
+        );
+        assert_eq!(
+            compute_toggled_bit(0x1000_0409, IME_CMODE_FULLSHAPE, false),
+            0x1000_0401
+        );
+    }
+
+    #[test]
+    fn sogou_solo_shift_only_fills_in_silent_readings() {
+        let mut t = Tracker::default();
+        let ime = HWND::default();
+        let id = tip(CLSID_SOGOU_PINYIN);
+        assert!(t.mode(ime, id, true, 1).0);
+        assert_eq!(t.sogou.unwrap().shift_delay(), Duration::from_millis(350));
+        assert_eq!(t.settle_shift(t.sogou.unwrap()), Some(false));
+        assert!(!t.mode(ime, id, true, 9).0);
+        assert!(!t.mode(ime, id, false, 9).0);
+        assert!(t.mode(ime, id, true, 9).0);
+        for _ in 0..2 {
+            assert_eq!(t.sogou.unwrap().shift_delay(), Duration::from_secs(2));
+            assert_eq!(t.settle_shift(t.sogou.unwrap()), None);
+        }
+        assert_eq!(t.sogou.unwrap().shift_delay(), Duration::from_millis(350));
+        assert_eq!(t.settle_shift(t.sogou.unwrap()), Some(false));
+        let start = t.sogou.unwrap();
+        assert!(t.mode(ime, tip(CLSID_WETYPE), true, 9).0);
+        assert_eq!(t.settle_shift(start), None);
     }
 
     #[test]
     fn decode_flags_separates_mode_and_conversion_and_respects_noconversion() {
         assert_eq!(
+            decode_flags(0x0804, true, 0x1000_0408, true, false),
+            (false, true, false, true, true)
+        );
+        assert_eq!(
             decode_flags(
                 0x0804,
                 true,
-                true,
                 IME_CMODE_NATIVE | IME_CMODE_SYMBOL,
                 true,
-                None
+                true
             ),
             (true, false, true, true, true)
         );
@@ -821,23 +1160,22 @@ mod tests {
             decode_flags(
                 0x0804,
                 true,
+                IME_CMODE_NATIVE | IME_CMODE_FULLSHAPE | IME_CMODE_NOCONVERSION,
                 true,
-                IME_CMODE_NATIVE | IME_CMODE_NOCONVERSION,
-                true,
-                None
+                true
             ),
             (false, false, false, false, false)
         );
         assert_eq!(
-            decode_flags(0x0804, false, false, 0, true, None),
+            decode_flags(0x0804, false, 0, true, false),
             (false, false, false, false, false)
         );
         assert_eq!(
-            decode_flags(0x0409, true, false, 0, true, None),
+            decode_flags(0x0409, true, 0, true, false),
             (false, false, false, true, false)
         );
         assert_eq!(
-            decode_flags(0x0409, true, false, 0, false, None),
+            decode_flags(0x0409, true, 0, false, false),
             (false, false, false, false, false)
         );
     }
@@ -855,6 +1193,7 @@ mod tests {
 
     #[test]
     fn edit_window_ime_roundtrip() {
+        let _com = Apartment::enter();
         let edit = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -873,15 +1212,22 @@ mod tests {
             .unwrap()
         };
         let shared = SharedState::default();
-        let s = sample_unlocked(&shared, None, edit, edit);
+        let s = sample_unlocked(&shared, edit, edit);
         assert!(!s.name.is_empty() && !s.lang.is_empty());
         if s.convertible {
             assert!(toggle_mode_unlocked(&shared, edit, edit, Some(true)).chinese);
-            assert!(
-                toggle_conv_bit_unlocked(&shared, edit, edit, IME_CMODE_FULLSHAPE, Some(true))
-                    .full_shape
-            );
+            let full =
+                toggle_conv_bit_unlocked(&shared, edit, edit, IME_CMODE_FULLSHAPE, Some(true));
+            assert_eq!(full.full_shape, s.shape_available);
+            assert!(full.chinese);
             assert!(!toggle_mode_unlocked(&shared, edit, edit, Some(false)).chinese);
+            let half =
+                toggle_conv_bit_unlocked(&shared, edit, edit, IME_CMODE_FULLSHAPE, Some(false));
+            assert!(!half.full_shape && !half.chinese);
+            let en_full =
+                toggle_conv_bit_unlocked(&shared, edit, edit, IME_CMODE_FULLSHAPE, Some(true));
+            assert_eq!(en_full.full_shape, s.shape_available);
+            assert!(!en_full.chinese);
         }
         unsafe {
             let _ = DestroyWindow(edit);

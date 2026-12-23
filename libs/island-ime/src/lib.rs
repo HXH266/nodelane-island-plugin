@@ -52,7 +52,7 @@ fn shared_state(lua: Lua) -> &'static Arc<SharedState> {
 }
 
 fn push_snapshot(lua: Lua, s: &Snapshot) -> c_int {
-    lua.table(9);
+    lua.table(11);
     unsafe {
         for (key, flag) in [
             (c"chinese", s.chinese),
@@ -61,6 +61,7 @@ fn push_snapshot(lua: Lua, s: &Snapshot) -> c_int {
             (c"chinese_punctuation", s.chinese_punctuation),
             (c"controllable", s.controllable),
             (c"convertible", s.convertible),
+            (c"shape_available", s.shape_available),
         ] {
             lua_pushboolean(lua, flag.into());
             lua.set(key);
@@ -70,6 +71,8 @@ fn push_snapshot(lua: Lua, s: &Snapshot) -> c_int {
     lua.set(c"lang");
     lua.push_bytes(s.name.as_bytes());
     lua.set(c"name");
+    lua.push_bytes(s.source.id().as_bytes());
+    lua.set(c"source_id");
     lua.push_integer(s.window as isize);
     lua.set(c"window");
     1
@@ -83,6 +86,7 @@ fn toggle_with(lua: Lua, op: impl FnOnce(&SharedState, Option<bool>) -> Snapshot
     };
     let snap = {
         let _busy = BusyGuard::enter(lua);
+        let _com = win::Apartment::enter();
         op(shared_state(lua), desired)
     };
     push_snapshot(lua, &snap)
@@ -91,7 +95,8 @@ fn toggle_with(lua: Lua, op: impl FnOnce(&SharedState, Option<bool>) -> Snapshot
 extern "C-unwind" fn status(lua: Lua) -> c_int {
     let snap = {
         let _busy = BusyGuard::enter(lua);
-        win::sample_with(shared_state(lua), None)
+        let _com = win::Apartment::enter();
+        win::sample(shared_state(lua))
     };
     push_snapshot(lua, &snap)
 }
@@ -108,6 +113,19 @@ extern "C-unwind" fn toggle_shape(lua: Lua) -> c_int {
     toggle_with(lua, |s, want| {
         win::toggle_conv_bit(s, IME_CMODE_FULLSHAPE, want)
     })
+}
+
+extern "C-unwind" fn set_wetype_shape_hotkey(lua: Lua) -> c_int {
+    if lua.kind(1) != BOOLEAN {
+        return lua.finish(Err(c"expected a boolean"));
+    }
+    let enabled = unsafe { lua_toboolean(lua, 1) != 0 };
+    let mut tracker = shared_state(lua).lock().unwrap();
+    if enabled != tracker.wetype_shape.is_some() {
+        tracker.wetype_shape = enabled.then_some(false);
+        tracker.recheck();
+    }
+    0
 }
 
 extern "C-unwind" fn toggle_punctuation(lua: Lua) -> c_int {
@@ -249,6 +267,7 @@ extern "C-unwind" fn luaopen_island_ime(lua: Lua) -> c_int {
             (c"toggle_mode", toggle_mode),
             (c"toggle_caps", toggle_caps),
             (c"toggle_shape", toggle_shape),
+            (c"set_wetype_shape_hotkey", set_wetype_shape_hotkey),
             (c"toggle_punctuation", toggle_punctuation),
             (c"open_settings", open_settings),
         ];

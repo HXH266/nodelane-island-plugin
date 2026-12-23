@@ -3,7 +3,7 @@
 @id          ime
 @name        输入法指示
 @description 在灵动岛查看和切换中英、大小写、全半角与标点，自选显示顺序、符号和配色
-@version     0.2.0
+@version     0.2.4
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -134,9 +134,16 @@ type = "color"
 label = "全角颜色"
 default = "#FFFFFF"
 
+[wetype_shape]
+type = "toggle"
+label = "兼容微信输入法的全半角切换"
+description = "从半角开始跟踪 Shift + 空格。请在微信输入法中启用此快捷键，否则点击全半角按钮可能输入空格。"
+default = true
+
 [punct_icon]
 type = "toggle"
 label = "用「。，」和「.,」表示标点"
+description = "中文输入时可切换标点。微信输入法和微软拼音请启用 Ctrl + 句号。"
 default = true
 
 [zh_punct_tag]
@@ -160,8 +167,8 @@ default = "#FFFFFF"
 
 [alert_on_window_change]
 type = "toggle"
-label = "切换窗口导致中英变化时也提示"
-description = "默认仅在同一窗口内切换中英输入模式时弹出轻提示；开启后切到输入模式不同的其他窗口时也会提示。"
+label = "切换窗口时也提示输入法、中英和全半角变化"
+description = "默认仅在同一窗口内切换时显示轻提醒。"
 default = false
 ==/Settings==
 
@@ -173,14 +180,20 @@ kind     = "activity"
 resident = "always"
 
 [mode]
-label = "中英切换提示"
-description = "切换中文或英文输入模式时短暂提示。"
+label = "输入法与中英切换提示"
+description = "切换输入法时显示新名称，切换中英模式时显示当前模式。"
 kind  = "alert"
 level = "peek"
 
 [caps]
 label = "大小写切换提示"
 description = "开启或关闭 Caps Lock 大写锁定时短暂提示。"
+kind  = "alert"
+level = "peek"
+
+[shape]
+label = "全半角切换提示"
+description = "切换全角或半角字符时短暂提示。"
 kind  = "alert"
 level = "peek"
 ==/Channels==
@@ -230,8 +243,9 @@ local function build_state(raw, settings)
   local zh, en = mode_tags(settings)
   local mode_tint = raw.chinese and settings.zh_color or settings.en_color
   local title = (raw.chinese and "中文输入" or "英文输入") .. (raw.caps_lock and " · 大写锁定" or "")
+  local width = raw.shape_available and (raw.full_shape and " · 全角" or " · 半角") or ""
   local sub = raw.convertible
-      and (raw.name .. " · " .. (raw.full_shape and "全角" or "半角") .. " · "
+      and (raw.name .. width .. " · "
         .. (raw.chinese_punctuation and "中文标点" or "英文标点"))
       or (raw.name .. " · " .. raw.lang)
 
@@ -244,6 +258,7 @@ local function build_state(raw, settings)
     chinese_punctuation = raw.chinese_punctuation,
     controllable = raw.controllable,
     convertible = raw.convertible,
+    shape_available = raw.shape_available,
     name = raw.name,
     mode_tag = raw.chinese and zh or en,
     mode_tint = mode_tint,
@@ -368,9 +383,11 @@ local function compact_views(s)
       s.caps_lock and "A" or "a", s.caps_lock and c.caps_color or color.primary)
   end
   -- 无转换上下文时返回的两个 false 不代表半角和英文标点。
-  if s.convertible then
+  if s.shape_available then
     add("shape", "toggle_shape", s.full_shape, c.full_tag, c.half_tag,
       s.full_shape and "全" or "半", s.full_shape and c.shape_color, c.shape_icon and shape)
+  end
+  if s.convertible then
     add("punct", "toggle_punct", s.chinese_punctuation, c.zh_punct_tag, c.en_punct_tag,
       s.chinese_punctuation and "。" or ".", s.chinese_punctuation and c.punct_color, c.punct_icon and punctuation)
   end
@@ -428,7 +445,7 @@ local on_toggle_punct = toggle_action(ime.toggle_punctuation)
 
 local function status_views(s)
   local compact, minimal = compact_views(s)
-  local can_mode, can_conv = s.controllable, s.convertible
+  local can_mode, can_punct = s.controllable, s.convertible and s.chinese
   return {
     active = s.caps_lock,
     compact = compact,
@@ -472,11 +489,11 @@ local function status_views(s)
         p.actions {
           {
             key = "toggle_shape",
-            label = s.full_shape and "全角字符" or "半角字符",
+            label = not s.shape_available and "全半角未启用" or (s.full_shape and "全角字符" or "半角字符"),
             selected = s.full_shape,
             accent = s.full_shape and s.mode_tint or nil,
-            disabled = not can_conv,
-            on_click = can_conv and on_toggle_shape or nil,
+            disabled = not s.shape_available,
+            on_click = s.shape_available and on_toggle_shape or nil,
             accessible_name = "切换全角与半角字符",
           },
           {
@@ -484,8 +501,8 @@ local function status_views(s)
             label = s.chinese_punctuation and "中文标点" or "英文标点",
             selected = s.chinese_punctuation,
             accent = s.chinese_punctuation and s.mode_tint or nil,
-            disabled = not can_conv,
-            on_click = can_conv and on_toggle_punct or nil,
+            disabled = not can_punct,
+            on_click = can_punct and on_toggle_punct or nil,
             accessible_name = "切换中文与英文标点",
           },
         },
@@ -507,9 +524,11 @@ local function peek_alert(icon, tint, title, subtitle, tag, key)
   }
 end
 
-local function mode_alert_views(s)
-  local sub = s.convertible and (s.name .. " · " .. (s.full_shape and "全角" or "半角")) or s.name
-  return peek_alert("Edit", s.mode_tint, s.chinese and "中文输入" or "英文输入", sub, s.mode_tag, "tag")
+local function mode_alert_views(s, switched)
+  local title, sub = s.chinese and "中文输入" or "英文输入", s.name
+  if switched then title, sub = sub, title end
+  if s.shape_available then sub = sub .. (s.full_shape and " · 全角" or " · 半角") end
+  return peek_alert("Edit", s.mode_tint, title, sub, s.mode_tag, "tag")
 end
 
 local function caps_alert_views(s)
@@ -523,6 +542,13 @@ local function caps_alert_views(s)
     on and s.settings.upper_tag or s.settings.lower_tag,
     "caps_val"
   )
+end
+
+local function shape_alert_views(s)
+  local c, full = s.settings, s.full_shape
+  local tag = c.shape_icon and (full and "●" or "◐") or (full and c.full_tag or c.half_tag)
+  return peek_alert("Edit", full and c.shape_color or color.secondary,
+    full and "已切换到全角" or "已切换到半角", s.name, tag, "shape_val")
 end
 
 local function publish_alert(id, view, accent)
@@ -560,8 +586,15 @@ local function refresh(notify)
   if snap.caps_lock ~= prev.caps_lock then
     publish_alert("caps", caps_alert_views(state), snap.caps_lock and cfg.caps_color or color.secondary)
   end
-  if snap.chinese ~= prev.chinese and (snap.window == prev.window or cfg.alert_on_window_change) then
-    publish_alert("mode", mode_alert_views(state), state.mode_tint)
+  if snap.window ~= prev.window and not cfg.alert_on_window_change then return end
+  -- 同一布局的两个输入法都可能处在中文模式；切换时合并提示，不把新输入法的宽度当成按键。
+  local switched = snap.source_id ~= prev.source_id
+  if switched or snap.chinese ~= prev.chinese then
+    publish_alert("mode", mode_alert_views(state, switched), state.mode_tint)
+  end
+  if not switched and snap.shape_available and prev.shape_available
+      and snap.full_shape ~= prev.full_shape then
+    publish_alert("shape", shape_alert_views(state), snap.full_shape and cfg.shape_color or color.secondary)
   end
 end
 
@@ -569,19 +602,21 @@ local function sample_state(settings, alternate)
   return build_state({
     chinese = not alternate, caps_lock = alternate,
     full_shape = alternate, chinese_punctuation = not alternate,
-    controllable = true, convertible = true,
+    controllable = true, convertible = true, shape_available = true,
     name = "微软拼音", lang = "zh-CN",
   }, settings)
 end
 
 island.preview(function(request)
-  local sample = sample_state(cfg, request.channel == "caps")
+  local sample = sample_state(cfg, request.channel == "caps" or request.channel == "shape")
   if request.kind == "activity" and request.channel == "status" then
     return { view = status_views(sample), accent = sample.accent }
   elseif request.kind == "alert" and request.channel == "mode" then
     return { view = mode_alert_views(sample), accent = sample.mode_tint }
   elseif request.kind == "alert" and request.channel == "caps" then
     return { view = caps_alert_views(sample), accent = cfg.caps_color }
+  elseif request.kind == "alert" and request.channel == "shape" then
+    return { view = shape_alert_views(sample), accent = cfg.shape_color }
   end
 end)
 
@@ -677,6 +712,7 @@ island.preferences { mount = function(ctx)
               and { "compact_layout", "spacing" } or { "compact_layout", "badge_style", "spacing" } },
           } }),
           display_section(ctx),
+          prefs.settings_section { title = "输入法兼容", keys = { "wetype_shape" } },
           prefs.settings_section { title = "切换提示", keys = { "alert_on_window_change" } },
         } },
         { id = "labels", title = "标签与配色", children = {
@@ -707,10 +743,13 @@ end }
 
 island.on("island.ime", function() refresh(true) end)
 island.on("settings", function(settings)
+  local changed = cfg.wetype_shape ~= settings.wetype_shape
   cfg = settings
-  if baseline then sync_activity(baseline) else refresh(false) end
+  if changed then ime.set_wetype_shape_hotkey(cfg.wetype_shape) end
+  if baseline and not changed then sync_activity(baseline) else refresh(false) end
 end)
 
+ime.set_wetype_shape_hotkey(cfg.wetype_shape)
 local watch, err = ime.watch()
 if watch then
   island.on("unload", function() watch:cancel() end)

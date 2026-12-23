@@ -100,12 +100,17 @@ fn standalone_status_argument_validation_and_multi_vm_isolation() -> Result {
         local s = ime.status()
         local c2 = bit.band(ffi.C.GetKeyState(0x14), 1) ~= 0
         assert(type(s) == "table" and type(s.name) == "string" and #s.name > 0)
+        assert(type(s.source_id) == "string" and #s.source_id > 0)
         assert(type(s.lang) == "string" and #s.lang >= 2 and type(s.window) == "number")
-        for _, k in ipairs({"chinese", "caps_lock", "full_shape", "chinese_punctuation", "controllable", "convertible"}) do
+        for _, k in ipairs({"chinese", "caps_lock", "full_shape", "chinese_punctuation", "controllable", "convertible", "shape_available"}) do
             assert(type(s[k]) == "boolean", k)
         end
         if not s.controllable then assert(not s.convertible) end
+        if not s.convertible then assert(not s.shape_available) end
         if c1 == c2 then assert(s.caps_lock == c1) end
+        assert(not pcall(ime.set_wetype_shape_hotkey))
+        ime.set_wetype_shape_hotkey(true)
+        ime.set_wetype_shape_hotkey(false)
 
         local sub, err = ime.watch()
         assert(sub == nil and err == "missing Island native API")
@@ -116,6 +121,7 @@ fn standalone_status_argument_validation_and_multi_vm_isolation() -> Result {
             assert(not pcall(ime.toggle_mode, bad))
             assert(not pcall(ime.toggle_caps, bad))
             assert(not pcall(ime.toggle_shape, bad))
+            assert(not pcall(ime.set_wetype_shape_hotkey, bad))
             assert(not pcall(ime.toggle_punctuation, bad))
         end
         assert(not pcall(ime.open_settings, "typing"))
