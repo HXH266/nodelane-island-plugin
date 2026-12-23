@@ -431,12 +431,9 @@ watchlist = [
     let ov = view_after(&host, "rotation 0");
     click(&host, &ov, "查看沪深300ETF");
     view_after(&host, "expect sh510300");
-    activity::change(
-        &mut host,
-        "header_height=64\nrotate_interval=9".parse().unwrap(),
-    );
+    activity::change(&mut host, "rotate_interval=9".parse().unwrap());
     let q = step(&host, "rotation 0").unwrap();
-    assert_eq!(q.views.expanded.header_height, Some(64.));
+    assert_eq!(q.views.expanded.header_height, Some(44.));
     assert!(has(&expanded(&q), "SH510300"));
     step(&host, "no_qt");
     view_after(
@@ -485,24 +482,18 @@ fn overview_reflows_all_24_symbols_and_keeps_the_selected_page() {
     let last = view_after(&host, "no_min");
     click(&host, &last, "返回自选总览");
     let mut q = step(&host, "no_min").unwrap();
-    for (columns, header, page) in [(1, 44, 5), (1, 64, 7), (2, 48, 2), (3, 64, 2)] {
-        if (columns, header) != (1, 44) {
-            activity::change(
-                &mut host,
-                format!("columns={columns}\nheader_height={header}")
-                    .parse()
-                    .unwrap(),
-            );
+    for (columns, page) in [(1, 5), (2, 2), (3, 1)] {
+        if columns != 1 {
+            activity::change(&mut host, format!("columns={columns}").parse().unwrap());
             q = step(&host, "lunch").unwrap();
         }
-        assert_eq!(q.views.expanded.header_height, Some(header as f32));
         assert!(matches!(&q.views.expanded.bottom.as_ref().unwrap().kind,
             ViewKind::Pager { initial_page, .. } if *initial_page == page));
         let v = expanded(&q);
         assert!(has_on_page(&v, page, "SZ000024"));
         let a = button(&v, "查看平安银行").rect;
         let b = button(&v, "查看SZ000002").rect;
-        assert_eq!(a.y, 36. + header as f32);
+        assert_eq!(a.y, 80.);
         if columns == 1 {
             assert!(a.bottom() < b.y);
         } else {
@@ -2197,8 +2188,7 @@ fn overview_pager_restoration_alert_jump_and_hover_cleanup_on_collapse() {
     let f = fixture(
         r#"[plugins.stocks.settings]
 provider = "tencent"
-columns = 3
-header_height = 64
+columns = 2
 watchlist = [
     {id = "s1", code = "000001", upper = "10.20"},
     {id = "s2", code = "510300"},
@@ -2215,7 +2205,7 @@ watchlist = [
     let mut host = f.start();
     step(&host, "quotes 10.10 4.030");
 
-    // 1. 九宫格每页 9 只：第 10 只标的（BJ920001）位于第 2 页；在详情页首尾循环切换上一只/下一只，点返回记住回到第 2 页（initial_page == 1）。
+    // 1. 双列每页 8 只。详情首尾循环切换后返回第 10 只所在的第 2 页。
     present(&host, Some(Presentation::Expanded));
     let ov = view_after(&host, "no_min");
     assert!(has_on_page(&ov, 0, "SH600519") && has_on_page(&ov, 1, "BJ920001"));

@@ -3,7 +3,7 @@
 @id          stocks
 @name        股票与期货
 @description 轮播自选股票、指数与期货，展开查看当日涨跌、分时走势和盘口深度，设置到价和涨跌幅提醒
-@version     0.6.0
+@version     0.6.1
 @author      NodeLane
 @api         1
 @min_host    0.4.12
@@ -52,16 +52,6 @@ options = [
     { value = 2, label = "2 只" },
     { value = 3, label = "3 只" },
 ]
-
-[header_height]
-type = "slider"
-label = "展开态顶栏高度"
-description = "总览和详情共用。顶栏不超过 48 DIP 时，总览每页最多显示 4 行，否则显示 3 行。"
-default = 44
-min = 44
-max = 64
-step = 4
-unit = "DIP"
 
 [auto_rotate]
 type = "toggle"
@@ -390,7 +380,7 @@ island.preferences { mount = function(ctx)
     page = f.page { close = close, tabs = {
     { id = "watch", title = "自选列表", children = {
         function() return search(page.actions) end, list,
-        island.prefs.settings_section { keys = { "columns", "header_height", "auto_rotate", "rotate_interval",
+        island.prefs.settings_section { keys = { "columns", "auto_rotate", "rotate_interval",
             "discreet", "provider", "interval" } },
         island.prefs.row { title = "在线搜索",
             description = "搜索词会发给新浪、腾讯和东方财富，结果合并官网补充目录。添加时验证行情和交易时段，添加后可在「自选与提醒」中编辑提醒。" },
@@ -1486,6 +1476,8 @@ local function overview_item(entry, columns)
     }, name
 end
 
+-- 总览和详情共用 44 DIP 顶栏，切换时正文位置不变。
+local header = 44
 local function overview_screen(s, trailing)
     local count = #s.rows
     local up_cnt, down_cnt, flat_cnt, watch_cnt, live_cnt, open = 0, 0, 0, 0, 0, false
@@ -1500,9 +1492,7 @@ local function overview_screen(s, trailing)
         end
     end
 
-    local header = island.settings.header_height
-    local diameter = math.min(header, 56)
-    local ring = ui.zstack { frame = { w = diameter, h = diameter },
+    local ring = ui.zstack { frame = { w = header, h = header },
         ui.canvas(56, 56, function(g)
             g:arc(28, 28, 23, -90, 360, { width = 4.5, color = "#FFFFFF16" })
             local angle = -90
@@ -1515,9 +1505,8 @@ local function overview_screen(s, trailing)
             seg(up_cnt, red)
             seg(down_cnt, green)
             seg(flat_cnt, "#8A94A6")
-        end, { key = "breadth-ring", transition = "none", frame = { w = diameter, h = diameter } }),
-        ui.vstack { spacing = 0, text(tostring(count), "metric"),
-            header >= 52 and text("自选", "caption", gray) or nil },
+        end, { key = "breadth-ring", transition = "none", frame = { w = header, h = header } }),
+        text(tostring(count), "metric"),
     }
 
     local has_breadth = up_cnt + down_cnt + flat_cnt > 0
@@ -1535,9 +1524,9 @@ local function overview_screen(s, trailing)
             watch_cnt > 0 and text("提醒 " .. watch_cnt, "caption", blue) or nil },
     }
 
-    -- XL 内高 220，顶栏与正文间隔 16。每行至少 36 DIP，确保 24 只单列也不超过宿主的 8 页。
+    -- XL 内高 220，行距 16；三行放不下时再排四行。
     local columns, height = island.settings.columns, 204 - header
-    local lines = height >= 156 and count > 3 * columns and 4 or 3
+    local lines = count > 3 * columns and 4 or 3
     local capacity = lines * columns
     local w, h = (432 + 6) / columns - 6, (height + 4) / lines - 4
     local pages = {}
@@ -1614,11 +1603,8 @@ end
 
 local function view(s)
     local row = s.rows[s.focus]
-    local count, header = #s.rows, island.settings.header_height
-    -- 详情有上下两排按钮时跟随顶栏收紧，避免命中区重叠。
-    local gap = header >= 60 and 6 or 4
-    local button_h = math.min(28, (header - gap) / 2)
-    local small = s.detail and count > 1 and { w = 34, h = button_h } or nil
+    local count = #s.rows
+    local small = s.detail and count > 1 and { w = 34, h = 20 } or nil
     local settings = ui.button(ui.symbol("Settings", { size = small and 14 or 17 }), island.open_settings,
         { key = "settings", accessible_name = "管理自选与提醒", frame = small })
     if not row then
@@ -1658,7 +1644,7 @@ local function view(s)
         }
     end
 
-    local detail_trailing = count > 1 and ui.vstack { spacing = gap,
+    local detail_trailing = count > 1 and ui.vstack { spacing = 4,
         ui.hstack { spacing = 4,
             ui.button(ui.symbol("ChevronLeft", { size = 13 }), function() step_detail(-1) end,
                 { key = "prev-item", accessible_name = "上一只自选", frame = small }),
@@ -1671,9 +1657,9 @@ local function view(s)
     local on = enabled(row)
     local qval = row.market.quick
     local label = on and "今日静音" or row.muted and "恢复提醒" or ("今日盯住涨跌幅 " .. qval .. "%")
-    local leading = ui.vstack { spacing = gap,
+    local leading = ui.vstack { spacing = 4,
         ui.button(ui.hstack { spacing = 3, ui.symbol("ChevronLeft", { size = 12 }), text("总览", "caption") },
-            close_detail, { key = "back", accessible_name = "返回自选总览", frame = { w = 62, h = button_h } }),
+            close_detail, { key = "back", accessible_name = "返回自选总览", frame = { w = 62, h = 20 } }),
         ui.button(ui.hstack { spacing = 3,
             ui.symbol(row.muted and "QuietHours" or "Bell", { size = 12, color = on and blue or gray }),
             text(row.muted and "静音" or on and "提醒" or "盯盘", "caption", on and blue or gray) },
@@ -1684,14 +1670,13 @@ local function view(s)
                     if not configured then row.quick = true end
                 end
                 act:set {}
-            end, { key = code .. ":" .. label, accessible_name = label, selected = not not on, frame = { w = 62, h = button_h } }),
+            end, { key = code .. ":" .. label, accessible_name = label, selected = not not on, frame = { w = 62, h = 20 } }),
     }
 
     local vwap = live_vwap(row)
     local show_avg = q and row.market.kind ~= "stock" and not stale
     local pts = row.points
     local h_pt = (q and s.hover and pts and #pts > 0) and pts[math.min(s.hover, #pts)] or nil
-    local price_style = header >= 52 and "kpi" or "title"
     local title
     if h_pt then
         local h_diff = h_pt[2] - q.prev
@@ -1712,7 +1697,7 @@ local function view(s)
         title = ui.vstack { align = "start", spacing = 4,
             ui.hstack { spacing = 7,
                 ui.text(name, { key = code .. ":name", style = "title", frame = { w = "fill", min_w = 48 } }),
-                ui.text(amount(q, h_pt[2]), { key = code .. ":price", style = price_style, color = h_col, transition = "none" }),
+                ui.text(amount(q, h_pt[2]), { key = code .. ":price", style = "title", color = h_col, transition = "none" }),
                 mark,
                 show_change and ui.text(percent(h_diff / q.prev * 100), { key = code .. ":pct", style = "metric", color = h_col, transition = "none" }) or nil },
             ui.hstack(sub),
@@ -1732,7 +1717,7 @@ local function view(s)
         title = ui.vstack { align = "start", spacing = 4,
             ui.hstack { spacing = 7,
                 ui.text(name, { key = code .. ":name", style = "title", frame = { w = "fill", min_w = 48 } }),
-                text(price_text, price_style, color, code .. ":price"), mark, pct },
+                text(price_text, "title", color, code .. ":price"), mark, pct },
             ui.hstack(sub),
         }
     end
@@ -2141,7 +2126,7 @@ local function configure(settings)
             end
         end
     end
-    -- 拖动顶栏高度或轮播间隔只更新显示，不打断分时、撤销提醒或重发全表查询。
+    -- 调整列数或轮播只更新显示，不打断分时、撤销提醒或重发全表查询。
     if not reload and #next_rows == #rows then
         update_rotation()
         act:set { overview_page = false }
