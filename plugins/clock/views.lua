@@ -196,14 +196,13 @@ function M.period_icon(is_daytime, side, accent, key, palette)
   end, { key = key or "dial", frame = { w = side, h = side } })
 end
 
--- 克制的左上角微光氛围背景；节日皮肤在 full 风格下叠加静态装饰。
+-- 克制的左上角微光氛围背景；启用节日卡片背景时叠加静态装饰。
 local cached_bg_sig, cached_bg_view
-local function build_backdrop(snap, accent, skin, style)
+local function build_backdrop(snap, accent, skin)
   local festive = snap.primary_festival and snap.primary_festival.category == "statutory" or false
   local glow_tint = (skin and (skin.colors and skin.colors.glow or skin.accent))
     or (festive and CORAL or accent)
-  local decor = (skin and style == "full" and skin.decor) or ""
-  local sig = glow_tint .. "|" .. (skin and skin.id or "") .. "|" .. decor
+  local sig = glow_tint .. "|" .. (skin and skin.id or "")
   if cached_bg_sig == sig and cached_bg_view then return cached_bg_view end
 
   cached_bg_view = ui.canvas(480, 260, function(g)
@@ -214,10 +213,24 @@ local function build_backdrop(snap, accent, skin, style)
         { 1, "#00000000" },
       }),
     })
-    if skin and decor ~= "" then skins.paint(g, 480, 260, skin) end
-  end, { key = skin and ("clock_bg:" .. skin.id .. ":" .. style) or "clock_bg" })
+    if skin then skins.paint(g, 480, 260, skin) end
+  end, { key = skin and ("clock_bg:" .. skin.id) or "clock_bg" })
   cached_bg_sig = sig
   return cached_bg_view
+end
+
+-- 收起胶囊（主岛）节日背景：横排与竖排窄胶囊各用适配画幅。
+local cached_capsule = {}
+local function build_capsule(skin, vertical)
+  if not skin then return nil end
+  local sig = (vertical and "v:" or "h:") .. skin.id
+  if cached_capsule[sig] then return cached_capsule[sig] end
+  local w, h = vertical and 34 or 640, vertical and 120 or 34
+  local view = ui.canvas(w, h, function(g)
+    skins.paint_capsule(g, w, h, skin, vertical)
+  end, { key = "clock_capsule:" .. sig })
+  cached_capsule[sig] = view
+  return view
 end
 
 local function build_leading_glyph(snap, cfg, accent, side, force_sec, skin)
@@ -739,9 +752,13 @@ function M.activity_view(state, cfg, handlers, force_expanded_bottom)
   local snap = state.snap
   local focused = state.focused
   local skin = skins.resolve(snap, cfg)
-  local skin_style = skins.style(cfg)
-  local accent = (skin and skin.accent) or cfg.accent or "#5AC8FA"
-  local palette = skin_palette(skin)
+  local features = skins.features(cfg)
+  local accent_on = skin ~= nil and features.accent
+  local accent = accent_on and skin.accent or cfg.accent or "#5AC8FA"
+  local accent_skin = accent_on and skin or nil
+  local palette = accent_on and skin_palette(skin) or nil
+  local card_skin = (skin and features.card) and skin or nil
+  local capsule_skin = (skin and features.capsule) and skin or nil
 
   local raw_time = fmt.format_primary_time(snap, focused, cfg)
   local blink_dim = cfg.blink_colon and (snap.sec % 2 == 1)
@@ -750,7 +767,7 @@ function M.activity_view(state, cfg, handlers, force_expanded_bottom)
   local time_trans = (type(time_content) == "table" or use_none) and "none" or "numeric"
 
   local extra_text, extra_page = fmt.format_compact_extra(snap, focused, cfg)
-  local lead_glyph = build_leading_glyph(snap, cfg, accent, 18, false, skin)
+  local lead_glyph = build_leading_glyph(snap, cfg, accent, 18, false, accent_skin)
   local layout_mode = cfg.compact_layout or "split"
 
   local compact = {}
@@ -799,7 +816,7 @@ function M.activity_view(state, cfg, handlers, force_expanded_bottom)
   end
 
   local v_col = { spacing = 2, align = "center" }
-  local v_glyph = build_leading_glyph(snap, cfg, accent, 18, false, skin)
+  local v_glyph = build_leading_glyph(snap, cfg, accent, 18, false, accent_skin)
   if v_glyph then v_col[#v_col + 1] = v_glyph end
   v_col[#v_col + 1] = ui.text(string.format("%02d", snap.hour), {
     style = "caption", color = color.primary, transition = "numeric",
@@ -862,11 +879,13 @@ function M.activity_view(state, cfg, handlers, force_expanded_bottom)
   local can_act = handlers ~= nil
   return {
     active = snap.primary_festival ~= nil,
+    background = capsule_skin and build_capsule(capsule_skin, false) or nil,
+    background_vertical = capsule_skin and build_capsule(capsule_skin, true) or nil,
     compact = compact,
     minimal = minimal,
     expanded = {
       size = "xl",
-      background = cfg.show_backdrop ~= false and build_backdrop(snap, accent, skin, skin_style) or nil,
+      background = cfg.show_backdrop ~= false and build_backdrop(snap, accent, card_skin) or nil,
       leading = exp_leading,
       center = ui.vstack {
         spacing = 3,

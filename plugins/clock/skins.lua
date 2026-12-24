@@ -223,11 +223,121 @@ function PAINT.christmas(g, w, h, c)
   disc(g, 414, 76, 1.8, with_alpha("#FFD479", 0.45))
 end
 
+local function cap_base(g, w, h, cap)
+  g:rect(0, 0, w, h, {
+    color = g:linear_gradient(0, 0, 0, h, { { 0, cap.top }, { 1, cap.bottom } }),
+  })
+  local cx, cy = w * 0.64, h * 0.5
+  g:rect(0, 0, w, h, {
+    color = g:radial_gradient(cx, cy, math.max(w, h) * 0.36, {
+      { 0, with_alpha(cap.glow, 0.55) },
+      { 0.55, with_alpha(cap.glow, 0.22) },
+      { 1, "#00000000" },
+    }),
+  })
+  g:rect(0, h - 1.1, w, 1.1, { color = with_alpha(cap.ink, 0.35) })
+end
+
+local function cap_dots(g, w, h, color, count, seed, alpha)
+  local state = seed or 1
+  for _ = 1, count do
+    state = (state * 48271) % 2147483647
+    local x = (state % 1000) / 1000 * w
+    state = (state * 48271) % 2147483647
+    local y = (state % 1000) / 1000 * h
+    local r = 0.45 + (state % 4) * 0.12
+    disc(g, x, y, r, with_alpha(color, alpha or 0.35))
+  end
+end
+
+local function cap_wave(g, w, y, color)
+  local pts = {}
+  local x0, x1 = w * 0.34, w * 0.90
+  for i = 0, 24 do
+    local x = x0 + (x1 - x0) * i / 24
+    pts[#pts + 1] = { x, y + math.sin(i * 0.9) * 1.1 }
+  end
+  g:path(pts, { width = 0.9, color = color })
+end
+
+local PAINT_CAPSULE = {}
+
+function PAINT_CAPSULE.new_year(g, w, h, c, cap)
+  cap_base(g, w, h, cap)
+  cap_dots(g, w, h, cap.ink, 24, 11, 0.38)
+  local cx, cy = w * 0.64, h * 0.5
+  firework(g, cx, cy, 10, cap.ink, 10, 0.8)
+  disc(g, cx, cy, 1.3, with_alpha(cap.glow, 0.8))
+end
+
+function PAINT_CAPSULE.spring(g, w, h, c, cap)
+  cap_base(g, w, h, cap)
+  cap_dots(g, w, h, cap.ink, 16, 23, 0.32)
+  firework(g, w * 0.56, h * 0.4, 8, cap.ink, 8, 0.7)
+  lantern(g, w * 0.60, 5, 0.56, cap.glow, cap.ink)
+  lantern(g, w * 0.67, 9, 0.46, cap.glow, cap.ink)
+end
+
+function PAINT_CAPSULE.lantern(g, w, h, c, cap)
+  cap_base(g, w, h, cap)
+  cap_dots(g, w, h, cap.ink, 14, 31, 0.3)
+  moon(g, w * 0.68, h * 0.44, 7, cap.ink)
+  lantern(g, w * 0.58, 6, 0.46, cap.glow, cap.ink)
+  lantern(g, w * 0.63, 9, 0.38, cap.glow, cap.ink)
+end
+
+function PAINT_CAPSULE.dragon_boat(g, w, h, c, cap)
+  cap_base(g, w, h, cap)
+  cap_dots(g, w, h, cap.ink, 12, 41, 0.28)
+  leaf(g, w * 0.62, h * 0.66, 16, -0.72, cap.ink)
+  leaf(g, w * 0.66, h * 0.68, 14, -0.46, cap.glow)
+  cap_wave(g, w, h - 8, with_alpha(cap.ink, 0.34))
+  cap_wave(g, w, h - 4, with_alpha(cap.ink, 0.22))
+end
+
+function PAINT_CAPSULE.qixi(g, w, h, c, cap)
+  cap_base(g, w, h, cap)
+  cap_dots(g, w, h, cap.ink, 22, 53, 0.34)
+  g:arc(w * 0.64, h * 0.84, 11, 180, 180, { width = 1.1, color = with_alpha(cap.ink, 0.55) })
+  disc(g, w * 0.64 - 11, h * 0.84, 1.3, with_alpha(cap.ink, 0.75))
+  disc(g, w * 0.64 + 11, h * 0.84, 1.3, with_alpha(cap.ink, 0.75))
+  g:fill(star_points(w * 0.60, h * 0.38, 3.2, 1.2), { color = with_alpha(cap.ink, 0.5) })
+  g:fill(star_points(w * 0.70, h * 0.46, 2.4, 0.9), { color = with_alpha(cap.ink, 0.42) })
+end
+
+function PAINT_CAPSULE.mid_autumn(g, w, h, c, cap)
+  cap_base(g, w, h, cap)
+  cap_dots(g, w, h, cap.ink, 16, 61, 0.32)
+  moon(g, w * 0.66, h * 0.45, 8, cap.ink)
+  g:rect(w * 0.55, h * 0.68, 24, 2, { corner = 1, color = with_alpha(cap.ink, 0.22) })
+  g:rect(w * 0.67, h * 0.76, 16, 1.8, { corner = 0.9, color = with_alpha(cap.ink, 0.18) })
+end
+
+function PAINT_CAPSULE.national(g, w, h, c, cap)
+  cap_base(g, w, h, cap)
+  cap_dots(g, w, h, cap.ink, 14, 71, 0.28)
+  g:fill(star_points(w * 0.65, h * 0.46, 5.6, 2.2), { color = with_alpha(cap.ink, 0.62) })
+  g:fill(star_points(w * 0.60, h * 0.3, 2.0, 0.8), { color = with_alpha(cap.ink, 0.48) })
+  g:fill(star_points(w * 0.60, h * 0.66, 2.0, 0.8), { color = with_alpha(cap.ink, 0.48) })
+  g:fill(star_points(w * 0.70, h * 0.24, 2.0, 0.8), { color = with_alpha(cap.ink, 0.48) })
+  g:fill(star_points(w * 0.71, h * 0.70, 2.0, 0.8), { color = with_alpha(cap.ink, 0.48) })
+  g:rect(w * 0.52, h - 6, 36, 1.4, { corner = 0.7, color = with_alpha(cap.glow, 0.6) })
+end
+
+function PAINT_CAPSULE.christmas(g, w, h, c, cap)
+  cap_base(g, w, h, cap)
+  cap_dots(g, w, h, cap.ink, 22, 83, 0.4)
+  tree(g, w * 0.65, h - 3, 0.55, cap.ink, cap.glow)
+  disc(g, w * 0.58, h * 0.3, 1.1, with_alpha(cap.ink, 0.5))
+  disc(g, w * 0.72, h * 0.62, 1.2, with_alpha(cap.glow, 0.65))
+end
+
 -- 皮肤列表（按设置下拉顺序排列）；priority 决定同日多节日时的取舍。
 local SKINS = {
   {
     id = "new_year", name = "元旦", priority = 20, decor = "new_year",
     festivals = { "new_year" },
+    capsule = { top = "#0B1A2E", bottom = "#050B16", glow = "#1D4266", ink = "#5C7FA3" },
     accent = "#64B5FF",
     colors = {
       glow = "#64B5FF", dial = "#FFD479", emblem_head = "#2563EB", emblem_body = "#121A2B",
@@ -236,6 +346,7 @@ local SKINS = {
   },
   {
     id = "spring", name = "春节", priority = 100, decor = "spring",
+    capsule = { top = "#2A0B0B", bottom = "#0E0404", glow = "#6B1D16", ink = "#8A6A2E" },
     festivals = { "new_year_eve", "spring" },
     accent = "#FF453A",
     colors = {
@@ -245,6 +356,7 @@ local SKINS = {
   },
   {
     id = "lantern", name = "元宵", priority = 80, decor = "lantern",
+    capsule = { top = "#291607", bottom = "#0E0602", glow = "#6B3B12", ink = "#A0763A" },
     festivals = { "lantern" },
     accent = "#FF9F0A",
     colors = {
@@ -254,6 +366,7 @@ local SKINS = {
   },
   {
     id = "dragon_boat", name = "端午", priority = 70, decor = "dragon_boat",
+    capsule = { top = "#0A2414", bottom = "#04110A", glow = "#175A30", ink = "#4E8A60" },
     festivals = { "dragon_boat" },
     accent = "#30D158",
     colors = {
@@ -263,6 +376,7 @@ local SKINS = {
   },
   {
     id = "qixi", name = "七夕", priority = 60, decor = "qixi",
+    capsule = { top = "#1A0D2A", bottom = "#0A0514", glow = "#4A2470", ink = "#7E62AA" },
     festivals = { "qixi" },
     accent = "#BF5AF2",
     colors = {
@@ -272,6 +386,7 @@ local SKINS = {
   },
   {
     id = "mid_autumn", name = "中秋", priority = 90, decor = "mid_autumn",
+    capsule = { top = "#291B06", bottom = "#0E0902", glow = "#6B4612", ink = "#A67C3C" },
     festivals = { "mid_autumn" },
     accent = "#FF9F0A",
     colors = {
@@ -281,6 +396,7 @@ local SKINS = {
   },
   {
     id = "national", name = "国庆", priority = 85, decor = "national",
+    capsule = { top = "#2A0909", bottom = "#0E0303", glow = "#6B1E18", ink = "#B0803A" },
     festivals = { "national" },
     accent = "#FF3B30",
     colors = {
@@ -290,6 +406,7 @@ local SKINS = {
   },
   {
     id = "christmas", name = "圣诞", priority = 50, decor = "christmas",
+    capsule = { top = "#0A2114", bottom = "#04110A", glow = "#1A5A34", ink = "#5F9272" },
     festivals = { "christmas_eve", "christmas" },
     accent = "#30D158",
     colors = {
@@ -299,8 +416,26 @@ local SKINS = {
   },
 }
 
+local function relative_luminance(hex)
+  local r, g, b = hex:match("^#(%x%x)(%x%x)(%x%x)$")
+  local function channel(value)
+    local v = tonumber(value, 16) / 255
+    return v <= 0.03928 and v / 12.92 or ((v + 0.055) / 1.055) ^ 2.4
+  end
+  return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+end
+
+-- 收起胶囊背景保持足够暗，保证白色与强调色读数在主岛上的可读性。
+local CAPSULE_MAX_LUMINANCE = 0.03
 local BY_ID = {}
-for i = 1, #SKINS do BY_ID[SKINS[i].id] = SKINS[i] end
+for i = 1, #SKINS do
+  BY_ID[SKINS[i].id] = SKINS[i]
+  local cap = SKINS[i].capsule
+  assert(cap and relative_luminance(cap.top) <= CAPSULE_MAX_LUMINANCE,
+    "capsule background too bright: " .. SKINS[i].id .. " top")
+  assert(relative_luminance(cap.bottom) <= CAPSULE_MAX_LUMINANCE,
+    "capsule background too bright: " .. SKINS[i].id .. " bottom")
+end
 
 function M.get(id)
   return type(id) == "string" and BY_ID[id] or nil
@@ -314,6 +449,15 @@ end
 
 function M.default_accent()
   return DEFAULT_ACCENT
+end
+
+function M.features(cfg)
+  if type(cfg) ~= "table" then cfg = {} end
+  return {
+    accent = cfg.skin_accent ~= false,
+    card = cfg.skin_card ~= false,
+    capsule = cfg.skin_capsule ~= false,
+  }
 end
 
 function M.resolve(snap, cfg)
@@ -348,20 +492,32 @@ end
 
 function M.accent(snap, cfg)
   local skin = M.resolve(snap, cfg)
-  if skin then return skin.accent, skin end
+  if skin and (type(cfg) ~= "table" or cfg.skin_accent ~= false) then return skin.accent, skin end
   local fallback = type(cfg) == "table" and cfg.accent or nil
   if type(fallback) ~= "string" or #fallback < 7 then fallback = DEFAULT_ACCENT end
   return fallback, nil
-end
-
-function M.style(cfg)
-  return (type(cfg) == "table" and cfg.skin_style == "subtle") and "subtle" or "full"
 end
 
 function M.paint(g, w, h, skin)
   if type(skin) ~= "table" or not skin.decor then return end
   local draw = PAINT[skin.decor]
   if draw then draw(g, w, h, skin.colors or {}) end
+end
+
+function M.paint_capsule(g, w, h, skin, vertical)
+  if type(skin) ~= "table" or type(skin.capsule) ~= "table" then return end
+  local cap = skin.capsule
+  if vertical then
+    cap_base(g, w, h, cap)
+    cap_dots(g, w, h, cap.ink, 9, 7, 0.32)
+    return
+  end
+  local draw = PAINT_CAPSULE[skin.decor]
+  if draw then
+    draw(g, w, h, skin.colors or {}, cap)
+  else
+    cap_base(g, w, h, cap)
+  end
 end
 
 return M

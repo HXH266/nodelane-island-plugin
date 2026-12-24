@@ -185,7 +185,7 @@ presets = ["#5AC8FA", "#0A84FF", "#65EFC9", "#30D158", "#FF9F0A", "#FF6B6B", "#B
 [skin_mode]
 type = "select"
 label = "节日皮肤"
-description = "节日当天自动切换强调色、表盘与卡片氛围装饰；关闭后始终使用主题强调色。"
+description = "节日当天自动切换强调色、表盘、展开卡片装饰与收起胶囊主岛背景；关闭后保持原样。"
 default = "auto"
 style = "dropdown"
 options = [
@@ -210,15 +210,23 @@ options = [
   { value = "christmas", label = "圣诞" },
 ]
 
-[skin_style]
-type = "select"
-label = "节日皮肤风格"
-default = "full"
-style = "dropdown"
-options = [
-  { value = "full", label = "配色 + 节日装饰" },
-  { value = "subtle", label = "仅配色" },
-]
+[skin_accent]
+type = "toggle"
+label = "节日配色"
+description = "节日当天把强调色、表盘、日历徽标与强调文字切换为节日配色。"
+default = true
+
+[skin_card]
+type = "toggle"
+label = "展开卡片节日背景与装饰"
+description = "节日当天在展开卡片上显示节日氛围光晕与静态装饰图案。"
+default = true
+
+[skin_capsule]
+type = "toggle"
+label = "收起胶囊（主岛）节日背景"
+description = "节日当天为收起状态的主岛胶囊铺上节日主题深色背景；关闭后保持宿主默认黑色。"
+default = true
 
 [show_backdrop]
 type = "toggle"
@@ -581,9 +589,13 @@ refresh_all = function(is_tick)
   local now_ts, dt, ms = read_clock()
   local next_state = build_state(now_ts, dt)
   local skin = skins.resolve(next_state.snap, cfg)
-  local accent = (skin and skin.accent) or cfg.accent or "#5AC8FA"
+  local accent = skins.accent(next_state.snap, cfg)
   local skin_sig = table.concat({
-    cfg.skin_mode or "auto", cfg.skin_holiday or "", cfg.skin_style or "full", skin and skin.id or "",
+    cfg.skin_mode or "auto", cfg.skin_holiday or "",
+    cfg.skin_accent ~= false and "1" or "0",
+    cfg.skin_card ~= false and "1" or "0",
+    cfg.skin_capsule ~= false and "1" or "0",
+    skin and skin.id or "",
   }, "|")
 
   if not act or last_accent ~= accent or last_skin ~= skin_sig then

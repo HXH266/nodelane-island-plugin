@@ -313,21 +313,23 @@ function M.create_mount(hooks)
     local cfg = hooks.get_cfg()
     local skin_mode = cfg.skin_mode or "auto"
     local skin_id = type(cfg.skin_holiday) == "string" and skins.get(cfg.skin_holiday) and cfg.skin_holiday or "spring"
-    local skin = skins.get(skin_id)
     local skin_children = {
       prefs.setting { key = "skin_mode" },
       prefs.setting { key = "skin_holiday", visible = skin_mode == "fixed" },
-      prefs.setting { key = "skin_style", visible = skin_mode ~= "off" },
+      prefs.setting { key = "skin_accent", visible = skin_mode ~= "off" },
+      prefs.setting { key = "skin_card", visible = skin_mode ~= "off" },
+      prefs.setting { key = "skin_capsule", visible = skin_mode ~= "off" },
     }
     if skin_mode ~= "off" then
       local preview_cfg = {}
       for k, v in pairs(cfg) do preview_cfg[k] = v end
       preview_cfg.skin_mode = "fixed"
       preview_cfg.skin_holiday = skin_id
+      local preview_state = hooks.current_state()
       skin_children[#skin_children + 1] = prefs.island_preview {
         id = "skin_island_preview",
-        accent = skin and skin.accent or skins.default_accent(),
-        view = views.activity_view(hooks.current_state(), preview_cfg, nil, true),
+        accent = skins.accent(preview_state.snap, preview_cfg),
+        view = views.activity_view(preview_state, preview_cfg, nil, true),
       }
     end
     return prefs.stack {
@@ -347,7 +349,7 @@ function M.create_mount(hooks)
         prefs.section {
           id = "sec_skin",
           title = "节日皮肤",
-          description = "节日当天自动切换强调色、表盘与卡片装饰；下方预览当前选中的节日皮肤。",
+          description = "节日当天自动切换强调色、表盘、展开卡片装饰与收起胶囊主岛背景，可逐项开关；下方预览当前选中皮肤。",
           children = skin_children,
         },
         prefs.section {
