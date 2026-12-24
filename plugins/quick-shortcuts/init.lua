@@ -40,7 +40,7 @@ default = true
 [online_favicon]
 type = "toggle"
 label = "在线图标服务兜底"
-description = "网站自身没有可用图标时，再尝试 DuckDuckGo 与 Google 的图标服务。关闭后只读取站点自身图标。"
+description = "网站自身没有可用图标时，先读取上级域名的 favicon，再尝试 DuckDuckGo 与 Google 的图标服务。关闭后只读取站点自身与上级域名图标。"
 default = true
 ==/Settings==
 
