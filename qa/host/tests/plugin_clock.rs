@@ -22,9 +22,9 @@ use island_core::{
         InterruptionLevel, Presentation, Residency,
     },
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Slot, ViewPath},
-    prefs::{PrefsInput, PrefsNode, SelectStyle, SettingType, SettingValue as V},
+    prefs::{PrefsInput, PrefsNode, PrefsPage, SelectStyle, SettingType, SettingValue as V},
     stage::{PageChange, StageEvent},
-    view::ViewKind,
+    view::{Color, ViewKind},
 };
 use island_script::{PluginEvent, PluginHost, UnloadResult, discover, package};
 use std::fs;
@@ -47,6 +47,10 @@ const SIBLING_MODULES: &[(&str, &str)] = &[
     (
         "views.lua",
         include_str!("../../../plugins/clock/views.lua"),
+    ),
+    (
+        "skins.lua",
+        include_str!("../../../plugins/clock/skins.lua"),
     ),
     (
         "prefs.lua",
@@ -237,6 +241,47 @@ fn has_text(layout: &Layout, needle: &str) -> bool {
         Paint::ScrollText(st) => st.content.contains(needle),
         _ => false,
     })
+}
+
+fn background_key(s: &ActivitySnapshot) -> Option<String> {
+    let view = s.views.expanded.background.as_ref()?;
+    Some(view.common.key.as_ref()?.0.to_string())
+}
+
+fn background_ops(s: &ActivitySnapshot) -> usize {
+    match &s.views.expanded.background.as_ref().expect("missing backdrop").kind {
+        ViewKind::Canvas(c) => c.ops.len(),
+        other => panic!("expected canvas backdrop, got {other:?}"),
+    }
+}
+
+fn setting_keys(nodes: &[PrefsNode]) -> Vec<String> {
+    nodes
+        .iter()
+        .filter_map(|node| match node.content() {
+            PrefsNode::ManagedSetting { key } => Some(key.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn skin_section(page: &PrefsPage) -> (Vec<String>, bool) {
+    let PrefsNode::Stack { children, .. } = page.tabs[2].children[0].content() else {
+        panic!("expected appearance stack");
+    };
+    let nodes = children
+        .iter()
+        .find_map(|node| match node.content() {
+            PrefsNode::Section { title, children, .. } if title == "节日皮肤" => {
+                Some(children.as_slice())
+            }
+            _ => None,
+        })
+        .expect("missing 节日皮肤 section");
+    let preview = nodes
+        .iter()
+        .any(|n| matches!(n.content(), PrefsNode::IslandPreview(_)));
+    (setting_keys(nodes), preview)
 }
 
 fn probe(host: &PluginHost, query: &str, prefix: &str) -> String {
@@ -712,4 +757,129 @@ fn online_holiday_sync_applies_new_year_and_persists_in_local_cache() {
     let timor_cmds = step_cmds(&host2, "goto 2029-01-02 09:00:00");
     assert!(compact_text(latest_clock(&timor_cmds)).contains("·班"));
     assert_eq!(host2.unload("clock"), UnloadResult::Exited);
+}
+
+#[test]
+fn holiday_skins_follow_festival_days_and_restore_default_accent() {
+    let Some(f) = setup("") else { return };
+    let mut host = f.start();
+    let initial = next_upsert(&host);
+    assert_eq!(initial.accent, Some(Color::rgb(0x5AC8FA)));
+    assert_eq!(background_key(&initial).as_deref(), Some("clock_bg"));
+    assert_eq!(background_ops(&initial), 1);
+
+    let cases: [(&str, u32, &str, &str); 9] = [
+        ("2026-01-01 09:00:00", 0x64B5FF, "clock_bg:new_year:full", "元旦"),
+        ("2026-02-16 20:00:00", 0xFF453A, "clock_bg:spring:full", "除夕"),
+        ("2026-02-17 08:00:00", 0xFF453A, "clock_bg:spring:full", "春节"),
+        ("2026-03-03 09:00:00", 0xFF9F0A, "clock_bg:lantern:full", "元宵"),
+        ("2026-06-19 09:00:00", 0x30D158, "clock_bg:dragon_boat:full", "端午"),
+        ("2026-08-19 09:00:00", 0xBF5AF2, "clock_bg:qixi:full", "七夕"),
+        ("2026-09-25 09:30:00", 0xFF9F0A, "clock_bg:mid_autumn:full", "中秋"),
+        ("2026-10-01 09:00:00", 0xFF3B30, "clock_bg:national:full", "国庆"),
+        ("2026-12-25 09:00:00", 0x30D158, "clock_bg:christmas:full", "圣诞"),
+    ];
+    for (when, accent, key, festival) in cases {
+        let cmds = step_cmds(&host, &format!("goto {when}"));
+        let snap = latest_clock(&cmds);
+        assert_eq!(snap.accent, Some(Color::rgb(accent)), "{festival} accent");
+        assert_eq!(
+            background_key(snap).as_deref(),
+            Some(key),
+            "{festival} backdrop key"
+        );
+        assert!(
+            background_ops(snap) > 1,
+            "{festival} expected decorations in backdrop"
+        );
+        assert!(
+            has_text(&expanded(snap), festival),
+            "{festival} should be shown"
+        );
+    }
+
+    let cmds = step_cmds(&host, "goto 2026-12-19 15:39:36");
+    let normal = latest_clock(&cmds);
+    assert_eq!(normal.accent, Some(Color::rgb(0x5AC8FA)));
+    assert_eq!(background_key(&normal).as_deref(), Some("clock_bg"));
+    assert_eq!(background_ops(&normal), 1);
+    assert_eq!(host.unload("clock"), UnloadResult::Exited);
+}
+#[test]
+fn holiday_skin_modes_and_preferences_preview() {
+    let Some(f) = setup(
+        "skin_mode = \"fixed\"\nskin_holiday = \"christmas\"\nskin_style = \"subtle\"\n",
+    ) else {
+        return;
+    };
+    let mut host = f.start();
+    let initial = next_upsert(&host);
+    assert_eq!(initial.accent, Some(Color::rgb(0x30D158)));
+    assert_eq!(
+        background_key(&initial).as_deref(),
+        Some("clock_bg:christmas:subtle")
+    );
+    assert_eq!(background_ops(&initial), 1);
+
+    let session = host.router().open_preferences("clock").unwrap().unwrap();
+    let page = prefs::page(&session);
+    assert_eq!(
+        skin_section(&page),
+        (
+            vec![
+                "skin_mode".to_owned(),
+                "skin_holiday".to_owned(),
+                "skin_style".to_owned()
+            ],
+            true
+        )
+    );
+    drop(session);
+
+    let mut full = toml::Table::new();
+    full.insert("skin_style".into(), "full".into());
+    change(&mut host, full);
+    let full_snap = next_upsert(&host);
+    assert_eq!(
+        background_key(&full_snap).as_deref(),
+        Some("clock_bg:christmas:full")
+    );
+    assert!(background_ops(&full_snap) > 1);
+
+    let mut auto = toml::Table::new();
+    auto.insert("skin_mode".into(), "auto".into());
+    change(&mut host, auto);
+    let auto_snap = next_upsert(&host);
+    assert_eq!(auto_snap.accent, Some(Color::rgb(0x5AC8FA)));
+    assert_eq!(background_key(&auto_snap).as_deref(), Some("clock_bg"));
+    let session = host.router().open_preferences("clock").unwrap().unwrap();
+    let page = prefs::page(&session);
+    assert_eq!(
+        skin_section(&page),
+        (
+            vec!["skin_mode".to_owned(), "skin_style".to_owned()],
+            true
+        )
+    );
+    drop(session);
+
+    let mut off = toml::Table::new();
+    off.insert("skin_mode".into(), "off".into());
+    change(&mut host, off);
+    let off_snap = next_upsert(&host);
+    assert_eq!(off_snap.accent, Some(Color::rgb(0x5AC8FA)));
+    assert_eq!(background_key(&off_snap).as_deref(), Some("clock_bg"));
+    let session = host.router().open_preferences("clock").unwrap().unwrap();
+    let page = prefs::page(&session);
+    assert_eq!(
+        skin_section(&page),
+        (vec!["skin_mode".to_owned()], false)
+    );
+    drop(session);
+
+    let cmds = step_cmds(&host, "goto 2026-02-17 08:00:00");
+    let spring = latest_clock(&cmds);
+    assert_eq!(spring.accent, Some(Color::rgb(0x5AC8FA)));
+    assert_eq!(background_key(spring).as_deref(), Some("clock_bg"));
+    assert_eq!(host.unload("clock"), UnloadResult::Exited);
 }
