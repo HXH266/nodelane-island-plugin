@@ -1,0 +1,188 @@
+#[path = "common/cdylib.rs"]
+mod cdylib;
+#[allow(dead_code)]
+#[path = "common/files.rs"]
+mod files;
+use island_core::{
+    geometry::DockEdge,
+    stage::{Input, PositionTarget, StageEvent},
+    view::Rect,
+};
+use island_script::{PluginEvent, PluginRouter, RuntimePaths, Supervisor};
+use std::{
+    fs,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+const ID: &str = "dock-avoidance";
+
+fn run(mock: bool) {
+    let root = files::Files::with_plugins("Island positioning");
+    let dir = root.dir.join("plugins").join(ID);
+    fs::create_dir_all(dir.join("island")).unwrap();
+    let source = std::path::Path::new("../../plugins").join(ID);
+    fs::copy(source.join("policy.lua"), dir.join("policy.lua")).unwrap();
+    let mut entry = fs::read_to_string(source.join("init.lua")).unwrap();
+    if mock {
+        let start = entry.find("]]").unwrap() + 2;
+        entry.insert_str(
+            start,
+            r#"
+        local clear, blocked = false, false
+        island.on("block", function() blocked = true end)
+        package.preload["island.obstacles"] = function()
+            return {
+                start=function() return true end,
+                stop=function() end,
+                snapshot=function(_, ...)
+                    local count = select('#', ...)
+                    assert(count == 0 or count == 4 or count == 8)
+                    if clear and not blocked then return {} end
+                    clear = true
+                    return {
+                        {left=110,top=4,right=136,bottom=36},
+                        {left=-1450,top=0,right=-1420,bottom=60}
+                    }
+                end
+            }
+        end
+        "#,
+        );
+    } else {
+        fs::copy(
+            cdylib::build(&["obstacles"], false).join("island_obstacles.dll"),
+            dir.join("island/obstacles.dll"),
+        )
+        .unwrap();
+    }
+    fs::write(dir.join("init.lua"), entry).unwrap();
+    let paths = RuntimePaths {
+        config_dir: root.dir.clone(),
+        development: Some(root.dir.join("plugins")),
+        state_dir: root.dir.join("state"),
+        shadow_root: root.dir.join("shadow"),
+    };
+    let routes = PluginRouter::default();
+    let (tx, rx) = mpsc::channel();
+    // SAFETY: 只在隔离目录加载本仓库的 Lua 和本次构建的模块。
+    let host =
+        unsafe { Supervisor::start(paths, routes.clone(), move |i| tx.send(i).is_ok()) }.unwrap();
+    let until = |f: &dyn Fn(&Input) -> bool| {
+        let end = Instant::now() + Duration::from_secs(8);
+        loop {
+            let i = rx
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|_| {
+                    panic!("{:?}", routes.diagnostics().plugin(ID).map(|s| &s.health))
+                });
+            if f(&i) {
+                return i;
+            }
+        }
+    };
+    let Input::PositionProvider(Some((plugin, generation))) =
+        until(&|i| matches!(i, Input::PositionProvider(Some(_))))
+    else {
+        panic!()
+    };
+    let dock = PositionTarget {
+        id: 0,
+        home: Rect::new(100., 8., 160., 34.),
+        work_area: Rect::new(0., 0., 1600., 900.),
+        monitor: Rect::new(0., 0., 1600., 960.),
+        scale: 1.,
+        edge: Some(DockEdge::Top),
+        pinned: false,
+        compact: true,
+        hovered: false,
+        dragging: false,
+        movable: true,
+    };
+    let second = PositionTarget {
+        id: 44,
+        monitor: Rect::new(-1100., 0., 1100., 800.),
+        scale: 1.5,
+        ..dock
+    };
+    let send = |revision, context| {
+        assert!(routes.route(StageEvent::PositionContext {
+            plugin: plugin.clone(),
+            generation,
+            revision,
+            context
+        }))
+    };
+    send(1, [dock, second].into());
+    let Input::TemporaryPositions { points, .. } =
+        until(&|i| matches!(i, Input::TemporaryPositions { revision: 1, .. }))
+    else {
+        panic!()
+    };
+    if mock {
+        assert_eq!(points.len(), 2);
+        assert!(points.iter().any(|(k, p)| *k == 0 && p.y == 42.));
+        assert!(points.iter().any(|(k, p)| *k == 44 && p.y == 46.));
+        send(2, [dock, second].into());
+        until(&|i| matches!(i,Input::TemporaryPositions{revision:2,points,..} if points.len()==2));
+        until(
+            &|i| matches!(i,Input::TemporaryPositions{revision:2,points,..} if points.is_empty()),
+        );
+        // 不改宿主版本，仅原生变化事件也能再次触发定位。
+        for name in ["block", "island.obstacles.changed"] {
+            assert!(routes.send(
+                ID,
+                PluginEvent::Custom {
+                    name: name.into(),
+                    payload: None
+                }
+            ));
+        }
+        until(&|i| matches!(i,Input::TemporaryPositions{revision:2,points,..} if points.len()==2));
+    }
+    send(
+        3,
+        [PositionTarget {
+            pinned: true,
+            movable: false,
+            ..dock
+        }]
+        .into(),
+    );
+    until(&|i| matches!(i,Input::TemporaryPositions{revision:3,points,..} if points.is_empty()));
+    send(4, [dock, second].into());
+    until(&|i| matches!(i, Input::TemporaryPositions { revision: 4, .. }));
+    if mock {
+        // 第二条固定在同屏下方，第一条必须越过它，不能只判断窗口控件。
+        send(
+            5,
+            [
+                dock,
+                PositionTarget {
+                    id: 44,
+                    home: Rect::new(100., 60., 160., 34.),
+                    movable: false,
+                    hovered: true,
+                    ..dock
+                },
+            ]
+            .into(),
+        );
+        until(
+            &|i| matches!(i,Input::TemporaryPositions{revision:5,points,..} if points.len()==1 && points[0].0==0 && points[0].1.y==110.),
+        );
+    }
+    fs::remove_file(dir.join("init.lua")).unwrap();
+    until(&|i| matches!(i, Input::PositionProvider(None)));
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn two_monitors_share_one_observer_and_restore_after_quiet() {
+    run(true)
+}
+
+#[test]
+fn native_observer_stops_restarts_and_unloads() {
+    run(false)
+}

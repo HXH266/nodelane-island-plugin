@@ -397,6 +397,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "island-obstacles"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "island-power"
 version = "0.1.0"
 dependencies = [

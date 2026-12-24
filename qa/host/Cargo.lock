@@ -381,7 +381,16 @@ dependencies = [
 
 [[package]]
 name = "island-core"
-version = "0.4.12"
+version = "0.4.13"
+
+[[package]]
+name = "island-http"
+version = "0.4.13"
+dependencies = [
+ "curl",
+ "thiserror",
+ "windows",
+]
 
 [[package]]
 name = "island-plugins-qa"
@@ -397,12 +406,12 @@ dependencies = [
 
 [[package]]
 name = "island-script"
-version = "0.4.12"
+version = "0.4.13"
 dependencies = [
  "base64",
- "curl",
  "image",
  "island-core",
+ "island-http",
  "markdown",
  "mlua",
  "qrcodegen",
