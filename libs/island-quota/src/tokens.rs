@@ -21,6 +21,17 @@ struct Budget {
     end: Instant,
 }
 
+// 登录与统计都只读客户端数据库，锁冲突时立即返回，不创建空库。
+pub(super) fn readonly(path: &Path) -> Option<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    db.busy_timeout(Duration::ZERO).ok()?;
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
+        .ok()?;
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, 8 * 1024 * 1024)
+        .ok()?;
+    Some(db)
+}
+
 impl Budget {
     fn new() -> Self {
         Self {
@@ -34,13 +45,7 @@ impl Budget {
     }
 
     fn open(&self, path: &Path) -> Option<Connection> {
-        // 不能阻塞正在写入的 CLI，也不能因缺少历史记录而创建空库。
-        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-        db.busy_timeout(Duration::ZERO).ok()?;
-        db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
-            .ok()?;
-        db.set_limit(Limit::SQLITE_LIMIT_LENGTH, 8 * 1024 * 1024)
-            .ok()?;
+        let mut db = readonly(path)?;
         let budget = self.clone();
         db.progress_handler(1000, Some(move || budget.ended()))
             .ok()?;

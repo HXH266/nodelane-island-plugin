@@ -1,5 +1,6 @@
 //! Windows 本机订阅读数。插件线程轮询 CLI、桌面端登录文件和按需启动的 Token 统计，卸载前回收。
 
+mod kiro;
 #[allow(dead_code, reason = "复用 Lua 5.1 绑定和宿主 ABI 校验")]
 #[path = "../../lua.rs"]
 mod lua;
@@ -615,6 +616,7 @@ fn valid_page(key: &str) -> bool {
             | "codex"
             | "claude"
             | "agy"
+            | "kiro"
             | "trae"
             | "dsh"
             | "workbuddy"
@@ -913,6 +915,7 @@ extern "C-unwind" fn luaopen_island_quota(lua: Lua) -> c_int {
         (c"tokens", token_usage),
         (c"codex_token", codex_token),
         (c"claude_token", claude_token),
+        (c"kiro_token", kiro::token),
         (c"dsh_token", dsh_token),
         (c"trae_token", trae_token),
         (c"open_url", open_url),

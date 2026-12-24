@@ -2,11 +2,12 @@
 ==IslandPlugin==
 @id          quota
 @name        AI 额度
-@description 查看 Codex、Claude Code、Antigravity、TRAE、DeepSeek Harness 和 WorkBuddy 等平台的订阅、积分与余额，支持自定义额度阈值与颜色、Magpie 本机缓存和按账号控制同步
-@version     0.3.8
+@description 查看 Codex、Claude Code、Antigravity、Kiro、TRAE、DeepSeek Harness 和 WorkBuddy 等平台的订阅、积分与余额，支持同平台多账号、额度预警和 Magpie 本机缓存
+@version     0.4.0
 @author      NodeLane
 @api         1
-@min_host    0.4.7
+@min_host    0.4.12
+@tags        AI 开发 额度
 @icon        quota.store/icon.png
 ==/IslandPlugin==
 
@@ -25,6 +26,7 @@ env_mimo = { type = "toggle", label = "小米 MiMo", default = true }
 codex = { type = "toggle", label = "Codex", default = true }
 claude = { type = "toggle", label = "Claude Code", default = true }
 agy = { type = "toggle", label = "Antigravity", default = true }
+kiro = { type = "toggle", label = "Kiro（优先读取 IDE，其次 CLI）", default = true }
 trae = { type = "toggle", label = "TRAE CN", default = true }
 dsh = { type = "toggle", label = "DeepSeek Harness（读取本机授权或已保存的 API Key）", default = false }
 workbuddy = { type = "toggle", label = "WorkBuddy", default = true }
@@ -46,8 +48,8 @@ local http, json, quota = require "island.http", require "island.json", require 
 local ui, p, f, prefs = island.ui, require "island.presentation", require "island.forms", island.prefs
 local color = p.color
 local pink, lime, aqua = "#FF376B", "#ACF538", "#35DFF6"
-local native = { "codex", "claude", "agy", "trae", "workbuddy", "dsh" }
-local plans
+local native = { "codex", "claude", "agy", "kiro", "trae", "workbuddy", "dsh" }
+local plans, wallet_ids
 local wallets = { "deepseek", "kimi", "stepfun", "mimo" }
 local sources = {
     mimoplan = { name = "MiMo 套餐", direct = true, tint = "#FF8537", logo = "mimo",
@@ -59,6 +61,7 @@ local sources = {
     codex = { name = "Codex", tint = pink, url = "https://chatgpt.com/backend-api/wham/usage" },
     claude = { name = "Claude", tint = lime, url = "https://api.anthropic.com/api/oauth/usage" },
     agy = { name = "Antigravity", tint = aqua },
+    kiro = { name = "Kiro", tint = "#B389FF" },
     deepseek = { name = "DeepSeek", tint = "#507BFF", env = "DEEPSEEK_API_KEY",
         url = "https://api.deepseek.com/user/balance" },
     kimi = { name = "Kimi", tint = "#238AFF", env = "MOONSHOT_API_KEY",
@@ -489,6 +492,59 @@ local function header(v)
     if type(v) == "string" and v:match("^[!-~]+$") then return v end
 end
 
+local function kiro_usage(body, source)
+    local data = allowance()
+    data.source = source
+    local plan = plan_name(object(body.subscriptionInfo).subscriptionTitle)
+    data.plan = plan and plan:gsub("^[Kk][Ii][Rr][Oo]%s+", "")
+    -- 只取积分窗口；总用量可能超过套餐上限，不能把超额消费算成负余额。
+    local function credits(w, label, reset, expires)
+        local total = number(w.usageLimitWithPrecision or w.usageLimit)
+        local used = number(w.currentUsageWithPrecision or w.currentUsage)
+        if not total or total <= 0 or not used or used < 0 then return end
+        if expires and expires <= os.time() then return end
+        local points = math.max(0, total - used)
+        if not data.low then data.note = string.format("%g / %g 积分", points, total) end
+        -- 试用和赠送积分单列到期时间，不与月额度相加，也不触发月额度预警。
+        append(data, { label = label, points = points, left = points / total, reset = reset,
+            expires = expires }, data.low ~= nil)
+    end
+    for _, item in ipairs(object(body.usageBreakdownList)) do
+        local w = object(item)
+        if w.resourceType == "CREDIT" then
+            credits(w, "月积分", epoch(w.nextDateReset) or epoch(body.nextDateReset))
+            local trial = object(w.freeTrialInfo)
+            if trial.freeTrialStatus == "ACTIVE" then
+                credits(trial, "试用积分", nil, epoch(trial.freeTrialExpiry))
+            end
+            for _, bonus in ipairs(object(w.bonuses)) do
+                if object(bonus).status == "ACTIVE" then
+                    credits(bonus, plan_name(bonus.displayName) or "赠送积分", nil, epoch(bonus.expiresAt))
+                end
+            end
+            break
+        end
+    end
+    if data.low then return data end
+end
+
+local function kiro_query(done)
+    local token, arn, source = quota.kiro_token()
+    if not token then return done(nil, arn == "missing" and "missing" or "无法读取本机登录") end
+    -- 数据区由 profile 决定，不使用登录区拼接域名。Builder ID 可能没有 profile。
+    local url, body = "https://codewhisperer.us-east-1.amazonaws.com/", "{}"
+    if arn ~= "" then
+        local region = arn:match("^arn:aws:codewhisperer:([%w%-]+):%d+:profile/[%w_%-]+$")
+        if region == "eu-central-1" then url = "https://q.eu-central-1.amazonaws.com/"
+        elseif region ~= "us-east-1" then return done(nil, "请检查 Kiro 配置区域") end
+        body = '{"profileArn":' .. json.quote(arn) .. '}'
+    end
+    return json_call(url, { Authorization = "Bearer " .. token, ["Content-Type"] = "application/x-amz-json-1.0",
+        ["X-Amz-Target"] = "AmazonCodeWhispererService.GetUsageLimits" }, "POST", body, function(data, err)
+        done(data and kiro_usage(data, source), err)
+    end)
+end
+
 -- DeepSeek Harness 只有账户余额，没有周期限额：不造百分比环，只显示金额与明细。
 local function dsh_summary(data)
     if number(data.code) ~= 0 or number(object(data.data).biz_code) ~= 0 then return end
@@ -794,6 +850,7 @@ local function cli(id, done)
 end
 
 local function query(id, account, done, allow_cli)
+    if id == "kiro" then return kiro_query(done) end
     if id == "dsh" then return dsh_query(done) end
     if id == "workbuddy" then return workbuddy_query(done) end
     if account then
@@ -802,7 +859,7 @@ local function query(id, account, done, allow_cli)
         if type(slot) ~= "string" or slot:match("^workbuddy%.") or slot:match("^magpie%.") then
             return done(nil, "请检查密钥")
         end
-        return request(id, secret(slot), done)
+        return request(account.platform, secret(slot), done)
     elseif sources[id].env then
         local key = os.getenv(sources[id].env)
         if not key or key == "" then return done(nil, "missing") end
@@ -888,7 +945,7 @@ local function provider_name(id)
     return brands[id] and brands[id].name or id
 end
 -- 同品牌的按量钱包和编程套餐可能是两份额度，区服明确时也只互斥对应区服。
-local equivalent = { agy = "agy", codex = "codex", claude = "claude", workbuddy = "workbuddy",
+local equivalent = { agy = "agy", codex = "codex", claude = "claude", kiro = "kiro", workbuddy = "workbuddy",
     deepseek = "deepseek", mimo = "mimoplan", minimax = "minimax", stepfun = "stepfun", glm = "glm" }
 local direct = { "mimoplan", "glm", "minimax", "traecn", "traeintl" }
 local function muted(settings, provider)
@@ -923,10 +980,39 @@ local function selected(settings)
     return links, blocked
 end
 
+-- 平台只决定请求协议和图标。读数、动效和详情跟随表单实体，改名或删除相邻项不会串号。
+local function account_id(a)
+    return "api-" .. a.id
+end
+
+local logos = {}
 local function configure()
-    for id, src in pairs(sources) do if src.cache then sources[id] = nil end end
-    plans = { unpack(native) }
-    for _, id in ipairs(direct) do table.insert(plans, id) end
+    logos = {}
+    for id, src in pairs(sources) do if src.cache or src.platform then sources[id] = nil end end
+    plans, wallet_ids = { unpack(native) }, {}
+    local by_platform = {}
+    for _, a in ipairs(object(island.settings.wallets)) do
+        local platform = object(a).platform
+        local src = sources[platform]
+        if src and (src.env or src.direct) and type(a.id) == "string" then
+            by_platform[platform] = by_platform[platform] or {}
+            table.insert(by_platform[platform], a)
+        end
+    end
+    local function register(platform, list)
+        local src, accounts = sources[platform], by_platform[platform] or {}
+        -- 固定键供环境变量和预览使用。编号包含暂停项，开关账号不改变其余编号。
+        table.insert(list, platform)
+        for i, a in ipairs(accounts) do
+            local id, alias = account_id(a), plan_name(a.alias) and a.alias
+            local suffix = alias and " · " .. alias or #accounts > 1 and " #" .. i or ""
+            sources[id] = { name = src.name .. suffix, platform = platform, logo = src.logo or platform,
+                tint = src.tint, direct = src.direct, unique = #accounts == 1 }
+            table.insert(list, id)
+        end
+    end
+    for _, platform in ipairs(wallets) do register(platform, wallet_ids) end
+    for _, platform in ipairs(direct) do register(platform, plans) end
     for _, a in ipairs(selected(island.settings)) do
         local id = "cache-" .. a.id
         local b = brands[a.provider]
@@ -938,7 +1024,6 @@ end
 configure()
 
 local act, refresh, manual, publish, presentation, session
-local logos = {}
 local function logo(id, size, key)
     local icon = sources[id].logo or id
     local cache = icon .. ":" .. size .. ":" .. (key or "")
@@ -1143,9 +1228,10 @@ local function detail(row, s)
         lines[#lines + 1] = text("今日消耗 " .. (data.today or "—"), "subtitle")
         return back, center, ui.vstack(lines)
     end
-    if src.cache or src.direct or row.id == "workbuddy" or row.id == "trae" then
+    if src.cache or src.direct or row.id == "workbuddy" or row.id == "trae" or row.id == "kiro" then
         local read = data.read and os.date("%m/%d %H:%M", data.read) or "时间未知"
         local caption = src.cache and "Magpie 缓存 · " .. read or row.id == "trae" and "TRAE CN 客户端"
+            or row.id == "kiro" and ("Kiro " .. (data.source or "本机登录"))
             or row.id == "workbuddy" and "WorkBuddy 官网" or "套餐直连"
         if data.balance then caption = caption .. " · " .. data.balance end
         if row.error then caption = caption .. " · " .. row.error end
@@ -1201,22 +1287,23 @@ end
 local function wallet(rows)
     local single = #rows == 1
     local tint = single and sources[rows[1].id].tint or "#384A83"
-    local card = ui.canvas(416, 136, function(g)
-        g:rect(0, 0, 416, 136, { corner = 24, color = g:linear_gradient(0, 0, 120, 132,
+    local card = ui.canvas(416, 148, function(g)
+        g:rect(0, 0, 416, 148, { corner = 24, color = g:linear_gradient(0, 0, 120, 144,
             {{0, "#FFFFFF66"}, {1, "#FFFFFF13"}}) })
-        g:rect(1, 1, 414, 134, { corner = 23, color = g:radial_gradient(380, 118, 390,
+        g:rect(1, 1, 414, 146, { corner = 23, color = g:radial_gradient(380, 130, 390,
             {{0, tint .. "D6"}, {0.55, tint .. "68"}, {1, "#10141F"}}) })
         for i = 0, 3 do
             g:arc(410, 184, 105 + i * 20, 199, 72, { width = 1, color = "#FFFFFF20" })
         end
     end)
-    local lines = { align = "start", spacing = single and 6 or 9, frame = { w = "fill" }, padding = { x = 20 } }
+    local lines = { align = "start", spacing = single and 6 or 12, frame = { w = "fill" }, padding = { x = 20 } }
     for i, row in ipairs(rows) do
         local id, data = row.id, row.data
         local caption = row.error or (single and "可用余额")
         local title = sources[id].name .. (caption and " · " .. caption or "")
         local line = { spacing = 8, logo(id, single and 24 or 21, "wallet:" .. id),
-            text(title, "title", row.error and color.warning) }
+            ui.text(title, { style = "title", color = row.error and color.warning or color.primary,
+                frame = { w = "fill" } }) }
         local totals = { spacing = 12 }
         for j, item in ipairs(data or {}) do
             totals[j] = text(item.value, single and "kpi" or "title", row.error and color.secondary, id .. ":total:" .. j)
@@ -1226,7 +1313,8 @@ local function wallet(rows)
             lines[2] = ui.hstack(totals)
             if data and #data == 1 and data[1].detail ~= "" then lines[3] = text(data[1].detail, "subtitle", color.secondary) end
         else
-            line[3], line[4] = ui.spacer(0), ui.hstack(totals)
+            totals.frame = { w = "fit" }
+            line[3] = ui.hstack(totals)
         end
         lines[i] = ui.hstack(line)
     end
@@ -1242,26 +1330,31 @@ end)
 
 local function page_changed(key, group, pager)
     act:set { page = key, group = group, return_id = false, pager = pager }
-    -- 缓存页键随账号生成，不写入跨会话的分页记忆。
-    if key == "overview" or key == "wallets" or (sources[key] and not sources[key].cache) then
-        quota.page(key)
+    -- 只持久化固定平台键，不写入多账号或缓存的实体标识。
+    local src = sources[key]
+    if key == "overview" or key == "wallets" or src and not src.cache and (not src.platform or src.unique) then
+        quota.page(src and src.platform or key)
     end
 end
 
 local function subscriptions(rows)
-    local summary = { positions = {} }
+    local summary = { positions = {}, cash = {} }
     for _, id in ipairs(plans) do
         -- 只安装了 CLI 不能证明已登录。
         local row = rows[id]
         if row and row.data then
             summary[#summary + 1] = row
             summary.positions[id] = #summary
+            if sources[id].unique then summary.positions[sources[id].platform] = #summary end
         elseif row then
             summary.problem = summary.problem or (sources[id].name .. " · " .. row.error)
         end
     end
-    -- 每组最多六张订阅卡，避免超出宿主分页和胶囊空间；只有钱包时也算一组。
-    summary.groups = math.max(1, math.ceil(#summary / 6))
+    for _, id in ipairs(wallet_ids) do
+        if rows[id] then table.insert(summary.cash, rows[id]) end
+    end
+    -- 胶囊两侧分别容纳六张订阅和四个余额，任一侧超出都能切组。
+    summary.groups = math.max(1, math.ceil(#summary / 6), math.ceil(#summary.cash / 4))
     return summary
 end
 
@@ -1271,9 +1364,6 @@ end
 
 local function view(s)
     local summary, cash = s.summary, {}
-    for _, id in ipairs(wallets) do
-        if s.rows[id] then cash[#cash + 1] = s.rows[id] end
-    end
     local open, icons, upright, pages = {}, { spacing = 6, frame = { w = "fit" } }, {}, {}
     local header = { spacing = 8 }
     local focus = s.rows[s.focus]
@@ -1281,6 +1371,9 @@ local function view(s)
     -- 固定页重启后也可能在其他组，或原来的左卡已移到右侧。
     local position = summary.positions[s.return_id or s.page]
     local group = position and math.ceil(position / 6) or s.group or 1
+    -- 只有一页钱包时沿用各订阅组共享钱包的行为。
+    local start = #summary.cash <= 4 and 1 or (group - 1) * 4 + 1
+    for i = start, math.min(start + 3, #summary.cash) do cash[#cash + 1] = summary.cash[i] end
     local initial = position and page_key(summary, position) or s.page
     local first = (group - 1) * 6 + 1
     local single = #summary <= first + 1 and #cash == 0
@@ -1317,7 +1410,7 @@ local function view(s)
                 second and card(second, false, s.now) })
         end
     end
-    -- 每个已检测到的余额平台都在胶囊上有自己的图标和数值，不能只显示第一个。
+    -- 同平台的各个账号按钱包顺序在胶囊上独立显示。
     local trailing, balances, coins = nil, nil, {}
     if #cash > 0 then
         local dense = #cash >= 3
@@ -1340,12 +1433,16 @@ local function view(s)
         if not focus then add("wallets", wallet(cash)) end
     end
     local leading, center, bottom
+    local height = 44
     -- 分页内容不参与迁移；在固定中栏复用胶囊图元，钱包较多时另起一行。
     if not focus and #header > 0 then
         local badges = ui.hstack(header)
         if not balances then center = badges
         elseif #cash == 1 and #header <= 4 then center = ui.hstack { spacing = 16, badges, balances }
-        else center = ui.vstack { spacing = 6, align = "start", badges, balances } end
+        else
+            height = 56
+            center = ui.vstack { spacing = 6, align = "start", badges, balances }
+        end
         center = ui.hstack { spacing = 0, ui.spacer(0), center, ui.spacer(0) }
     end
     if focus then
@@ -1377,7 +1474,8 @@ local function view(s)
     if groups > 1 and not focus then
         leading = ui.button(text(group .. "/" .. groups .. " ›", "subtitle"), function()
             local next_group = group % groups + 1
-            page_changed(page_key(summary, (next_group - 1) * 6 + 1), next_group, "")
+            local index = (next_group - 1) * 6 + 1
+            page_changed(summary[index] and page_key(summary, index) or "wallets", next_group, "")
         end, { key = "group", accessible_name = "下一组账号" })
     end
     return {
@@ -1385,7 +1483,7 @@ local function view(s)
             trailing = #icons > 0 and trailing or nil, vertical = ui.vstack(vertical) },
         minimal = vertical[1],
         expanded = {
-            size = "xl", background = background,
+            size = "xl", header_height = height, background = background,
             -- 宿主默认居中左栏，右侧弹性留白让返回按钮和更新时间与正文左对齐。
             leading = leading and ui.hstack { spacing = 0, leading, ui.spacer(0) }, center = center,
             trailing = ui.hstack { spacing = 9,
@@ -1468,8 +1566,11 @@ local function targets(settings)
     local links, blocked = selected(settings)
     local active, accounts = {}, {}
     for _, a in ipairs(object(settings.wallets)) do
-        local src = sources[object(a).platform]
-        if src and (src.env or src.direct) then accounts[a.platform] = a end
+        local id = type(object(a).id) == "string" and account_id(a)
+        if sources[id] and sources[id].platform == a.platform then
+            accounts[a.platform] = true
+            if a.enabled ~= false and not blocked[a.platform] then active[id] = a end
+        end
     end
     -- 已有国区直连令牌时不再读取桌面端登录。
     if accounts.traecn then blocked.trae = blocked.trae or "分区直连优先" end
@@ -1477,14 +1578,9 @@ local function targets(settings)
         if settings[id] and not blocked[id] then active[id] = true end
     end
     for _, id in ipairs(wallets) do
-        local a = accounts[id]
-        if not blocked[id] and (a and a.enabled ~= false or not a and settings.environment and settings["env_" .. id]) then
-            active[id] = a or true
+        if not blocked[id] and not accounts[id] and settings.environment and settings["env_" .. id] then
+            active[id] = true
         end
-    end
-    for _, id in ipairs(direct) do
-        local a = accounts[id]
-        if a and a.enabled ~= false and not blocked[id] then active[id] = a end
     end
     return active, links, blocked
 end
@@ -1514,7 +1610,7 @@ refresh = function(auto)
         if err and rows[id] and err ~= "重置后未读取" and (not data or not data.low and not data.balance) then
             data = rows[id].data or data
         end
-        if not data and (sources[id].cache or sources[id].direct) then data = allowance() end
+        if not data and (sources[id].cache or sources[id].direct or id == "kiro") then data = allowance() end
         next_rows[id] = { id = id, data = data, error = err, environment = environment,
             port = settings.port, slot = sources[id].slot or (type(active[id]) == "table" and active[id].key or nil) }
     end
@@ -1600,7 +1696,7 @@ local choices = {}
 for i, id in ipairs(wallets) do choices[i] = { value = id, label = sources[id].name } end
 for _, id in ipairs(direct) do choices[#choices + 1] = { value = id, label = sources[id].name } end
 local accounts = f.entities {
-    key = "wallets", title = "账户余额与套餐直连", add_label = "添加平台", toggleable = true,
+    key = "wallets", title = "账户余额与套餐直连", add_label = "添加账号", toggleable = true,
     editor = f.form {
         title = "平台余额与套餐",
         fields = {
@@ -1608,19 +1704,21 @@ local accounts = f.entities {
             f.select("platform", "平台", { options = choices, default = "deepseek",
                 disabled_when = function(v) return v.key ~= nil end }),
             f.secret("key", "API Key 或 TRAE 授权令牌", { required = true, placeholder = "粘贴密钥或令牌" }),
+            f.text("alias", "账号备注（选填）", { placeholder = "例如：工作、个人；同平台留空自动编号" }),
         },
         validate = function(v)
             for _, a in ipairs(island.settings.wallets) do
                 if a.id == v.id and a.platform ~= v.platform then return "请单独添加新平台" end
-                if a.id ~= v.id and a.platform == v.platform then return "已添加该平台，请直接编辑密钥" end
             end
+            if v.alias ~= "" and not plan_name(v.alias) then return "请填写有效备注（最多 48 字节）" end
         end,
     },
     item = function(v)
-        local src = sources[v.platform]
+        local id = account_id(v)
+        local src = sources[id] or sources[v.platform]
         local _, blocked = selected(island.settings)
         return { title = src and src.name or "未知平台", subtitle = v.enabled == false and "已停用"
-            or blocked[v.platform] or status(v.platform) }
+            or blocked[v.platform] or status(id) }
     end,
 }
 
@@ -2096,7 +2194,7 @@ island.preferences { mount = function(ctx)
         commit(draft)
         for _, a in ipairs(before) do
             if draft.secrets and draft.secrets[a.key] then
-                rows[a.platform] = nil
+                rows[account_id(a)] = nil
                 return apply_settings()
             end
         end

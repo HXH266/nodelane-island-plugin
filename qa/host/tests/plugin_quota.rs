@@ -42,6 +42,8 @@ local time, now = os.time, 1800000000 - 3601
 os.time = function(t) if t then return time(t) end return now end
 native.codex_token = function() return nil, "missing" end
 native.claude_token = function() return "login", "Max 5x" end
+assert(type(native.kiro_token) == "function")
+native.kiro_token = function() return nil, "missing" end
 native.trae_token = function() return nil, "missing" end
 -- 只回放授权和代理，不读取真实登录、凭据或代理设置，也不打开浏览器。
 assert(native.open_url("https://example.invalid/") == nil)
@@ -120,6 +122,8 @@ end
 island.secrets.delete = function(slot) saved[slot] = nil end
 local wb = "https://www.workbuddy.cn"
 local expected = {
+    ["https://q.eu-central-1.amazonaws.com/"] = "kiro",
+    ["https://codewhisperer.us-east-1.amazonaws.com/"] = "kiro-us",
     ["https://chatgpt.com/backend-api/wham/usage"] = "desktop",
     ["https://api.anthropic.com/api/oauth/usage"] = "login",
     ["https://api.deepseek.com/user/balance"] = "deepseek",
@@ -142,6 +146,30 @@ local expected = {
 island.on("step", function(mode)
     if mode == "idle" then
         assert(not next(jobs) and not next(polls) and not next(pending) and not timer and not tick and not wb_timer)
+    elseif mode == "kiro_login" then
+        native.kiro_token = function() return "kiro", "arn:aws:codewhisperer:eu-central-1:123456789012:profile/mock", "IDE" end
+    elseif mode == "kiro" then
+        pending.kiro({status=200,body=[[{"subscriptionInfo":{"subscriptionTitle":"KIRO PRO"},"nextDateReset":1800000000,
+            "usageBreakdownList":[{"resourceType":"OTHER","currentUsage":1,"usageLimit":2},
+            {"resourceType":"CREDIT","currentUsage":1,"currentUsageWithPrecision":12.5,"usageLimitWithPrecision":50,
+             "freeTrialInfo":{"freeTrialStatus":"ACTIVE","usageLimit":20,"currentUsage":3,"freeTrialExpiry":1800001000},
+             "bonuses":[{"status":"ACTIVE","usageLimit":40,"currentUsage":2,"expiresAt":1800002000},
+                        {"status":"ACTIVE","usageLimit":10,"currentUsage":5,"expiresAt":1700000000}]}]}]]})
+        native.kiro_token = function() return "kiro", "", "CLI" end
+    elseif mode == "kiro_expired" then
+        pending["kiro-us"]({status=403,body="private-response"})
+    elseif mode == "kiro_recovered" then
+        pending["kiro-us"]({status=200,body=[[{"usageBreakdownList":[{"resourceType":"CREDIT","currentUsage":52,"usageLimit":50}]}]]})
+    elseif mode == "multi" or mode == "paused" or mode == "one_failed" then
+        for i = 5, 1, -1 do
+            local key = "deepseek" .. i
+            if mode == "paused" and i == 1 then assert(not pending[key])
+            elseif mode == "one_failed" and i == 2 then pending[key]({status=401})
+            else pending[key]({status=200,body='{"balance_infos":[{"currency":"CNY","total_balance":' .. i .. '}]}'}) end
+        end
+        pending.glm2({status=200,body=[[{"data":{"limits":[{"type":"TOKENS_LIMIT","percentage":60}]}}]]})
+        pending.glm({status=200,body=[[{"data":{"limits":[{"type":"TOKENS_LIMIT","percentage":26}]}}]]})
+        assert(not next(pending))
     elseif mode == "recolor" then
         -- 调色不重启查询，也不取消已排定的刷新。
         assert(not jobs.codex and not next(pending) and timer and tick)
@@ -343,7 +371,14 @@ return { request_async = function(opts, callback)
     if id == "traecn" and opts.headers.Authorization == "Cloud-IDE-JWT trae-token" then id = "trae" end
     assert(id and not opts.follow_redirects)
     local auth = opts.headers.Authorization
-    if id == "trae" or id == "traecn" or id == "traeintl" then
+    if id == "kiro" or id == "kiro-us" then
+        assert(auth == "Bearer kiro" and opts.method == "POST")
+        assert(opts.headers["X-Amz-Target"] == "AmazonCodeWhispererService.GetUsageLimits")
+        assert(opts.headers["Content-Type"] == "application/x-amz-json-1.0")
+        assert(opts.body == (id == "kiro-us" and "{}" or '{"profileArn":"arn:aws:codewhisperer:eu-central-1:123456789012:profile/mock"}'))
+    elseif id == "deepseek" and auth:match("^Bearer deepseek%d$") then id = auth:sub(8)
+    elseif id == "glm" and auth == "glm2" then id = auth
+    elseif id == "trae" or id == "traecn" or id == "traeintl" then
         local expected_auth = id == "trae" and "trae-token" or id
         assert(auth == "Cloud-IDE-JWT " .. expected_auth and opts.method == "POST")
         assert(opts.headers["Content-Type"] == "application/json")
@@ -539,8 +574,8 @@ impl Island {
         for key in [
             "compact:agy",
             "compact:agy:logo",
-            "coin:deepseek",
-            "amount:deepseek",
+            "coin:api-a",
+            "amount:api-a",
         ] {
             assert!(moving.contains(&key), "{key} 未随展开体移动：{moving:?}");
         }
@@ -656,7 +691,7 @@ fn subscriptions_wallets_remember_page_and_cancel() {
     check_pages(&first, 0);
     assert_eq!(open_from[&"compact:agy".into()].0.as_ref(), "agy");
     assert_eq!(open_from[&"compact:claude".into()].0.as_ref(), "overview");
-    assert_eq!(open_from[&"amount:deepseek".into()].0.as_ref(), "wallets");
+    assert_eq!(open_from[&"amount:api-a".into()].0.as_ref(), "wallets");
     let mut island = Island::new(&host, first);
     island.sync(&host, "sync");
     island.tap("compact:agy");
@@ -1408,6 +1443,117 @@ fn codex_desktop_login_survives_a_failed_first_lookup_and_recovers() {
 }
 
 #[test]
+fn kiro_detects_local_login_and_keeps_bonus_expiry_separate() {
+    let (_guard, f) =
+        fixture("codex=false\nclaude=false\nagy=false\nenvironment=false\nbackground_cli=false");
+    let mut host = f.start();
+    step(&host, "kiro_login");
+    present(&host, Some(Presentation::Expanded));
+    let first = step(&host, "kiro").unwrap();
+    check_anchor(&first);
+    let card = expanded(&first);
+    for label in [
+        "Kiro",
+        "PRO",
+        "月积分",
+        "37.5 / 50 积分",
+        "75%",
+        "1:00:01 后重置",
+    ] {
+        assert!(has(&card, label), "缺少 {label}");
+    }
+    assert_eq!(rings(&card, None), 1);
+    click(&host, &card, "查看 Kiro 详情");
+    let detail = view_after(&host, "sync");
+    for label in [
+        "Kiro IDE",
+        "试用积分",
+        "17 积分",
+        "赠送积分",
+        "38 积分",
+        "到期",
+    ] {
+        assert!(has(&detail, label), "缺少 {label}");
+    }
+    assert!(!has(&detail, "Token") && !has(&detail, "查看更多周期"));
+    click(&host, &detail, "刷新额度与余额");
+    let expired = view_after(&host, "kiro_expired");
+    assert!(has(&expired, "请重新登录") && !has(&expired, "private-response"));
+    click(&host, &expired, "刷新额度与余额");
+    let renewed = view_after(&host, "kiro_recovered");
+    assert!(has(&renewed, "Kiro CLI") && has(&renewed, "0 / 50 积分"));
+    change(&mut host, toml::toml! { kiro = false });
+    assert!(!has(&view_after(&host, "sync"), "Kiro"));
+    assert_eq!(host.unload("quota"), UnloadResult::Exited);
+}
+
+#[test]
+fn repeated_wallets_and_plans_keep_independent_readings_and_groups() {
+    let settings = r#"
+codex=false
+claude=false
+agy=false
+environment=false
+wallets=[
+    {id="one", platform="deepseek", key="deepseek1", alias="工作", enabled=true},
+    {id="two", platform="deepseek", key="deepseek2", alias="个人"},
+    {id="three", platform="deepseek", key="deepseek3"},
+    {id="four", platform="deepseek", key="deepseek4"},
+    {id="five", platform="deepseek", key="deepseek5"},
+    {id="a", platform="glm", key="glm"},
+    {id="b", platform="glm", key="glm2"}
+]
+"#;
+    let (_guard, f) = fixture(settings);
+    if !appdata::isolated(&f.dir).unwrap() {
+        return;
+    }
+    let mut host = f.start();
+    present(&host, Some(Presentation::Expanded));
+    let first = step(&host, "multi").unwrap();
+    check_anchor(&first);
+    let view = expanded(&first);
+    for label in ["GLM 套餐 #1", "GLM 套餐 #2", "74%", "40%"] {
+        assert!(on_page(&view, 0, label), "缺少 {label}");
+    }
+    for label in [
+        "DeepSeek · 工作",
+        "DeepSeek · 个人",
+        "DeepSeek #4",
+        "¥1.00",
+        "¥2.00",
+        "¥3.00",
+        "¥4.00",
+    ] {
+        assert!(on_page(&view, 1, label), "缺少 {label}");
+    }
+    assert!(!has(&view, "¥5.00"));
+    click(&host, &view, "刷新额度与余额");
+    let view = view_after(&host, "one_failed");
+    assert!(on_page(&view, 1, "DeepSeek · 个人 · 密钥无效"));
+    assert!(on_page(&view, 1, "DeepSeek · 工作") && on_page(&view, 1, "¥2.00"));
+    click(&host, &view, "下一组账号");
+    let last = step(&host, "sync").unwrap();
+    check_anchor(&last);
+    let view = expanded(&last);
+    assert!(has(&view, "2/2") && has(&view, "DeepSeek #5") && has(&view, "¥5.00"));
+    change(
+        &mut host,
+        settings
+            .replace("enabled=true", "enabled=false")
+            .parse()
+            .unwrap(),
+    );
+    let view = view_after(&host, "paused");
+    assert!(!has(&view, "工作") && !has(&view, "¥1.00"));
+    assert!(on_page(&view, 1, "DeepSeek #5") && on_page(&view, 1, "¥5.00"));
+    click(&host, &view, "查看 GLM 套餐 #2 详情");
+    let detail = view_after(&host, "sync");
+    assert!(has(&detail, "40%") && !has(&detail, "74%"));
+    assert_eq!(host.unload("quota"), UnloadResult::Exited);
+}
+
+#[test]
 fn add_and_replace_deepseek_with_only_a_secret() {
     let (_guard, f) = fixture("codex=false\nclaude=false\nagy=false\nenvironment=false");
     let (mut host, rx) = f.start_with_drafts();
@@ -1464,6 +1610,20 @@ fn add_and_replace_deepseek_with_only_a_secret() {
     save("replacement-secret", true);
     step(&host, "single").unwrap();
     assert_eq!(draft.settings, rx.try_recv().unwrap().settings);
+    let list = page(&session);
+    let PrefsNode::Section { actions, .. } = list.tabs[0].children[1].content() else {
+        panic!()
+    };
+    assert!(session.action(actions[0].on_click.clone(), None));
+    save("second-secret", false);
+    assert!(page(&session).subview.is_none());
+    let second = rx.try_recv().unwrap();
+    let wallets = &second.settings["wallets"];
+    assert_eq!(wallets[0], *v);
+    assert_eq!(wallets[1]["platform"], v["platform"]);
+    assert_ne!(wallets[1]["id"], v["id"]);
+    assert_ne!(wallets[1]["key"], v["key"]);
+    assert!(!second.settings.to_string().contains("second-secret"));
     drop(session);
     assert_eq!(host.unload("quota"), UnloadResult::Exited);
 }

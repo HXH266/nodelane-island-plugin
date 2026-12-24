@@ -31,6 +31,10 @@ function quota.codex_token() end
 ---@return string? token, string? plan_or_error
 function quota.claude_token() end
 
+---只读本机 Kiro 登录，优先 IDE，文件缺失时读取 CLI。无 profile 时 ARN 为空串。
+---@return string? token, string profile_arn_or_error, "IDE"|"CLI"|nil source
+function quota.kiro_token() end
+
 ---只读 Trae CN 桌面端（含 TRAE SOLO CN）的加密登录文件，返回授权令牌；企业账号返回 unsupported。
 ---@return string? token, "missing"|"invalid"|"unavailable"|"unsupported"|nil err
 function quota.trae_token() end
@@ -51,7 +55,7 @@ function quota.open_url(url) end
 function quota.system_proxy() end
 
 ---读取或保存手动翻到的页根 Key。没有有效记录时无返回值。
----@alias IslandQuotaPage "overview"|"codex"|"claude"|"agy"|"dsh"|"trae"|"workbuddy"|"traecn"|"traeintl"|"mimoplan"|"glm"|"minimax"|"wallets"
+---@alias IslandQuotaPage "overview"|"codex"|"claude"|"agy"|"kiro"|"dsh"|"trae"|"workbuddy"|"traecn"|"traeintl"|"mimoplan"|"glm"|"minimax"|"wallets"
 ---@param key? IslandQuotaPage
 ---@return IslandQuotaPage? key, "invalid"|"unavailable"|nil err
 function quota.page(key) end
