@@ -13,10 +13,14 @@ mod support;
 
 use activity::{button, change, click, expanded, present, step, view_after};
 use island_core::{
-    activity::{ActivityId, ActivitySnapshot, HostCommand, Presentation},
-    geometry::Contour,
-    layout::{self, CompactKind, Layout, Monospace, Paint, Slot},
+    activity::{
+        ActivityId, ActivitySnapshot, AlertEndReason, AlertSnapshot, HostCommand, Presentation,
+    },
+    arbiter::Owner,
+    geometry::{Contour, Point, Viewport},
+    layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Slot},
     prefs::{Action, PrefsNode, SettingType, SettingValue},
+    stage::{Gesture, Input, Stage, StageEvent},
     view::{CanvasBrush, CanvasOp, CanvasScroll, Color, Rect, Size, ViewKind},
 };
 use island_script::{PluginHost, PluginRouter, PrefsSession, UnloadResult, discover};
@@ -70,6 +74,13 @@ const XIAOMI_HOURLY: &str = r#"xhourly {"desc":"多云转晴","temperature":{"pu
 
 const HTTP: &str = r#"
 local pending, late, urls, now = {}, {}, {}, 1700000000
+-- 单插件夹具只收快照；沿用宿主授权校验并记录发起展开的次数。
+local expand, expansions = island.expand, 0
+island.expand = function(act)
+    expand(act)
+    assert(act.state.article)
+    expansions = expansions + 1
+end
 local fail_start
 local stoeaves_on, xiaomi_on, meteo_on = true, false, true
 local function failing(id)
@@ -106,16 +117,19 @@ package.loaded["island.location"] = { request = function()
     return fix
 end }
 island.every = function(ms, fn)
+    if ms == 300000 then return { cancel = schedule("poll", fn) } end
     assert(ms == 250 and fix)
     return { cancel = schedule("fix", fn) }
 end
 island.on("step", function(input)
     local id, data = input:match("^(%S+)%s*(.*)$")
     if id == "idle" then assert(not next(pending) and not fix)
+    elseif id == "poll" then now = now + 300; assert(pending.poll)()
     elseif input == "xiaomi on" then xiaomi_on = true
     elseif input == "stoeaves off" then stoeaves_on = false
     elseif input == "open_meteo off" then meteo_on = false
     elseif id == "sync" then
+    elseif id == "expansions" then assert(expansions == tonumber(data))
     elseif id == "fail_start" then fail_start = data
     elseif id == "deny" then denied = true
     elseif id == "attempts" then assert(attempts == tonumber(data))
@@ -139,6 +153,15 @@ end)
 return { request_async = function(opts, callback)
     assert(opts.timeout_ms <= 10000 and not opts.headers and not opts.body and not opts.follow_redirects)
     local url = opts.url
+    if url:match("^https://www%.nmc%.cn/rest/findAlarm%?pageNo=%d+&pageSize=200$") then
+        urls[#urls + 1] = url
+        return schedule("warnings", callback)
+    end
+    local article = url:match("^https://www%.nmc%.cn/publish/alarm/(%d+_%d+)%.html$")
+    if article then
+        urls[#urls + 1] = url
+        return schedule(article, callback)
+    end
     local id = url:match("^https://photon%.komoot%.io/api/%?") and "search"
         or url:match("^https://api%.open%-meteo%.com/v1/(forecast)%?")
         or url:match("^https://api%.bigdatacloud%.net/data/(reverse)%-geocode%-client%?latitude=%-?%d+%.%d&longitude=%-?%d+%.%d&localityLanguage=zh$")
@@ -186,6 +209,15 @@ fn files(config: &str, live: bool) -> Fixture {
     f.install_with_http("weather", (!live).then_some(HTTP));
     let libs = ["json"];
     f.install_modules(&cdylib::build(&libs, false), &libs);
+    let dir = f.dir.join("plugins/weather");
+    fs::create_dir(&dir).unwrap();
+    fs::rename(f.dir.join("plugins/weather.lua"), dir.join("init.lua")).unwrap();
+    fs::rename(f.dir.join("plugins/island"), dir.join("island")).unwrap();
+    fs::copy(
+        "../../plugins/weather/warnings.lua",
+        dir.join("warnings.lua"),
+    )
+    .unwrap();
     f
 }
 
@@ -220,8 +252,33 @@ fn refreshing(view: &Layout) -> bool {
 fn forecast_icons(view: &Layout) -> usize {
     view.primitives
         .iter()
-        .filter(|p| matches!(&p.paint, Paint::Canvas(_)) && p.path.slot == Slot::Bottom)
+        .filter(|p| {
+            matches!(&p.paint, Paint::Canvas(c) if c.width == c.height)
+                && p.path.slot == Slot::Bottom
+        })
         .count()
+}
+
+fn curves(view: &Layout) -> Vec<(Point, Point)> {
+    let p = view
+        .primitives
+        .iter()
+        .find(|p| p.id == NodeId::Stable(Identity::Key("trend".into())))
+        .unwrap();
+    let Paint::Canvas(c) = &p.paint else {
+        panic!("缺少气温曲线")
+    };
+    let point = |(x, y)| Point {
+        x: p.rect.x + x * p.rect.width / c.width,
+        y,
+    };
+    c.ops
+        .iter()
+        .filter_map(|op| match op {
+            CanvasOp::Bezier { from, to, .. } => Some((point(*from), point(*to))),
+            _ => None,
+        })
+        .collect()
 }
 
 #[track_caller]
@@ -234,7 +291,7 @@ fn readings(view: &Layout, values: &[&str]) {
 fn marker(view: &Layout) -> Option<f32> {
     view.primitives.iter().find_map(|p| match &p.paint {
         Paint::Canvas(c) if p.path.slot == Slot::Trailing => match c.ops.last()? {
-            CanvasOp::Rect { rect, .. } => Some(rect.center().0 / c.width),
+            CanvasOp::Rect { rect, .. } => Some((34. - rect.center().1) / 30.),
             _ => None,
         },
         _ => None,
@@ -345,6 +402,440 @@ fn live_forecast(config: &str, daily_metric: &str) {
 }
 
 #[test]
+fn district_signals_match_parent_towns_but_not_namesakes_or_siblings() {
+    let f = files(
+        r#"[plugins.weather.settings]
+        warnings = true
+        cities = [
+            {id = "town", name = "七宝镇", region = "闵行区 · 上海市 · 中国", latitude = 31.15, longitude = 121.35},
+            {id = "district", name = "西湖区", region = "杭州市 · 浙江省 · 中国", latitude = 30.25, longitude = 120.1},
+        ]"#,
+        false,
+    );
+    let mut host = f.start();
+    step(&host, "count 1");
+    let feed = r#"warnings {"code":0,"data":{"page":{"pageNo":1,"list":[
+        {"alertid":"31011241600000_20231115060000","issuetime":"2023/11/15 06:00","title":"上海市闵行区气象台发布大风蓝色预警信号"},
+        {"alertid":"31011541600000_20231115060100","issuetime":"2023/11/15 06:01","title":"上海市浦东新区气象台发布大风蓝色预警信号"},
+        {"alertid":"36010341600000_20231115060200","issuetime":"2023/11/15 06:02","title":"江西省南昌市西湖区气象台发布雷电黄色预警信号"}
+    ]}}}"#;
+    let (home, banner) = deliver_warnings(&host, feed);
+    assert!(has(&expanded(&home), "预警 1"));
+    let view = layout::expanded(&banner.views, banner.views.expanded.size, 1280., &Monospace);
+    readings(&view, &["上海市闵行区气象台", "大风蓝色预警"]);
+    step(&host, "poll");
+    assert_eq!(host.unload("weather"), UnloadResult::Exited);
+}
+
+fn send_reply(host: &PluginHost, feed: &str) {
+    assert!(host.send(
+        "weather",
+        island_script::PluginEvent::Custom {
+            name: "step".into(),
+            payload: Some(feed.as_bytes().to_vec()),
+        },
+    ));
+}
+
+fn receipt(host: &PluginHost) {
+    assert!(matches!(next(host), HostCommand::Upsert(s) if s.id.id.as_ref() == "receipt"));
+}
+
+fn deliver_warnings(host: &PluginHost, feed: &str) -> (Box<ActivitySnapshot>, Box<AlertSnapshot>) {
+    send_reply(host, feed);
+    let HostCommand::Upsert(snapshot) = next(host) else {
+        panic!("缺少预警入口")
+    };
+    let HostCommand::Alert(alert) = next(host) else {
+        panic!("缺少预警横幅")
+    };
+    assert!(alert.clickable && alert.channel.as_ref() == "warning");
+    receipt(host);
+    (snapshot, alert)
+}
+
+#[test]
+fn dismissing_or_expiring_a_banner_clears_only_the_live_badge() {
+    let f = files(&format!("{CITIES}warnings = true"), false);
+    let mut host = f.start();
+    step(&host, "count 1");
+    let feed = r#"warnings {"code":0,"data":{"page":{"pageNo":1,"list":[
+        {"alertid":"33010041600000_20231115061100","issuetime":"2023/11/15 06:11","title":"杭州市气象台发布雷电橙色预警信号"}
+    ]}}}"#;
+    let (home, alert) = deliver_warnings(&host, feed);
+    let badge = |view: &Layout| {
+        view.primitives
+            .iter()
+            .any(|p| p.id == NodeId::Stable(Identity::Key("signal".into())))
+    };
+    assert!(badge(&compact(&home, None)));
+    // 点真实横幅的关闭按钮，宿主应结束提醒而不触发本体阅读。
+    let screen = Rect::new(0., 0., 1280., 720.);
+    let mut stage = Stage::new(
+        Viewport {
+            monitor: screen,
+            work: screen,
+        },
+        false,
+        Monospace,
+    );
+    let mut now = Duration::ZERO;
+    stage.handle(
+        Input::Configure("weather".into(), host.plugins()[0].policy.clone()),
+        now,
+    );
+    stage.handle(Input::Command(HostCommand::Upsert(home)), now);
+    stage.handle(Input::Command(HostCommand::Alert(alert)), now);
+    for _ in 0..60 {
+        now += Duration::from_millis(20);
+        stage.advance(0.02, now);
+    }
+    let mut close = None;
+    stage.draw_commands(|cmd| {
+        if matches!(cmd.paint, Paint::Button(b) if b.accessible_name.as_deref() == Some("忽略本次预警")) {
+            close = Some(cmd.rect.midpoint());
+        }
+    });
+    let point = close.unwrap();
+    stage.handle(Input::Down(point, Gesture::Left), now);
+    stage.handle(Input::Up(point), now);
+    let mut ended = false;
+    for event in stage.drain_events() {
+        if matches!(event, StageEvent::Click { .. } | StageEvent::AlertEnded(..)) {
+            ended |= matches!(event, StageEvent::AlertEnded(_, _, AlertEndReason::User));
+            assert!(host.route(event));
+        }
+    }
+    assert!(ended);
+    let quiet = step(&host, "expansions 0").unwrap();
+    assert!(!badge(&compact(&quiet, None)) && !badge(&expanded(&quiet)));
+    button(&expanded(&quiet), "查看多地预警");
+    assert!(
+        step(
+            &host,
+            "33010041600000_20231115061100 <div id=alarmtext>注意雷电。</div>"
+        )
+        .is_none()
+    );
+    step(&host, "poll");
+    assert!(!badge(&compact(&step(&host, feed).unwrap(), None)));
+    step(&host, "poll");
+    let (fresh, next) = deliver_warnings(&host, &feed.replace("061100", "061200"));
+    assert!(badge(&compact(&fresh, None)));
+    assert!(host.route(StageEvent::AlertEnded(
+        next.id,
+        next.revision,
+        AlertEndReason::Timeout
+    )));
+    let quiet = step(&host, "expansions 0").unwrap();
+    assert!(!badge(&compact(&quiet, None)) && !badge(&expanded(&quiet)));
+    assert_eq!(host.unload("weather"), UnloadResult::Exited);
+}
+
+#[test]
+fn specified_regions_read_the_bulletin_and_fall_back_to_the_unparsed_title() {
+    let f = files(
+        r#"[plugins.weather.settings]
+        warnings = true
+        warning_regions = ["杭州市富阳区", "北京市朝阳区"]"#,
+        false,
+    );
+    let mut host = f.start();
+    step(&host, "count 1");
+    let (home, first) = deliver_warnings(
+        &host,
+        r#"warnings {"code":0,"data":{"page":{"pageNo":1,"list":[
+        {"alertid":"33011141600000_20231115061200","issuetime":"2023/11/15 06:12","title":"浙江省杭州市富阳区气象台发布大雾黄色预警信号","url":"https://example.org/"},
+        {"alertid":"11010541600000_20231115061100","issuetime":"2023/11/15 06:11","title":"北京市朝阳区气象台发布道路结冰风险预警"},
+        {"alertid":"22010441600000_20231115061100","issuetime":"2023/11/15 06:11","title":"吉林省长春市朝阳区气象台发布暴雨红色预警信号"}
+    ]}}}"#,
+    );
+    button(&expanded(&home), "查看多地预警");
+    step(&host, "count 2");
+    send_reply(
+        &host,
+        r#"33011141600000_20231115061200 <div id=alarmtext><p>富阳区气象台发布大雾黄色预警信号：能见度&lt;500米。</p></div><div id="alarmtext"><p><strong>防御指南：</strong></p>减速慢行。<br>注意安全。</div><div>推荐服务</div>"#,
+    );
+    let HostCommand::Alert(updated) = next(&host) else {
+        panic!("没有更新横幅摘要")
+    };
+    assert_eq!(updated.id, first.id);
+    let view = layout::expanded(
+        &updated.views,
+        updated.views.expanded.size,
+        1280.,
+        &Monospace,
+    );
+    readings(&view, &["突发预警 · 2 条", "能见度<500米。"]);
+    receipt(&host);
+    assert!(host.route(StageEvent::AlertEnded(
+        updated.id,
+        updated.revision,
+        AlertEndReason::Activated(1)
+    )));
+    let text = |view: &Layout| {
+        button(view, "官网原文");
+        view.primitives
+            .iter()
+            .find_map(|p| match &p.paint {
+                Paint::ScrollText(t) => Some(t.content.to_string()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let article = view_after(&host, "count 2");
+    step(&host, "expansions 1");
+    assert_eq!(
+        text(&article),
+        "富阳区气象台发布大雾黄色预警信号：能见度<500米。\n\n防御指南：\n减速慢行。\n注意安全。"
+    );
+    click(&host, &article, "返回预警列表");
+    let list = view_after(&host, "sync");
+    click(
+        &host,
+        &list,
+        "阅读预警：北京市朝阳区气象台发布道路结冰风险预警",
+    );
+    assert!(text(&view_after(&host, "count 3")).contains("正在获取正文"));
+    step(&host, "expansions 1");
+    let fallback = view_after(&host, "11010541600000_20231115061100 <html>无关页面</html>");
+    assert!(text(&fallback).contains("北京市朝阳区气象台发布道路结冰风险预警\n\n正文暂不可用"));
+    click(&host, &fallback, "返回预警列表");
+    click(&host, &view_after(&host, "sync"), "返回天气");
+    button(&view_after(&host, "sync"), "查看多地预警");
+    assert_eq!(host.unload("weather"), UnloadResult::Exited);
+}
+
+#[test]
+fn reading_a_warning_keeps_its_page_and_late_text_does_not_reopen_it() {
+    let f = files(
+        &format!("{CITIES}warnings = true\ncapsule_background = true"),
+        false,
+    );
+    let mut host = f.start();
+    step(&host, "count 1");
+    let (home, alert) = deliver_warnings(
+        &host,
+        r#"warnings {"code":0,"data":{"page":{"pageNo":1,"list":[
+        {"alertid":"33011141600000_20231115061200","issuetime":"2023/11/15 06:12","title":"杭州市富阳区气象台发布大雾黄色预警信号"},
+        {"alertid":"11000041600000_20231115061000","issuetime":"2023/11/15 06:10","title":"北京市气象台发布暴雨红色预警信号"},
+        {"alertid":"33010041600000_20231115061100","issuetime":"2023/11/15 06:11","title":"杭州市气象台发布雷电橙色预警信号"},
+        {"alertid":"11010541600000_20231115060900","issuetime":"2023/11/15 06:09","title":"北京市朝阳区气象台发布大风蓝色预警信号"}
+    ]}}}"#,
+    );
+    click(&host, &expanded(&home), "查看多地预警");
+    let snapshot = step(&host, "sync").unwrap();
+    assert!(movement(&compact(&snapshot, None)).is_none());
+    let list = expanded(&snapshot);
+    let label = "阅读预警：北京市朝阳区气象台发布大风蓝色预警信号";
+    assert_eq!(button(&list, label).page, Some(1));
+    assert_eq!(
+        button(&list, "返回天气").rect.x,
+        button(&list, label).rect.x
+    );
+    click(&host, &list, label);
+    let article = view_after(&host, "count 3");
+    readings(&article, &["大风蓝色预警", "北京市朝阳区气象台 · 06:09"]);
+    let body = article
+        .primitives
+        .iter()
+        .find(|p| matches!(p.paint, Paint::ScrollText(_)))
+        .unwrap();
+    assert_eq!(button(&article, "返回预警列表").rect.x, body.rect.x);
+    click(&host, &article, "返回预警列表");
+    let returned = step(&host, "sync").unwrap();
+    assert!(matches!(
+        &returned.views.expanded.bottom.as_ref().unwrap().kind,
+        ViewKind::Pager {
+            initial_page: 1,
+            ..
+        }
+    ));
+    let list = expanded(&returned);
+    assert!(
+        step(
+            &host,
+            "11010541600000_20231115060900 <div id=alarmtext>注意大风。</div>"
+        )
+        .is_none()
+    );
+    click(&host, &list, label);
+    let cached = view_after(&host, "count 3");
+    assert!(
+        cached.primitives.iter().any(
+            |p| matches!(&p.paint, Paint::ScrollText(t) if t.content.as_ref() == "注意大风。")
+        )
+    );
+    // 横幅子按钮先投递点击再结束提醒，不会触发本体的 on_click。
+    let banner = layout::expanded(&alert.views, alert.views.expanded.size, 1280., &Monospace);
+    for view in [&banner, &list, &article] {
+        assert!(movement(view).is_none());
+        assert!(
+            !view
+                .primitives
+                .iter()
+                .any(|p| matches!(&p.paint, Paint::Text(t) if t.text.scroll.is_some()))
+        );
+    }
+    let row = button(&banner, "阅读预警：杭州市气象台发布雷电橙色预警信号");
+    assert!(host.route(StageEvent::Click {
+        serial: 2,
+        owner: Owner::Alert(alert.id.clone()),
+        node: row.id.clone(),
+        path: row.path.clone(),
+        toggle: None,
+    }));
+    assert!(host.route(StageEvent::AlertEnded(
+        alert.id,
+        alert.revision,
+        AlertEndReason::User
+    )));
+    let detail = view_after(&host, "expansions 1");
+    readings(&detail, &["雷电橙色预警", "杭州市气象台 · 06:11"]);
+    assert_eq!(host.unload("weather"), UnloadResult::Exited);
+}
+
+#[test]
+fn warning_pages_slide_past_the_eight_page_limit_in_both_directions() {
+    let f = files(&format!("{CITIES}warnings = true"), false);
+    let mut host = f.start();
+    step(&host, "count 1");
+    let rows: Vec<_> = (1..=25)
+        .map(|i| {
+            serde_json::json!({
+                "alertid": format!("33010041600000_202311150610{i:02}"),
+                "issuetime": "2023/11/15 06:10",
+                "title": format!("杭州市第{i}气象台发布大雾黄色预警信号")
+            })
+        })
+        .collect();
+    let data = serde_json::json!({"code":0, "data":{"page":{"pageNo":1, "list":rows}}});
+    let (snapshot, _) = deliver_warnings(&host, &format!("warnings {data}"));
+    let home = expanded(&snapshot);
+    assert_eq!(button(&home, "查看多地预警").path.slot, Slot::Center);
+    let screen = Rect::new(0., 0., 1280., 720.);
+    let mut stage = Stage::new(
+        Viewport {
+            monitor: screen,
+            work: screen,
+        },
+        false,
+        Monospace,
+    );
+    let mut now = Duration::ZERO;
+    stage.handle(
+        Input::Configure("weather".into(), host.plugins()[0].policy.clone()),
+        now,
+    );
+    // 多城市预报带分页器；展开时预警图标也要从胶囊进入固定顶栏。
+    assert!(!compact(&snapshot, Some(&home)).has_elements());
+    stage.handle(Input::Command(HostCommand::Upsert(snapshot)), now);
+    for _ in 0..60 {
+        now += Duration::from_millis(20);
+        stage.advance(0.02, now);
+    }
+    stage.handle(Input::OpenActivity(activity_id(), false), now);
+    now += Duration::from_millis(32);
+    stage.advance(0.032, now);
+    let signal = NodeId::Stable(Identity::Key("signal".into()));
+    let mut migrated = false;
+    stage.draw_commands(|cmd| migrated |= cmd.node == &signal && cmd.migrating);
+    assert!(migrated);
+    click(&host, &home, "查看多地预警");
+    stage.handle(
+        Input::Command(HostCommand::Upsert(step(&host, "count 2").unwrap())),
+        now,
+    );
+    // 让宿主实际翻过第八页再原路返回，检查当前可见记录和每页静止后的重绘。
+    let mut current = 1;
+    for page in (1..=9).chain((1..9).rev()) {
+        if page != current {
+            let point = stage.frame().blobs.last().unwrap().contour.center;
+            let delta = if page > current { -120 } else { 120 };
+            stage.handle(Input::Wheel { point, delta }, now);
+            for event in stage.drain_events() {
+                if matches!(event, StageEvent::PageChanged(_)) {
+                    assert!(host.route(event));
+                }
+            }
+            if let Some(list) = step(&host, "count 2") {
+                stage.handle(Input::Command(HostCommand::Upsert(list)), now);
+            }
+        }
+        current = page;
+        for tick in 1..=100 {
+            now += Duration::from_millis(20);
+            let redraw = stage.advance(0.02, now);
+            assert!(tick <= 70 || !redraw, "第 {page} 页仍在重绘");
+        }
+        let station = format!("杭州市第{}气象台", page * 3 - 2);
+        let mut visible = false;
+        stage.draw_commands(|cmd| {
+            visible |= cmd.opacity > 0.
+                && matches!(cmd.paint, Paint::Text(t) if t.text.content.as_ref() == station);
+        });
+        assert!(visible, "第 {page} 页缺少 {station}");
+    }
+    assert_eq!(host.unload("weather"), UnloadResult::Exited);
+}
+
+#[test]
+fn warnings_merge_cities_while_hidden_and_keep_originals_after_the_banner() {
+    let f = files(CITIES, false);
+    let mut host = f.start();
+    step(&host, "idle");
+    preview::check(&host, "weather", "warning", "预警示例");
+    step(&host, "count 0");
+    change(&mut host, toml::toml! { warnings = true });
+    step(&host, "count 1");
+    // 固定时钟为北京时间 06:13；过滤过期、异地、解除及不合法的原文编号。
+    let feed = r#"warnings {"code":0,"data":{"page":{"pageNo":1,"list":[
+        {"alertid":"33011141600000_20231115061200","issuetime":"2023/11/15 06:12","title":"浙江省杭州市富阳区气象台发布大雾黄色预警信号"},
+        {"alertid":"11000041600000_20231115061000","issuetime":"2023/11/15 06:10","title":"北京市气象台发布暴雨红色预警信号"},
+        {"alertid":"11000041600000_20231115061000","issuetime":"2023/11/15 06:10","title":"北京市气象台发布暴雨红色预警信号"},
+        {"alertid":"33010041600000_20231115041200","issuetime":"2023/11/15 04:12","title":"杭州市气象台发布雷电橙色预警信号"},
+        {"alertid":"23010041600000_20231115061100","issuetime":"2023/11/15 06:11","title":"哈尔滨市气象台解除暴雨红色预警信号"},
+        {"alertid":"31000041600000_20231115061100","issuetime":"2023/11/15 06:11","title":"上海市气象台发布寒潮蓝色预警信号"},
+        {"alertid":"../bad","issuetime":"2023/11/15 06:12","title":"杭州市气象台发布暴雨红色预警信号"}
+    ]}}}"#;
+    let (home, alert) = deliver_warnings(&host, feed);
+    let home = expanded(&home);
+    readings(&home, &["杭州", "预警 2"]);
+    let banner = layout::expanded(&alert.views, alert.views.expanded.size, 1280., &Monospace);
+    readings(
+        &banner,
+        &[
+            "突发预警 · 2 条",
+            "暴雨红色预警",
+            "大雾黄色预警",
+            "06:10",
+            "06:12",
+        ],
+    );
+    click(&host, &home, "查看多地预警");
+    let list = view_after(&host, "sync");
+    button(
+        &list,
+        "阅读预警：浙江省杭州市富阳区气象台发布大雾黄色预警信号",
+    );
+    button(&list, "阅读预警：北京市气象台发布暴雨红色预警信号");
+    step(&host, "poll");
+    assert!(has(&view_after(&host, "warnings timeout"), "更新失败"));
+    step(&host, "poll");
+    // step 遇到额外 Alert 就会失败，覆盖超时恢复后的去重。
+    let recovered = view_after(&host, feed);
+    assert!(has(&recovered, "近 1 小时发布"));
+    click(&host, &recovered, "返回天气");
+    assert!(has(&view_after(&host, "poll"), "杭州"));
+    change(&mut host, toml::toml! { warnings = false });
+    assert!(matches!(next(&host), HostCommand::Upsert(_)));
+    assert!(matches!(next(&host), HostCommand::Dismiss(id) if id == alert.id));
+    assert!(!has(&view_after(&host, "idle"), "预警 2"));
+    assert!(step(&host, &format!("!{feed}")).is_none());
+    assert_eq!(host.unload("weather"), UnloadResult::Exited);
+}
+
+#[test]
 fn stoeaves_is_the_default_and_combines_out_of_order_replies_with_units_and_gaps() {
     let f = files(CITIES, false);
     let mut host = f.start();
@@ -362,10 +853,12 @@ fn stoeaves_is_the_default_and_combines_out_of_order_replies_with_units_and_gaps
         &hours,
         &["22:37 更新", "-1°", "阴", "体感 -4°", "-4°", "0°"],
     );
-    assert!((0.7..0.75).contains(&marker(&hours).unwrap()));
+    assert_eq!(marker(&hours), Some(0.75));
     readings(&hours, &["23:00", "3%", "00:00", "78%", "降水 mm"]);
     readings(&hours, &["1.2", "—", "04:00", "0%", "2.3"]);
     assert_eq!(forecast_icons(&hours), 4);
+    // 第三列缺测、第四列时间无效，只连接首尾各一段。
+    assert_eq!(curves(&hours).len(), 2);
     for invalid in ["雨量 mm", "05:00", "99°", "31%", "110%", "-1.0"] {
         assert!(!has(&hours, invalid));
     }
@@ -693,6 +1186,24 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
         }
         assert_eq!(forecast_icons(view), 6);
         readings(view, &["22:00", "03:00", "9%"]);
+        let segments = curves(view);
+        assert_eq!(segments.len(), 3);
+        // 23:00 缺测，曲线从零点开始连续升温，不能跨过空列连线。
+        for ((from, to), (a, b)) in
+            segments
+                .iter()
+                .zip([("00:00", "01:00"), ("01:00", "02:00"), ("02:00", "03:00")])
+        {
+            assert!(from.y > to.y);
+            assert!(
+                (from.x - text_rect(view, a).unwrap().center().0).abs() < 0.1,
+                "{a}"
+            );
+            assert!(
+                (to.x - text_rect(view, b).unwrap().center().0).abs() < 0.1,
+                "{b}"
+            );
+        }
         assert!((0.6..0.7).contains(&marker(view).unwrap()));
         let body = button(view, "查看天气详情");
         let hit = Contour::new(body.rect, body.radius, 2.);
@@ -721,6 +1232,7 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
         assert_eq!(y(name), y(value));
     }
     readings(&full, &["阵雨", "体感 15°", "最低", "10°", "最高", "21°"]);
+    assert!(y("最高") < y("最低") && y("21°") < y("10°"));
     readings(&full, &["00:00", "-2°", "0°", "3°"]);
     readings(&full, &["—", "0%", "0.0", "0.2"]);
     assert!(!has(&full, "98%") && !has(&full, "44.0") && !has(&full, "42°"));
@@ -795,6 +1307,11 @@ fn daily_forecast_reuses_the_chart_and_returns_from_details_without_fetching() {
         assert_eq!(forecast_icons(view), 6);
         readings(view, &["当地日期", "逐时", "01/04", "01/05", "—", "0%"]);
         let pos = |value| text_rect(view, value).unwrap().center();
+        assert!(pos("最高气温").1 < pos("最低气温").1);
+        let lines = curves(view);
+        // 最高温连续五段，最低温因 01/02 缺测只连三段。
+        assert_eq!(lines.len(), 8);
+        assert!(lines[2].0.y < lines[5].0.y);
         for (date, row, value) in [
             ("01/01", "最低气温", "-12°"),
             ("01/01", "最高气温", "-1°"),

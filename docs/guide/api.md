@@ -22,6 +22,7 @@
 ## 发布内容
 
 - 持续状态用 `island.activity`，用 `act:set` 浅合并状态，`:finish()` 结束。
+- 宿主 `0.4.13` 起，岛上控件、提醒 `on_click` 或快捷命令的同步回调可用 `island.expand(act)` 展开本插件正在发布的活动。先 `act:set` 切到目标内容，再请求展开，见[天气预警](../examples/weather.md#多地气象预警)。
 - [划词翻译](../examples/translate.md)等需要在指针附近显示的临时内容用 `island.transient`（宿主 0.2.0 起）。沿用 Activity 渠道和预览，同时提供 Compact 和 Expanded。在 `on_expand` 中处理点击，`:update()` 就地更新，`:dismiss()` 撤回。
 - 一次提醒用 `island.alert`，同时提供 Compact 和 Expanded 内容。用 `:update()` 更新，`:dismiss()` 撤回。`@min_host 0.4.2` 起可传 `on_click` 响应整条点击，见 [QQ 消息](../examples/qq.md)。
 - 在 `==Channels==` 声明常驻策略 `resident` 和打扰等级 `level`。省略时 Activity 使用 `default`，Alert 使用 `alert`。
